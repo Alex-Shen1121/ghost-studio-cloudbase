@@ -2,7 +2,9 @@
 
 面向自己与少量朋友的图片创作网站。输入共享邀请码即可使用，支持手机、平板和桌面浏览器。
 
-正式地址：https://yingjian-image-studio.vercel.app
+正式地址：[映间](https://yingjian-image-studio.vercel.app)
+
+源码仓库：[Alex-Shen1121/yingjian-image-studio](https://github.com/Alex-Shen1121/yingjian-image-studio)（私有），默认分支为 `main`。
 
 ## 已实现
 
