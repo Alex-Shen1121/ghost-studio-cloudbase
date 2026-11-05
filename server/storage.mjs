@@ -4,7 +4,9 @@ import * as blob from '@vercel/blob';
 export function createStorage(client = blob) {
   return {
     async get(key) {
-      const result = await client.get(key, { access: 'private', useCache: false });
+      // 压缩传输会把强 ETag 改成弱 ETag，导致后续 ifMatch 永远冲突。
+      // 获取原始表示，同时让 Content-Length 对应文件的真实字节数。
+      const result = await client.get(key, { access: 'private', useCache: false, headers: { 'Accept-Encoding': 'identity' } });
       if (!result) return null;
       if (result.statusCode !== 200) throw new Error('存储返回了非预期状态');
       return {

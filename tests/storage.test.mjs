@@ -7,7 +7,7 @@ test('私有存储读取绕过缓存，保留内容类型和条件写入凭据',
   const bucket = createStorage({
     get: async (key, options) => {
       assert.equal(key, 'works/one.json');
-      assert.deepEqual(options, { access: 'private', useCache: false });
+      assert.deepEqual(options, { access: 'private', useCache: false, headers: { 'Accept-Encoding': 'identity' } });
       return { statusCode: 200, blob: { etag: 'version-1', contentType: 'application/json' }, stream: new Response('{"favorite":true}').body };
     },
   });
@@ -15,6 +15,20 @@ test('私有存储读取绕过缓存，保留内容类型和条件写入凭据',
   assert.equal(file.etag, 'version-1');
   assert.equal(file.httpMetadata.contentType, 'application/json');
   assert.deepEqual(await file.json(), { favorite: true });
+});
+
+test('较大的 JSON 取原始表示，保留可用于条件写入的强 ETag', async () => {
+  const strong = '"original-version"';
+  const content = JSON.stringify({ users: Array.from({ length: 10 }, (_, i) => ({ id: i, name: '测试账户'.repeat(20) })) });
+  const bucket = createStorage({
+    get: async (key, options) => ({ statusCode: 200, blob: { etag: options.headers?.['Accept-Encoding'] === 'identity' ? strong : 'W/' + strong, contentType: 'application/json', size: Buffer.byteLength(content) }, stream: new Response(content).body }),
+    put: async (key, value, options) => { if (options.ifMatch !== strong) throw new BlobPreconditionFailedError(); return { etag: '"updated-version"' }; },
+  });
+  const file = await bucket.get('auth/accounts.json');
+  assert.equal(file.size, Buffer.byteLength(content));
+  const data = await file.json();data.users.pop();
+  const saved = await bucket.put('auth/accounts.json', JSON.stringify(data), { onlyIf: { etagMatches: file.etag } });
+  assert.ok(saved);
 });
 
 test('创建和更新锁分别使用禁止覆盖与 ETag 比对，冲突不覆盖已有对象', async () => {
