@@ -45,7 +45,7 @@ npm run build
 node scripts/design-preview.mjs
 ```
 
-布局预览地址为 `http://127.0.0.1:4174`。使用 `--locked` 参数在 4175 端口查看邀请码入口。
+布局预览地址为 `http://127.0.0.1:4174`。使用 `--locked` 参数在 4175 端口查看邀请码入口，使用 `--admin` 参数在 4176 端口查看后台布局。布局预览使用本地夹具，真实数据操作以正式网站为准。
 
 正式版本使用 Vercel 项目 `yingjian-image-studio`，所属团队 `alex-shency`。本次通过 Vercel 连接器上传源码并部署，尚未绑定 Git 仓库自动部署。
 
