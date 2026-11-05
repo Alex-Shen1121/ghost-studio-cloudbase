@@ -10,7 +10,7 @@ function splitCodes(value) {
 }
 function validateCode(code, env) {
   if (typeof code !== 'string' || !code.trim() || code.length > 128 || /[,，\r\n]/.test(code)) throw new ApiError(400, 'invalid_invite', '邀请码需为 1 到 128 个字符，不能包含逗号或换行。');
-  if (code.trim() === env.ADMIN_INVITE_CODE) throw new ApiError(400, 'reserved_invite', '这个邀请码已保留为超级管理员入口。');
+  if (code.trim() === env.ADMIN_INVITE_CODE) throw new ApiError(400, 'reserved_invite', '这个邀请码已被系统保留。');
   return code.trim();
 }
 function initialCodes(env) {

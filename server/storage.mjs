@@ -9,6 +9,7 @@ export function createStorage(client = blob) {
       if (result.statusCode !== 200) throw new Error('存储返回了非预期状态');
       return {
         etag: result.blob.etag,
+        size: result.blob.size,
         httpMetadata: { contentType: result.blob.contentType },
         body: result.stream,
         json: () => new Response(result.stream).json(),

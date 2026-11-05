@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 
-for (const file of ['public/app.js', 'public/admin.js', 'public/image-options.mjs', 'public/select-menu.mjs', 'server/invites.mjs', 'server/errors.mjs', 'server/provider.mjs', 'server/api.mjs', 'server/storage.mjs', 'api/index.js']) {
+for (const file of ['public/app.js', 'public/community.js', 'public/pricing.mjs', 'server/accounts.mjs', 'server/square.mjs', 'server/budget.mjs', 'public/admin.js', 'public/image-options.mjs', 'public/select-menu.mjs', 'server/invites.mjs', 'server/errors.mjs', 'server/provider.mjs', 'server/api.mjs', 'server/storage.mjs', 'api/index.js']) {
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 }
 const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');

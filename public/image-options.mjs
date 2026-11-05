@@ -10,6 +10,7 @@ export function modelCapabilities(id) {
   const flexible = /^gpt-image-2(?:\.[56]-(?:sunburst|flare))?$/.test(base);
   const extended = /^gpt-image-2\.[56]-/.test(base);
   return {
+    complexities: /^gpt-image-2\.6-/.test(base) ? ['low', 'medium', 'high'] : [],
     id, snapshot: /-\d{4}-\d{2}-\d{2}$/.test(id),
     ratios: Object.keys(flexible ? FLEXIBLE_SIZES : BASIC_SIZES),
     qualities: extended ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high'],

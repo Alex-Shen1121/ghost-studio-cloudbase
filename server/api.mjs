@@ -1,7 +1,10 @@
 import { ApiError } from './errors.mjs';
-import { adminEntry, memberEntries, loadInvites, changeInvites } from './invites.mjs';
+import { loadInvites, changeInvites } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
 import { modelCapabilities, sizeError, ratioOf, dimensions } from '../public/image-options.mjs';
+import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount } from './accounts.mjs';
+import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
+import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
 export { ApiError } from './errors.mjs';
 
 const API_ORIGIN = 'https://api.openai.com/v1';
@@ -11,7 +14,7 @@ const ID = /^[a-zA-Z0-9_-]{12,80}$/;
 const QUALITY_NAMES = { low: '快速', medium: '标准', high: '精细', xhigh: '极精细', max: '最高' };
 let modelCache = null;
 const SESSION_COOKIE = 'yingjian_session';
-const accessAttempts = new Map();
+
 
 function json(value, status = 200) {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
@@ -23,58 +26,15 @@ function configured(env) {
   if (!env.BUCKET) throw new ApiError(503, 'storage_unavailable', '作品存储尚未就绪，请稍后再试。');
 }
 
-function hex(bytes) { return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join(''); }
-async function digest(value) { return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
-async function signingKey(env) { return crypto.subtle.importKey('raw', new TextEncoder().encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); }
-async function sessionToken(id, expires, env, version) {
-  const payload = `${id}.${expires}.${version}`;
-  return payload + '.' + hex(await crypto.subtle.sign('HMAC', await signingKey(env), new TextEncoder().encode(payload)));
-}
-async function readSession(request, env, allowExpired = false) {
+async function legacySpace(request, env) {
   if (!env.SESSION_SECRET) return null;
   const raw = request.headers.get('cookie')?.split(';').map(v => v.trim()).find(v => v.startsWith(SESSION_COOKIE + '='))?.slice(SESSION_COOKIE.length + 1);
   if (!raw) return null;
   const [id, expires, version, signature, extra] = raw.split('.');
   if (extra || !ID.test(id || '') || !/^\d{1,16}$/.test(expires || '') || !/^[a-f0-9]{16}$/.test(version || '') || !/^[a-f0-9]{64}$/.test(signature || '')) return null;
-  const bytes = Uint8Array.from(signature.match(/../g), v => parseInt(v, 16));
-  const valid = await crypto.subtle.verify('HMAC', await signingKey(env), bytes, new TextEncoder().encode(`${id}.${expires}.${version}`));
-  if (!valid) return null;
-  if (allowExpired) return { id, expires: Number(expires), version };
-  if (Number(expires) < Date.now()) return null;
-  const administrator = await adminEntry(env);
-  if (administrator?.version === version) return { id, expires: Number(expires), version, role: 'admin' };
-  if (!(await memberEntries(env)).some(entry => entry.version === version)) return null;
-  return { id, expires: Number(expires), version, role: 'member' };
-}
-function cookieHeader(token) { return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000`; }
-async function unlock(request, env) {
-  const administrator = await adminEntry(env);
-  const entries = [...(await memberEntries(env)), ...(administrator ? [administrator] : [])];
-  if (!entries.length || !env.SESSION_SECRET) throw new ApiError(503, 'access_not_configured', '访问入口尚未配置，请稍后再试。');
-  const ip = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
-  const attempt = accessAttempts.get(ip);
-  if (attempt?.until > Date.now() && attempt.count >= 8) throw new ApiError(429, 'too_many_attempts', '尝试次数较多，请一分钟后再试。');
-  const input = await bodyJSON(request);
-  const code = typeof input.code === 'string' ? input.code.trim() : '';
-  if (!code || code.length > 128) throw new ApiError(400, 'invalid_code', '请输入邀请码。');
-  const supplied = await digest(code);
-  let matched;
-  // 遍历全部固定长度摘要，避免匹配位置影响比较次数。
-  for (const entry of entries) {
-    let different = 0; for (let i = 0; i < entry.hash.length; i++) different |= supplied[i] ^ entry.hash[i];
-    if (!different) matched = entry;
-  }
-  if (!matched) {
-    if (accessAttempts.size > 5000) accessAttempts.clear();
-    accessAttempts.set(ip, { count: attempt?.until > Date.now() ? attempt.count + 1 : 1, until: Date.now() + 60_000 });
-    throw new ApiError(401, 'invalid_code', '邀请码不正确，请检查后重试。');
-  }
-  accessAttempts.delete(ip);
-  const previous = await readSession(request, env, true);
-  const token = await sessionToken(previous?.id || crypto.randomUUID(), Date.now() + 30 * 86400_000, env, matched.version);
-  const response = json({ authenticated: true, role: matched.role });
-  response.headers.set('Set-Cookie', cookieHeader(token));
-  return response;
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  const valid = await crypto.subtle.verify('HMAC', key, Uint8Array.from(signature.match(/../g), v => parseInt(v, 16)), new TextEncoder().encode(`${id}.${expires}.${version}`));
+  return valid ? id : null;
 }
 
 async function bodyJSON(request) {
@@ -92,13 +52,13 @@ async function bodyJSON(request) {
   }
   const bytes = new Uint8Array(size); let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  try { return JSON.parse(new TextDecoder().decode(bytes)); }
+  try { const value = JSON.parse(new TextDecoder().decode(bytes)); if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(); return value; }
   catch { throw new ApiError(400, 'invalid_json', '请求内容无法读取。'); }
 }
 
 function upstreamError(status, code) {
   if (status === 401) return new ApiError(502, 'invalid_api_key', 'OpenAI 密钥验证失败，请联系管理员更新。');
-  if (code === 'insufficient_quota' || status === 402) return new ApiError(402, 'insufficient_quota', 'OpenAI 账户额度不足，请联系管理员充值或调整预算。');
+  if (['insufficient_quota', 'credit_balance_exhausted'].includes(code) || status === 402) return new ApiError(402, 'insufficient_quota', 'OpenAI 账户额度不足，请联系管理员充值或调整预算。');
   if (status === 403) return new ApiError(403, 'model_access_denied', '当前账号暂不能调用所选图像模型，请检查模型权限或组织验证。');
   if (code === 'moderation_blocked' || code === 'content_policy_violation') return new ApiError(400, 'content_blocked', '这次图片请求未通过内容检查，请调整描述或参考图。');
   if (status === 429) return new ApiError(429, 'rate_limited', '模型当前请求较多，请稍后重试。');
@@ -158,6 +118,8 @@ export function imagePayload(input, model, owner) {
   if (input.mask && !input.image) throw new ApiError(400, 'missing_image', '局部编辑需要原图。');
   const style = ['摄影', '插画', '3D'].includes(input.style) ? `\n画面风格：${input.style}。` : '';
   const payload = { model: model.id, prompt: input.prompt.trim() + style, n: input.count, size, quality: input.quality, output_format: 'jpeg', output_compression: 90, safety_identifier: owner };
+  if (input.complexity !== undefined && (!model.complexities?.includes(input.complexity))) throw new ApiError(400, 'invalid_complexity', '所选模型不支持这个思考强度。');
+  if (model.complexities?.length) payload.complexity = input.complexity || 'high';
   if (input.image) payload.images = [{ image_url: validateImage(input.image) }];
   if (input.mask) payload.mask = { image_url: validateImage(input.mask, true) };
   return payload;
@@ -201,16 +163,18 @@ async function generate(request, env, owner) {
   const created = await putJSON(env.BUCKET, jobKey, { state: 'running', started: Date.now() }, { onlyIf: { etagDoesNotMatch: '*' } });
   if (!created) throw new ApiError(409, 'duplicate_request', '这个请求已提交。');
   let release;
+  const startedAt = Date.now();
   try {
     release = await lease(env.BUCKET, `locks/${owner}.json`, input.requestId);
     const data = await upstream(env, payload.images ? '/images/edits' : '/images/generations', payload);
     if (!Array.isArray(data.data) || !data.data.length) throw new ApiError(502, 'empty_output', '模型没有返回图片，请调整描述后再试。');
+    await recordUsage(env, owner, input.requestId, input.model, data.usage || null, data.data.length, startedAt);
     const works = [];
     for (const [index, result] of data.data.slice(0, input.count).entries()) {
       const { bytes, mime } = decodeImage(result.b64_json);
       const id = crypto.randomUUID();
       const timestamp = Date.now();
-      const record = { id, title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, size: data.size || payload.size, parentId: input.parentId || null };
+      const record = { id, title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: data.size || payload.size, parentId: input.parentId || null };
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);
@@ -224,6 +188,22 @@ async function generate(request, env, owner) {
   } finally { if (release) await release().catch(() => {}); }
 }
 
+async function ownWork(env, session, id) {
+  for (const space of session.spaces) {
+    const key = `works/${space}/${id}.json`, file = await env.BUCKET.get(key);
+    if (file) return { record: await file.json(), key, space, etag: file.etag };
+  }
+  return null;
+}
+async function enrichBytes(env, record, space, key, etag) {
+  if (Number.isFinite(record.fileBytes)) return;
+  const image = await env.BUCKET.get(`images/${space}/${record.id}`);
+  if (!image) return;
+  if (Number.isFinite(image.size)) { record.fileBytes = image.size; await image.body?.cancel(); }
+  else record.fileBytes = (await new Response(image.body).arrayBuffer()).byteLength;
+  await putJSON(env.BUCKET, key, record, { onlyIf: { etagMatches: etag } });
+}
+
 export async function handleApi(request, env) {
   const url = new URL(request.url);
   try {
@@ -231,18 +211,25 @@ export async function handleApi(request, env) {
       const origin = request.headers.get('origin');
       if (origin && origin !== url.origin) throw new ApiError(403, 'origin_denied', '请从本站页面发起操作。');
     }
-    if (url.pathname === '/api/unlock' && request.method === 'POST') return await unlock(request, env);
-    if (url.pathname === '/api/session' && request.method === 'DELETE') {
-      const previous = await readSession(request, env, true);
-      const response = json({ authenticated: false });
-      if (previous) response.headers.set('Set-Cookie', cookieHeader(await sessionToken(previous.id, 1, env, previous.version)));
-      return response;
+    if (url.pathname === '/api/unlock') throw new ApiError(410, 'account_required', '网站已升级为账号登录，请使用邀请码注册。');
+    if (['/api/auth/register', '/api/auth/login'].includes(url.pathname) && request.method === 'POST') {
+      return await authenticate(request, env, await bodyJSON(request), url.pathname.endsWith('register') ? 'register' : 'login', await legacySpace(request, env));
     }
-    const session = await readSession(request, env);
-    if (url.pathname === '/api/session' && request.method === 'GET') return json({ authenticated: Boolean(session), role: session?.role || null });
-    if (!session) throw new ApiError(401, 'invite_required', '请先输入邀请码。');
+    if (url.pathname === '/api/session' && request.method === 'DELETE') return await logoutAccount(request, env);
+    const session = await readAccountSession(request, env);
+    if (url.pathname === '/api/session' && request.method === 'GET') return json({ authenticated: Boolean(session), role: session?.role || null, user: session ? publicAccount(session.user) : null });
+    if (!session) throw new ApiError(401, 'account_required', '请先登录账号。');
+    if (url.pathname === '/api/account' && request.method === 'PUT') return await updateAccount(env, session, await bodyJSON(request));
+    if (url.pathname === '/api/budget' && request.method === 'GET') return json(await budgetInfo(env));
+    if (url.pathname === '/api/square' && request.method === 'GET') return json(await listPosts(env, session, url.searchParams.get('cursor')));
+    const sharedAsset = /^\/api\/square\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+    if (sharedAsset && request.method === 'GET') return await squareAsset(env, sharedAsset[1]);
+    const sharedPost = /^\/api\/square\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+    if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      if (url.pathname === '/api/admin/budget' && request.method === 'PUT') return json(await saveBudget(env, await bodyJSON(request)));
+      if (url.pathname === '/api/admin/billing-probe' && request.method === 'POST') return json(await probeBilling(env));
       if (url.pathname === '/api/admin/provider' && request.method === 'GET') return json(await providerInfo(env));
       if (url.pathname === '/api/admin/provider' && request.method === 'PUT') {
         return json(await saveProvider(env, await bodyJSON(request), async key => {
@@ -268,31 +255,58 @@ export async function handleApi(request, env) {
     }
     if (url.pathname === '/api/config' && request.method === 'GET') {
       const models = await availableModels(env, url.searchParams.get('refresh') === '1');
-      return json({ enabled: true, role: session.role, models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
+      return json({ enabled: true, role: session.role, user: publicAccount(session.user), models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
     }
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {
-      const objects = await env.BUCKET.list({ prefix: `works/${owner}/`, limit: 200, ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor') } : {}) });
-      const works = (await Promise.all(objects.objects.map(o => getJSON(env.BUCKET, o.key)))).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
-      return json({ works, cursor: objects.truncated ? objects.cursor : null });
+      const keys = [];
+      for (const space of session.spaces) {
+        let cursor;
+        do {
+          const page = await env.BUCKET.list({ prefix: `works/${space}/`, limit: 200, ...(cursor ? { cursor } : {}) });
+          keys.push(...page.objects.map(item => ({ key: item.key, space })));
+          cursor = page.truncated ? page.cursor : null;
+        } while (cursor);
+      }
+      const shared = await sharedIds(env, session);
+      const works = (await Promise.all(keys.map(async ({ key, space }) => {
+        const file = await env.BUCKET.get(key); if (!file) return null;
+        const record = await file.json();
+        await enrichBytes(env, record, space, key, file.etag);
+        return { ...record, shared: shared.has(record.id) };
+      }))).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
+      return json({ works, cursor: null });
     }
     const asset = /^\/api\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (asset && request.method === 'GET') {
-      const file = await env.BUCKET.get(`images/${owner}/${asset[1]}`);
+      const work = await ownWork(env, session, asset[1]);
+      const file = work && await env.BUCKET.get(`images/${work.space}/${asset[1]}`);
       if (!file) throw new ApiError(404, 'not_found', '图片不存在或你没有访问权限。');
-      return new Response(file.body, { headers: { 'Content-Type': file.httpMetadata?.contentType || 'image/jpeg', 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' } });
+      return new Response(file.body, { headers: { 'Content-Type': file.httpMetadata?.contentType || 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
     }
-    const work = /^\/api\/works\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
-    if (work && ['PATCH', 'DELETE'].includes(request.method)) {
-      const key = `works/${owner}/${work[1]}.json`;
-      const record = await getJSON(env.BUCKET, key);
-      if (!record) throw new ApiError(404, 'not_found', '作品不存在或你没有访问权限。');
-      if (request.method === 'DELETE') { await env.BUCKET.delete([key, `images/${owner}/${work[1]}`]); return json({ ok: true }); }
-      const data = await bodyJSON(request);
-      if (typeof data.favorite !== 'boolean') throw new ApiError(400, 'invalid_favorite', '收藏状态不正确。');
-      record.favorite = data.favorite;
-      await putJSON(env.BUCKET, key, record);
-      return json({ work: record });
+    const workMatch = /^\/api\/works\/([a-zA-Z0-9_-]{12,80})(\/share)?$/.exec(url.pathname);
+    if (workMatch && ['PATCH', 'DELETE', 'POST'].includes(request.method)) {
+      const release = await lease(env.BUCKET, `locks/work-${workMatch[1]}.json`, crypto.randomUUID());
+      try {
+        const work = await ownWork(env, session, workMatch[1]);
+        if (!work) throw new ApiError(404, 'not_found', '作品不存在或你没有访问权限。');
+        const { record, key, space, etag } = work;
+        if (workMatch[2] && request.method === 'POST') {
+          await enrichBytes(env, record, space, key, etag);
+          return json({ post: await shareWork(env, session, record, space) });
+        }
+        if (workMatch[2]) throw new ApiError(405, 'method_not_allowed', '不支持此操作。');
+        if (request.method === 'DELETE') {
+          await unshareWork(env, session, record.id);
+          await env.BUCKET.delete([key, `images/${space}/${record.id}`]);
+          return json({ ok: true });
+        }
+        const data = await bodyJSON(request);
+        if (typeof data.favorite !== 'boolean') throw new ApiError(400, 'invalid_favorite', '收藏状态不正确。');
+        record.favorite = data.favorite;
+        await putJSON(env.BUCKET, key, record);
+        return json({ work: record });
+      } finally { await release(); }
     }
     throw new ApiError(404, 'not_found', '没有找到这个接口。');
   } catch (error) {
