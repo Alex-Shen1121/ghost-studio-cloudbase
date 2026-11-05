@@ -130,3 +130,69 @@ test('相同空间的并发生成互斥，跨来源写请求被拒绝',async t=>
   release();assert.equal((await first).status,200);
   assert.equal((await handleApi(request('images',input(),cookie,'POST',{Origin:'https://elsewhere.test'}),env)).status,403);
 });
+
+async function loginCode(env,code,cookie){const response=await handleApi(request('unlock',{code},cookie),env);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
+
+test('管理员权限由服务端识别，普通访客无法读取或修改后台配置',async t=>{
+  const env=environment(),legacy=await unlock(env);env.ADMIN_INVITE_CODE='test-only-admin.';mockOpenAI(t);
+  const member=await loginCode(env,env.INVITE_CODE),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  assert.equal((await(await handleApi(request('session',null,legacy),env)).json()).role,'member');
+  assert.equal((await(await handleApi(request('session',null,admin),env)).json()).role,'admin');
+  assert.equal((await handleApi(request('unlock',{code:'test-only-admin'}),env)).status,401);
+  for(const path of ['admin/invites','admin/provider']){
+    assert.equal((await handleApi(request(path),env)).status,401);
+    assert.equal((await handleApi(request(path,null,member),env)).status,403);
+    assert.equal((await handleApi(request(path,{role:'admin'},member,'POST'),env)).status,403);
+  }
+  const listed=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  assert.equal(listed.invites.length,1);assert.equal(listed.invites[0].code,env.INVITE_CODE);assert.equal(JSON.stringify(listed).includes(env.ADMIN_INVITE_CODE),false);
+  assert.equal((await handleApi(request('admin/invites',{revision:listed.revision,codes:env.ADMIN_INVITE_CODE},admin),env)).status,400);
+  assert.equal((await handleApi(request('admin/provider',{key:'unused'},member,'PUT'),env)).status,403);
+  assert.equal((await handleApi(request('admin/invites',null,admin),{...env,ADMIN_INVITE_CODE:'changed-admin.'})).status,401);
+});
+
+test('后台批量生成持久保存，停用、修改与删除即时撤销对应会话',async()=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const get=async()=> (await handleApi(request('admin/invites',null,admin),env)).json();
+  const initial=await get();
+  const made=await(await handleApi(request('admin/invites',{revision:initial.revision,count:3,label:'朋友'},admin),env)).json();
+  const records=made.invites.filter(row=>made.createdIds.includes(row.id));assert.equal(records.length,3);assert.equal(new Set(records.map(row=>row.code)).size,3);
+  for(const row of records)assert.match(row.code,/^YJ-[A-F0-9]{20}$/);
+  assert.equal((await(await handleApi(request('admin/invites',null,admin),{...env,INVITE_CODE:'unused-new-seed'})).json()).invites.length,4);
+  const member=await loginCode(env,records[0].code),other=await loginCode(env,records[1].code);
+  let response=await handleApi(request('admin/invites/'+records[0].id,{revision:made.revision,enabled:false},admin,'PATCH'),env);assert.equal(response.status,200);
+  assert.equal((await handleApi(request('works',null,member),env)).status,401);assert.equal((await handleApi(request('works',null,other),env)).status,200);
+  let data=await response.json();response=await handleApi(request('admin/invites/'+records[0].id,{revision:data.revision,enabled:true,code:'changed-member-code'},admin,'PATCH'),env);assert.equal(response.status,200);
+  assert.equal((await handleApi(request('unlock',{code:records[0].code}),env)).status,401);
+  const changed=await loginCode(env,'changed-member-code',member);assert.equal(changed.split('.')[0],member.split('.')[0]);
+  data=await response.json();response=await handleApi(request('admin/invites/'+records[0].id,{revision:data.revision},admin,'DELETE'),env);assert.equal(response.status,200);
+  assert.equal((await handleApi(request('works',null,changed),env)).status,401);assert.equal((await get()).invites.length,3);
+});
+
+test('后台并发修改使用版本保护，不会覆盖另一个管理员的更新',async()=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const before=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  const results=await Promise.all(['first-new-code','second-new-code'].map(code=>handleApi(request('admin/invites',{revision:before.revision,codes:code},admin),env)));
+  assert.deepEqual(results.map(response=>response.status).sort(),[200,409]);
+  const after=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(after.invites.length,2);
+});
+
+test('API Key 验证后加密保存，不向浏览器返回明文，并立即用于模型请求',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const key='sk-'+('test-only-secret-'.repeat(4));let usedKey='';
+  t.mock.method(globalThis,'fetch',async(url,options)=>{usedKey=options.headers.Authorization;return Response.json({data:modelIds.map(id=>({id}))});});
+  const info=await(await handleApi(request('admin/provider',null,admin),env)).json();assert.equal(info.revision,null);assert.equal(JSON.stringify(info).includes(env.OPENAI_API_KEY),false);
+  const saved=await handleApi(request('admin/provider',{revision:null,key},admin,'PUT'),env);assert.equal(saved.status,200);assert.equal(usedKey,'Bearer '+key);
+  const data=await saved.json();assert.equal(data.source,'saved');assert.equal(data.modelCount,modelIds.length);assert.equal(JSON.stringify(data).includes(key),false);
+  const file=await env.BUCKET.get('settings/openai.json');const ciphertext=await file.json();assert.equal(JSON.stringify(ciphertext).includes(key),false);assert.ok(ciphertext.ciphertext);
+  const config=await handleApi(request('config?refresh=1',null,member),env);assert.equal(config.status,200);assert.equal(usedKey,'Bearer '+key);
+  assert.equal((await handleApi(request('admin/provider',{revision:null,key},admin,'PUT'),env)).status,409);
+  assert.equal((await handleApi(request('admin/provider',{revision:data.revision,key},admin,'PUT',{Origin:'https://elsewhere.test'}),env)).status,403);
+});
+
+test('无效 API Key 不覆盖现有配置',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  t.mock.method(globalThis,'fetch',async()=>Response.json({error:{code:'invalid_api_key',message:'测试中的无效密钥'}},{status:401}));
+  const response=await handleApi(request('admin/provider',{revision:null,key:'sk-'+('invalid-test-key-'.repeat(4))},admin,'PUT'),env);
+  assert.equal(response.status,400);assert.equal(await env.BUCKET.get('settings/openai.json'),null);
+});

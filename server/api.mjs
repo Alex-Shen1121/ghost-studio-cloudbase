@@ -1,3 +1,9 @@
+import { ApiError } from './errors.mjs';
+import { adminEntry, memberEntries, loadInvites, changeInvites } from './invites.mjs';
+import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
+import { modelCapabilities, sizeError, ratioOf, dimensions } from '../public/image-options.mjs';
+export { ApiError } from './errors.mjs';
+
 const API_ORIGIN = 'https://api.openai.com/v1';
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_IMAGE = 3 * 1024 * 1024;
@@ -7,39 +13,19 @@ let modelCache = null;
 const SESSION_COOKIE = 'yingjian_session';
 const accessAttempts = new Map();
 
-export class ApiError extends Error {
-  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
-}
-
 function json(value, status = 200) {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
 }
 
-export function capabilities(id) {
-  const modern = /^gpt-image-2(?:\.|-|$)/.test(id);
-  const extended = /^gpt-image-2\.[56](?:-|$)/.test(id);
-  return {
-    id,
-    snapshot: /-\d{4}-\d{2}-\d{2}$/.test(id),
-    ratios: modern ? ['1:1', '3:2', '2:3', '4:5', '9:16', '16:9'] : ['1:1', '3:2', '2:3'],
-    qualities: extended ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high'],
-    sizes: modern ? { '1:1': '1024x1024', '3:2': '1536x1024', '2:3': '1024x1536', '4:5': '1024x1280', '9:16': '1008x1792', '16:9': '1792x1008' } : { '1:1': '1024x1024', '3:2': '1536x1024', '2:3': '1024x1536' },
-  };
-}
+export const capabilities = modelCapabilities;
 
 function configured(env) {
-  if (!env.OPENAI_API_KEY) throw new ApiError(503, 'not_configured', '图片服务尚未配置，请联系管理员。');
   if (!env.BUCKET) throw new ApiError(503, 'storage_unavailable', '作品存储尚未就绪，请稍后再试。');
 }
 
 function hex(bytes) { return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join(''); }
 async function digest(value) { return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
 async function signingKey(env) { return crypto.subtle.importKey('raw', new TextEncoder().encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); }
-async function inviteEntries(env) {
-  const codes = [...new Set((env.INVITE_CODE || '').split(/[,，\r\n]+/).map(code => code.trim()).filter(Boolean))];
-  if (codes.some(code => code.length > 128)) throw new ApiError(503, 'invalid_access_config', '邀请码配置格式不正确，请联系管理员。');
-  return Promise.all(codes.map(async code => { const hash = await digest(code); return { hash, version: hex(hash).slice(0, 16) }; }));
-}
 async function sessionToken(id, expires, env, version) {
   const payload = `${id}.${expires}.${version}`;
   return payload + '.' + hex(await crypto.subtle.sign('HMAC', await signingKey(env), new TextEncoder().encode(payload)));
@@ -52,12 +38,18 @@ async function readSession(request, env, allowExpired = false) {
   if (extra || !ID.test(id || '') || !/^\d{1,16}$/.test(expires || '') || !/^[a-f0-9]{16}$/.test(version || '') || !/^[a-f0-9]{64}$/.test(signature || '')) return null;
   const bytes = Uint8Array.from(signature.match(/../g), v => parseInt(v, 16));
   const valid = await crypto.subtle.verify('HMAC', await signingKey(env), bytes, new TextEncoder().encode(`${id}.${expires}.${version}`));
-  if (!valid || (!allowExpired && (Number(expires) < Date.now() || !(await inviteEntries(env)).some(entry => entry.version === version)))) return null;
-  return { id, expires: Number(expires), version };
+  if (!valid) return null;
+  if (allowExpired) return { id, expires: Number(expires), version };
+  if (Number(expires) < Date.now()) return null;
+  const administrator = await adminEntry(env);
+  if (administrator?.version === version) return { id, expires: Number(expires), version, role: 'admin' };
+  if (!(await memberEntries(env)).some(entry => entry.version === version)) return null;
+  return { id, expires: Number(expires), version, role: 'member' };
 }
 function cookieHeader(token) { return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000`; }
 async function unlock(request, env) {
-  const entries = await inviteEntries(env);
+  const administrator = await adminEntry(env);
+  const entries = [...(await memberEntries(env)), ...(administrator ? [administrator] : [])];
   if (!entries.length || !env.SESSION_SECRET) throw new ApiError(503, 'access_not_configured', '访问入口尚未配置，请稍后再试。');
   const ip = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
   const attempt = accessAttempts.get(ip);
@@ -80,7 +72,7 @@ async function unlock(request, env) {
   accessAttempts.delete(ip);
   const previous = await readSession(request, env, true);
   const token = await sessionToken(previous?.id || crypto.randomUUID(), Date.now() + 30 * 86400_000, env, matched.version);
-  const response = json({ authenticated: true });
+  const response = json({ authenticated: true, role: matched.role });
   response.headers.set('Set-Cookie', cookieHeader(token));
   return response;
 }
@@ -115,7 +107,7 @@ function upstreamError(status, code) {
   return new ApiError(502, 'upstream_error', 'OpenAI 暂时未能完成请求，请稍后重试。');
 }
 
-async function upstream(env, path, body, timeout = 180_000) {
+async function upstream(env, path, body, timeout = 240_000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
@@ -152,13 +144,20 @@ function validateImage(data, mask = false) {
 export function imagePayload(input, model, owner) {
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 2000) throw new ApiError(400, 'invalid_prompt', '请填写 1 到 2000 字的图片描述。');
   if (![1, 2, 4].includes(input.count)) throw new ApiError(400, 'invalid_count', '每次可以生成 1、2 或 4 张图片。');
-  if (!model.ratios.includes(input.ratio)) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
+  if (!model.ratios.includes(input.ratio) && !(model.customSize && input.ratio === 'custom')) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
+  const size = input.size === undefined ? model.sizes[input.ratio] : input.size;
+  const error = sizeError(size, model);
+  if (error) throw new ApiError(400, 'invalid_size', error);
+  if (input.ratio !== 'custom') {
+    const [a, b] = input.ratio.split(':').map(Number), value = dimensions(size);
+    if (value.width * b !== value.height * a) throw new ApiError(400, 'invalid_size', '图片尺寸与所选比例不一致。');
+  }
   if (!model.qualities.includes(input.quality)) throw new ApiError(400, 'invalid_quality', '所选模型不支持这个画质。');
   if (!['generate', 'edit'].includes(input.mode)) throw new ApiError(400, 'invalid_mode', '请选择生图或编辑模式。');
   if (input.mode === 'edit' && !input.image) throw new ApiError(400, 'missing_image', '请先选择要编辑的图片。');
   if (input.mask && !input.image) throw new ApiError(400, 'missing_image', '局部编辑需要原图。');
   const style = ['摄影', '插画', '3D'].includes(input.style) ? `\n画面风格：${input.style}。` : '';
-  const payload = { model: model.id, prompt: input.prompt.trim() + style, n: input.count, size: model.sizes[input.ratio], quality: input.quality, output_format: 'jpeg', output_compression: 90, safety_identifier: owner };
+  const payload = { model: model.id, prompt: input.prompt.trim() + style, n: input.count, size, quality: input.quality, output_format: 'jpeg', output_compression: 90, safety_identifier: owner };
   if (input.image) payload.images = [{ image_url: validateImage(input.image) }];
   if (input.mask) payload.mask = { image_url: validateImage(input.mask, true) };
   return payload;
@@ -211,7 +210,7 @@ async function generate(request, env, owner) {
       const { bytes, mime } = decodeImage(result.b64_json);
       const id = crypto.randomUUID();
       const timestamp = Date.now();
-      const record = { id, title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio, quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, size: data.size || payload.size, parentId: input.parentId || null };
+      const record = { id, title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, size: data.size || payload.size, parentId: input.parentId || null };
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);
@@ -228,7 +227,7 @@ async function generate(request, env, owner) {
 export async function handleApi(request, env) {
   const url = new URL(request.url);
   try {
-    if (['POST', 'PATCH', 'DELETE'].includes(request.method)) {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
       const origin = request.headers.get('origin');
       if (origin && origin !== url.origin) throw new ApiError(403, 'origin_denied', '请从本站页面发起操作。');
     }
@@ -240,13 +239,36 @@ export async function handleApi(request, env) {
       return response;
     }
     const session = await readSession(request, env);
-    if (url.pathname === '/api/session' && request.method === 'GET') return json({ authenticated: Boolean(session) });
+    if (url.pathname === '/api/session' && request.method === 'GET') return json({ authenticated: Boolean(session), role: session?.role || null });
     if (!session) throw new ApiError(401, 'invite_required', '请先输入邀请码。');
+    if (url.pathname.startsWith('/api/admin/')) {
+      if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      if (url.pathname === '/api/admin/provider' && request.method === 'GET') return json(await providerInfo(env));
+      if (url.pathname === '/api/admin/provider' && request.method === 'PUT') {
+        return json(await saveProvider(env, await bodyJSON(request), async key => {
+          let models;
+          try { models = await availableModels({ ...env, OPENAI_API_KEY: key }, true); }
+          catch (error) { if (error.code === 'invalid_api_key') throw new ApiError(400, 'invalid_api_key', '密钥验证失败，请检查复制是否完整。'); throw error; }
+          if (!models.length) throw new ApiError(400, 'no_image_models', '这个密钥没有返回可用的 GPT Image 模型。');
+          return models.length;
+        }));
+      }
+      if (url.pathname === '/api/admin/invites' && request.method === 'GET') return json((await loadInvites(env)).data);
+      if (url.pathname === '/api/admin/invites' && request.method === 'POST') return json(await changeInvites(env, await bodyJSON(request)));
+      const invitation = /^\/api\/admin\/invites\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+      if (invitation && ['PATCH', 'DELETE'].includes(request.method)) return json(await changeInvites(env, await bodyJSON(request), invitation[1], request.method === 'DELETE'));
+      throw new ApiError(404, 'not_found', '没有找到这个管理接口。');
+    }
     configured(env);
     const owner = session.id;
+    if (url.pathname === '/api/config' || url.pathname === '/api/images') {
+      const key = await activeApiKey(env);
+      if (!key) throw new ApiError(503, 'not_configured', '图片服务尚未配置，请联系管理员。');
+      env = { ...env, OPENAI_API_KEY: key };
+    }
     if (url.pathname === '/api/config' && request.method === 'GET') {
       const models = await availableModels(env, url.searchParams.get('refresh') === '1');
-      return json({ enabled: true, models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
+      return json({ enabled: true, role: session.role, models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
     }
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {
