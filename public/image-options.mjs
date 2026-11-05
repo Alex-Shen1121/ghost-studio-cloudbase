@@ -48,12 +48,12 @@ export function sizeError(size, model) {
 export function sizePresets(model, ratio) {
   const standard = model.sizes[ratio];
   if (!standard) return [];
-  const values = [{ id: 'standard', label: '标准', size: standard }];
+  const values = [{ id: 'standard', label: '1080P 档', size: standard }];
   if (!model.customSize) return values;
   const [a0, b0] = ratio.split(':').map(Number), divisor = gcd(a0, b0), a = a0 / divisor, b = b0 / divisor;
   const { maxEdge, maxPixels, step } = model.limits;
   const ceiling = Math.min(maxEdge / Math.max(a, b), Math.sqrt(maxPixels / (a * b)));
-  for (const [id, label, edge] of [['high', '高清', 2048], ['ultra', '超清', maxEdge]]) {
+  for (const [id, label, edge] of [['high', '2K 档', 2048], ['ultra', '4K 档', maxEdge]]) {
     const k = Math.floor(Math.min(edge / Math.max(a, b), ceiling) / step) * step;
     const size = `${a * k}x${b * k}`;
     if (!sizeError(size, model) && !values.some(value => value.size === size)) values.push({ id, label, size });
