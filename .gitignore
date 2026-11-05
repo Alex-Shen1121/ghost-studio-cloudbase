@@ -4,3 +4,10 @@ font-source.css
 .DS_Store
 *.tar.gz
 *.zip
+dist/
+.env*
+.dev.vars*
+.sites-runtime/
+.wrangler/
+node_modules/
+.vercel/

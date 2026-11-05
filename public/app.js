@@ -1,0 +1,241 @@
+/* 映间图片工作台：邀请码校验、图像 API 与作品存储均由服务端处理。 */
+const icons = {
+  create:'<path d="M12 3v5m0 8v5M3 12h5m8 0h5M5.5 5.5 9 9m6 6 3.5 3.5m0-13L15 9m-6 6-3.5 3.5"/>',
+  image:'<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
+  edit:'<path d="m15 4 5 5M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15Z"/>',
+  grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  layers:'<path d="m12 3 10 6-10 6L2 9Zm-10 12 10 6 10-6M2 15l10 6 10-6"/>',
+  invite:'<path d="M3 6h18v4a2 2 0 0 0 0 4v4H3v-4a2 2 0 0 0 0-4Z"/><path d="M15 6v3m0 6v3m0-7v2"/>',
+  settings:'<path d="M12 8v8m-4-4h8"/><path d="m9 3-1 3-3 1-2 5 2 5 3 1 1 3h6l1-3 3-1 2-5-2-5-3-1-1-3Z"/>',
+  help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 2-2.5 2-2.5 4m0 3h.01"/>',
+  lock:'<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  arrow:'<path d="M5 12h14m-5-5 5 5-5 5"/>',
+  down:'<path d="m7 10 5 5 5-5"/>',
+  chevron:'<path d="m9 5 7 7-7 7"/>',
+  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
+  heart:'<path d="M20.5 4.5a5 5 0 0 0-7 0L12 6l-1.5-1.5a5 5 0 0 0-7 7L12 20l8.5-8.5a5 5 0 0 0 0-7Z"/>',
+  refresh:'<path d="M20 10a8 8 0 0 0-14-5L3 8m0-5v5h5m-4 6a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
+  upload:'<path d="M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6"/>',
+  expand:'<path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5"/>',
+  close:'<path d="m6 6 12 12M6 18 18 6"/>',
+  sliders:'<path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/>',
+  menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',
+  search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V3H3v12h5"/>',
+  brush:'<path d="m13 14 7-9a2 2 0 0 0-3-3l-8 8m-1 2c-4 0-2 6-6 7 7 3 11-4 6-7Z"/>',
+  trash:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
+  check:'<path d="m5 12 4 4L19 6"/>',
+  clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+  more:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'
+};
+const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${icons[name] || icons.image}</svg>`;
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const STORAGE = 'yingjian-live-v1';
+const qualityLabels={low:'快速',medium:'标准',high:'精细',xhigh:'极精细',max:'最高'};
+let apiSettings={authenticated:false,enabled:false,models:[],loading:true,error:''};
+let selectedModel='';
+const architecturePrompt = '一座面朝大海的粉色拱门建筑，午后阳光，橄榄树的影子落在石灰岩地面上。极简构图，真实建筑摄影，安静而梦幻。';
+const stillLifePrompt = '钴蓝色透明玻璃花瓶，插着两枝橙红色马蹄莲，旁边一颗柠檬。浅杏粉背景，阳光与玻璃折射，高级静物摄影。';
+const samples = [
+  {id:'architecture',title:'海风经过的地方',prompt:architecturePrompt,image:'assets/architecture.jpg',ratio:'3:2',quality:'精细',style:'摄影',created:'2026-11-05 14:32',favorite:false,sample:true},
+  {id:'still-life',title:'一束午后的光',prompt:stillLifePrompt,image:'assets/still-life.jpg',ratio:'4:5',quality:'精细',style:'摄影',created:'2026-11-05 14:18',favorite:true,sample:true}
+];
+const initial = {works:[],defaultQuality:'快速',selectedModel:''};
+let saved;
+try { saved=JSON.parse(localStorage.getItem(STORAGE)); } catch { saved=null; }
+let state={...structuredClone(initial),defaultQuality:saved?.defaultQuality||'快速',selectedModel:saved?.selectedModel||''};
+let route='create', prompt=architecturePrompt, ratio='3:2', quality=state.defaultQuality, style='摄影', count=1;
+let selectedId='architecture', reference=null, filter='all', query='', busy=false, drawing=false, brushSize=36, jobTimer;
+const app=document.getElementById('app'), modal=document.getElementById('modal');
+function persist(){try{localStorage.setItem(STORAGE,JSON.stringify({defaultQuality:state.defaultQuality,selectedModel}));}catch{}}
+function current(){return state.works.find(w=>w.id===selectedId)||samples.find(w=>w.id===selectedId)||state.works[0]||samples[0];}
+function brand(){return '<a class="brand" href="#create" aria-label="映间创作工作台"><img src="assets/mark.svg" alt=""><strong>映间</strong></a>';}
+const navigation=[['create','create','创作工作台'],['library','grid','我的作品'],['templates','layers','灵感模板']];
+function navLinks(){return navigation.map(([key,ico,label])=>`<a class="nav-item" href="#${key}" ${route===key||(route==='edit'&&key==='create')?'aria-current="page"':''}>${icon(ico)}<span>${label}</span></a>`).join('');}
+function shell(content){
+  app.innerHTML=`<div class="app-shell"><aside class="sidebar" aria-label="主要导航">${brand()}<p class="brand-sub">私人创作空间</p><nav class="nav-list">${navLinks()}</nav><div class="sidebar-bottom"><div class="connection-note"><span class="inline">${icon('check')}访问已解锁</span><p>${apiSettings.models.length} 个图像模型可选</p></div><button class="nav-item preview-link" data-action="help">${icon('help')}使用帮助</button><button class="nav-item preview-link" data-action="logout">${icon('lock')}退出空间</button></div></aside><div class="main-wrap"><header class="mobile-bar">${brand()}<div class="inline"><span class="small muted">${apiSettings.models.length} 个模型</span><button class="icon-btn" aria-label="打开导航菜单" data-action="menu">${icon('menu')}</button></div></header><main class="main" id="main">${content}</main></div><nav class="bottom-nav" aria-label="手机导航">${navigation.map(([key,ico,label])=>`<a href="#${key}" ${route===key||(route==='edit'&&key==='create')?'aria-current="page"':''}>${icon(ico)}<span>${({create:'创作',library:'作品',templates:'灵感'})[key]}</span></a>`).join('')}</nav></div>`;
+}
+function header(title,subtitle,actions=''){return `<header class="page-header"><div><h1>${title}</h1><p class="page-sub">${subtitle}</p></div><div class="header-actions">${actions||`<span class="quiet-status">${icon('lock')}仅自己可见</span><button class="text-btn" data-action="refresh-models" aria-label="刷新模型列表">${icon('refresh')}模型列表</button>`}</div></header>`;}
+function parameters(context='main'){return `<div class="parameters"><div class="settings-block"><div class="setting-label">画面风格<span>选一种感觉</span></div><div class="choice-row style-choices">${['摄影','插画','3D','不限定'].map(s=>`<button class="choice" data-option="style" data-value="${s}" aria-pressed="${style===s}">${s}</button>`).join('')}</div></div><div class="settings-block"><div class="setting-label">图片比例<span>按用途选择</span></div><div class="choice-row">${ratioOptions().map(s=>`<button class="choice" data-option="ratio" data-value="${s}" aria-pressed="${ratio===s}"><span class="ratio-shape ${s==='3:2'?'landscape':s==='1:1'?'':'portrait'}"></span>${s}</button>`).join('')}</div></div><div class="settings-block settings-row"><div><label class="setting-label" for="quality-${context}">生成质量</label><select class="select-control" id="quality-${context}" data-option="quality">${qualityOptions().map(q=>`<option ${quality===q?'selected':''}>${q}</option>`).join('')}</select></div><div><label class="setting-label" for="count-${context}">生成数量</label><select class="select-control" id="count-${context}" data-option="count">${[1,2,4].map(n=>`<option value="${n}" ${count===n?'selected':''}>${n} 张</option>`).join('')}</select></div></div></div>`;}
+function composer(){const edit=route==='edit';return `<section class="composer" aria-label="创作参数"><nav class="mode-tabs" aria-label="创作模式"><a href="#create" class="mode-tab ${!edit?'active':''}" ${!edit?'aria-current="page"':''}>${icon('create')}文字生图</a><a href="#edit" class="mode-tab ${edit?'active':''}" ${edit?'aria-current="page"':''}>${icon('edit')}图片编辑</a></nav>${modelPicker()}<div class="field-header"><label for="prompt">${edit?'想怎么修改？':'画面描述'}</label><button class="text-btn" data-action="inspiration">${icon('refresh')}换个灵感</button></div><div class="prompt-box"><textarea class="prompt" id="prompt" maxlength="2000" aria-describedby="prompt-hint" placeholder="描述主体、场景和风格，让想象有画面。">${esc(prompt)}</textarea><div class="prompt-footer"><span id="prompt-hint">${edit?'保留喜欢的部分，只调整你想改变的':'把细节说清楚，画面会更接近想象'}</span><button class="icon-btn" data-action="clear-prompt" aria-label="清空描述">${icon('close')}</button></div></div>${reference?`<div class="uploaded"><img src="${reference.url}" alt="上传的参考图"><div class="file-name">${esc(reference.name)}</div><button class="icon-btn" data-action="remove-upload" aria-label="移除参考图">${icon('close')}</button></div>`:''}<button class="upload-control" data-action="upload">${icon('plus')}<span>${edit?'上传要编辑的图片':'添加参考图'} <span class="muted">· 可选</span></span></button><input type="file" id="upload" accept="image/png,image/jpeg,image/webp" hidden>${parameters()}<div class="parameter-summary"><span id="summary-ratio">${ratio}</span><span id="summary-quality">${quality}</span><span id="summary-count">${count} 张</span><button class="text-btn" data-action="parameters">${icon('sliders')}参数</button></div><div class="generate-area"><button class="btn primary wide generate-btn" data-action="generate" ${busy?'disabled':''}>${icon('create')}<span>${busy?'正在生成…':edit?'生成新版本':'生成图片'}</span>${!busy?icon('arrow'):''}</button><div class="generate-meta"><span id="cost">由空间主人提供服务</span><span class="inline">${icon('lock')}私密创作</span></div><p class="error-inline" id="prompt-error" role="alert"></p></div></section>`;}
+function preview(){const edit=route==='edit';const w=edit&&reference?uploadWork():current();const src=w.image;return `<section class="preview-column" aria-label="图片预览"><div class="preview-heading"><h2>${edit?'编辑画布':'创作预览'}</h2><div class="preview-actions"><button class="icon-btn favorite-btn ${w.favorite?'saved':''}" data-action="favorite" data-id="${w.id}" aria-label="${w.favorite?'取消收藏':'收藏图片'}">${icon('heart')}</button><button class="icon-btn" data-action="expand" data-id="${w.id}" aria-label="放大查看">${icon('expand')}</button></div></div>${edit?`<div class="edit-toolbar"><button class="btn ${!drawing?'selected':''}" data-action="edit-whole">${icon('edit')}整图修改</button><button class="btn ${drawing?'selected':''}" data-action="edit-area">${icon('brush')}涂选区域</button><button class="icon-btn" data-action="clear-mask" aria-label="清除选区">${icon('refresh')}</button>${drawing?`<label class="brush-size">画笔<input type="range" min="10" max="80" value="${brushSize}" id="brush-size" aria-label="画笔大小"></label>`:''}</div>`:''}<div class="preview-stage ${edit?'editing-stage':''}"><img class="preview-image" src="${src}" alt="${esc(edit&&reference?reference.name:w.title)}"><span class="image-tag">${edit&&reference?'上传原图':w.sample?'示例作品':w.live?'已保存':'上传原图'}</span>${edit?`<canvas id="mask" class="mask-canvas ${drawing?'drawing':''}" aria-label="局部编辑涂选区域"></canvas>`:''}<button class="icon-btn expand-btn" data-action="expand" data-id="${w.id}" aria-label="查看原图">${icon('expand')}</button>${busy?`<div class="loading-overlay" role="status"><div class="spinner"></div><strong>正在生成图片</strong><p>完成后会自动保存到作品库。<br>请保持页面打开，避免重复提交。</p><span class="small muted">${esc(selectedModel)}</span></div>`:''}</div><div class="image-bottom"><div><h3>${esc(edit&&reference?'上传的参考图':w.title)}</h3><p>${esc(w.ratio)} · ${esc(w.quality)}${w.id==='uploaded-reference'?'':'画质 · '+(w.sample?'示例':esc(w.created.slice(11)))}</p></div><div class="image-actions"><button class="btn" data-action="continue-edit">${icon('edit')}继续修改</button><button class="btn" data-action="download" data-id="${w.id}">${icon('download')}下载</button></div></div><div class="version-heading"><h2>${edit?'版本记录':'最近的画面'}</h2><a class="text-btn" href="#library">查看全部 ${icon('chevron')}</a></div><div class="version-list">${state.works.slice(0,3).map(v=>`<button class="version-thumb ${selectedId===v.id?'active':''}" data-action="select" data-id="${v.id}" aria-label="预览${esc(v.title)}"><img src="${v.image}" alt=""><span>${esc(v.title)}</span></button>`).join('')}<button class="version-thumb new-version" data-action="new" aria-label="开始新的创作">${icon('plus')}<span>新想法</span></button></div><p class="workspace-note">${icon('help')}<span>${edit?'涂选后描述修改内容，每次修改保留为独立版本。':'选择模型后开始创作，结果会自动保存。'}</span></p></section>`;}
+function renderWorkspace(){shell(header(route==='edit'?'图片编辑':'创作工作台',route==='edit'?'一点调整，让画面更接近想象。':'把脑海里的那一幕，留在这里。')+`<div class="workspace">${composer()}${preview()}</div>`);setupCanvas();}
+function filteredWorks(){return state.works.filter(w=>(filter!=='favorites'||w.favorite)&&(!query||(w.title+' '+w.prompt).toLowerCase().includes(query.toLowerCase())));}
+function artwork(w){return `<article class="artwork"><div class="artwork-media"><button class="artwork-open" data-action="expand" data-id="${w.id}" aria-label="查看${esc(w.title)}"><img src="${w.image}" alt="${esc(w.title)}" loading="lazy"></button><button class="icon-btn favorite-btn ${w.favorite?'saved':''}" data-action="favorite" data-id="${w.id}" aria-label="${w.favorite?'取消收藏':'收藏'}${esc(w.title)}">${icon('heart')}</button></div><div class="artwork-info"><div><h3>${esc(w.title)}</h3><p>${esc(w.ratio)} · ${w.sample?'示例作品':w.model||'已保存'}</p></div><button class="icon-btn" data-action="work-menu" data-id="${w.id}" aria-label="${esc(w.title)}的更多操作">${icon('more')}</button></div></article>`;}
+function galleryContent(){const rows=filteredWorks();return rows.length?rows.map(artwork).join(''):`<div class="empty-state"><h2>${query?'还没有匹配的作品':filter==='favorites'?'把喜欢的画面留在这里':'你的第一张作品，还在想象里'}</h2><p>${query?'试试其他名称或描述。':filter==='favorites'?'点击图片旁的爱心，即可收藏。':'从一句描述开始，把它变成画面。'}</p><button class="btn" data-action="${query?'clear-search':'new'}">${query?'清除搜索':'开始创作'}</button></div>`;}
+function renderLibrary(){shell(header('我的作品','每一次灵感，都有迹可循。',`<a class="btn ink" href="#create">${icon('plus')}新的创作</a>`)+`<div class="filter-bar"><div class="filter-tabs"><button data-action="filter" data-filter="all" aria-pressed="${filter==='all'}">全部作品 <span class="num">${state.works.length}</span></button><button data-action="filter" data-filter="favorites" aria-pressed="${filter==='favorites'}">我的收藏 <span class="num">${state.works.filter(w=>w.favorite).length}</span></button></div><div class="search-field">${icon('search')}<input id="search" type="search" value="${esc(query)}" placeholder="搜索作品或描述" aria-label="搜索作品或描述"></div></div><section class="gallery-grid" id="gallery" aria-label="作品列表">${galleryContent()}</section><p class="workspace-note">${icon('lock')}作品保存在当前浏览器对应的私人空间中。</p>`);}
+const templates=[['头像写真','一张自然、松弛、有温度的个人头像。','自然光下的人像写真，干净的浅灰背景，柔和侧光，胶片摄影，真实皮肤质感，安静放松。','4:5'],['文章封面','为一个主题找到合适的视觉表达。','一本打开的书，纸张化为轻盈的白鸟飞向天空，极简编辑插画，柔和蓝色，留出标题空间。','3:2'],['产品摄影','让产品成为画面的中心。','一瓶琥珀色香水放在天然石材上，柔和阳光透过玻璃，米白背景，精致商业产品摄影。','4:5'],['手机壁纸','留一片风景在日常里。','层叠的蓝绿色山峰，晨雾，辽阔的天空，静谧胶片摄影，无人物，无文字。','9:16']];
+function renderTemplates(){shell(header('灵感模板','从一个好想法开始。')+`<section class="template-feature" aria-label="精选灵感">${samples.map((w,i)=>`<article class="template-card"><img src="${w.image}" alt="${esc(w.title)}"><div class="template-info"><div class="inline"><h2>${i?'艺术静物':'建筑与空间'}</h2><span class="spacer"></span><span class="small muted">${w.ratio}</span></div><p>${i?'让光线、色彩与材质，讲述一个小故事。':'在真实与想象之间，建一处属于你的地方。'}</p><button class="btn" data-action="use-template" data-template="${w.id}">使用这个灵感 ${icon('arrow')}</button></div></article>`).join('')}</section><div class="section-heading"><h2>你也可以从这里开始</h2></div><section class="template-list" aria-label="用途模板">${templates.map(([name,desc],i)=>`<div class="template-row"><div><h3>${name}</h3><p>${desc}</p></div><button class="btn ghost" data-action="use-template" data-template="${i}" aria-label="使用${name}模板">${icon('arrow')}</button></div>`).join('')}</section>`);}
+function render(){if(!apiSettings.authenticated){renderGate();return;}if(['create','edit'].includes(route))renderWorkspace();else if(route==='library')renderLibrary();else renderTemplates();}
+function navigate(){const next=location.hash.slice(1).split('?')[0]||'create';route=['create','edit','library','templates'].includes(next)?next:'create';if(route==='edit'&&prompt===architecturePrompt)prompt='保留建筑的结构，把午后光线改成柔和的日落氛围。';if(modal.open)modal.close();render();window.scrollTo(0,0);}
+function toast(message){const el=document.getElementById('toast');el.textContent=message;el.classList.add('visible');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('visible'),3500);}
+function openDialog(title,body,classes=''){modal.className=classes;modal.innerHTML=`<header class="dialog-heading"><h2 id="dialog-title">${title}</h2><button class="icon-btn" data-action="close-modal" aria-label="关闭弹窗">${icon('close')}</button></header>${body}`;modal.showModal();}
+function closeDialog(){modal.close();}
+function uploadWork(){return {id:'uploaded-reference',title:reference.name,prompt,ratio:reference.width+' × '+reference.height,quality:'原图',image:reference.url,sample:false,created:'',favorite:false};}
+function showImage(id){const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||current();openDialog(esc(w.title),`<img src="${w.image}" alt="${esc(w.title)}"><p class="dialog-copy">${esc(w.prompt)}</p><p class="small muted">${w.sample?'示例作品':w.live?'已保存':'上传原图'} · ${esc(w.ratio)} · ${esc(w.quality)}</p><div class="dialog-actions"><button class="btn" data-action="use-work" data-id="${w.id}">${icon('copy')}复用描述</button><button class="btn" data-action="edit-work" data-id="${w.id}">${icon('edit')}编辑图片</button><button class="btn ink" data-action="download" data-id="${w.id}">${icon('download')}下载图片</button></div>`,'dialog-image');}
+function updateParameters(){document.querySelectorAll('.parameters').forEach(el=>{el.outerHTML=parameters(el.closest('dialog')?'sheet':'main');});const summary=document.querySelector('.parameter-summary');if(summary){document.getElementById('summary-ratio').textContent=ratio;document.getElementById('summary-quality').textContent=quality;document.getElementById('summary-count').textContent=count+' 张';}const c=document.getElementById('cost');if(c)c.textContent='由空间主人提供服务';}
+function nowText(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date());}
+function setupCanvas(){const c=document.getElementById('mask');if(!c||!drawing)return;const img=document.querySelector('.preview-image');const size=()=>{c.width=img.naturalWidth||1200;c.height=img.naturalHeight||800;};if(img.complete)size();else img.addEventListener('load',size,{once:true});const ctx=c.getContext('2d');let down=false;function position(e){const r=c.getBoundingClientRect();return [(e.clientX-r.left)/r.width*c.width,(e.clientY-r.top)/r.height*c.height];}c.onpointerdown=e=>{down=true;c.setPointerCapture(e.pointerId);const [x,y]=position(e);ctx.beginPath();ctx.moveTo(x,y);paint(e);};function paint(e){if(!down)return;const [x,y]=position(e);ctx.strokeStyle='rgba(184,51,106,0.48)';ctx.lineWidth=brushSize*c.width/c.getBoundingClientRect().width;ctx.lineCap='round';ctx.lineJoin='round';ctx.lineTo(x,y);ctx.stroke();ctx.beginPath();ctx.moveTo(x,y);}c.onpointermove=paint;c.onpointerup=()=>{down=false;};c.onpointercancel=()=>{down=false;};}
+async function copyText(text){try{await navigator.clipboard.writeText(text);toast('已复制');}catch{openDialog('复制内容',`<div class="form-field"><label for="copy-content">长按或选中复制</label><input id="copy-content" readonly value="${esc(text)}"></div>`);document.getElementById('copy-content').select();}}
+function doAction(action,button){const id=button.dataset.id;switch(action){
+  case 'about':case 'help':openDialog('开始创作',`<div class="stack"><p class="dialog-copy">选择一个图像模型，写下画面描述，也可以添加参考图。生成完成后，作品会自动保存在你的空间。</p><p class="dialog-copy">在「图片编辑」中上传图片或选择已有作品，可以整图修改，也可以用画笔涂选要调整的区域。</p><p class="dialog-copy">不同模型支持的比例和画质不同，参数会自动适配。图像生成按 OpenAI 的实际用量计费。</p><p class="small muted">无需注册。此浏览器的访问凭据用于识别你的作品空间。</p></div>`);break;
+  case 'menu':openDialog('你的创作空间',`<nav class="nav-list">${navLinks()}</nav><button class="btn wide" data-action="logout">${icon('lock')}退出空间</button>`,'menu-dialog');break;
+  case 'logout':logout();break;
+  case 'refresh-models':refreshModels();break;
+  case 'close-modal':closeDialog();break;
+  case 'inspiration':prompt=prompt===architecturePrompt?stillLifePrompt:architecturePrompt;renderWorkspace();break;
+  case 'clear-prompt':prompt='';document.getElementById('prompt').value='';document.getElementById('prompt').focus();break;
+  case 'upload':document.getElementById('upload').click();break;
+  case 'remove-upload':reference=null;renderWorkspace();break;
+  case 'parameters':openDialog('创作参数',parameters('sheet')+`<div class="dialog-actions"><button class="btn primary wide" data-action="close-modal">完成</button></div>`,'params-dialog');break;
+  case 'generate':generate();break;
+    case 'select':selectedId=id;reference=null;renderWorkspace();break;
+  case 'new':prompt='';reference=null;drawing=false;if(route==='create'){renderWorkspace();document.getElementById('prompt').focus();}else location.hash='create';break;
+  case 'favorite':toggleFavorite(id);break;
+  case 'expand':showImage(id);break;
+  case 'continue-edit':prompt='保留主体和构图，把光线调整得更柔和。';location.hash='edit';if(route==='edit')renderWorkspace();break;
+  case 'edit-work':if(id!=='uploaded-reference'){selectedId=id;reference=null;}prompt='保留主体和构图，把光线调整得更柔和。';closeDialog();location.hash='edit';break;
+  case 'use-work':{const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||samples.find(w=>w.id===id);prompt=w.prompt;if(id!=='uploaded-reference'){ratio=w.ratio;quality=w.quality;selectedId=id;setModel(w.model||selectedModel);}closeDialog();location.hash='create';break;}
+  case 'download':{const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||current();const a=document.createElement('a');a.href=w.image;a.download=`映间-${w.title}.${w.mime==='image/png'?'png':w.mime==='image/webp'?'webp':'jpg'}`;document.body.appendChild(a);a.click();a.remove();toast('已开始下载图片');break;}
+  case 'filter':filter=button.dataset.filter;renderLibrary();break;
+  case 'clear-search':query='';renderLibrary();break;
+  case 'use-template':{const key=button.dataset.template;const w=samples.find(w=>w.id===key);if(w){prompt=w.prompt;ratio=w.ratio;selectedId=w.id;style=w.style;}else{const t=templates[Number(key)];prompt=t[2];ratio=t[3];}location.hash='create';toast('描述已填入，可以继续调整。');break;}
+  case 'edit-whole':drawing=false;renderWorkspace();break;
+  case 'edit-area':drawing=true;renderWorkspace();toast('在画面上涂选想修改的区域。');break;
+  case 'clear-mask':{const c=document.getElementById('mask');if(c)c.getContext('2d').clearRect(0,0,c.width,c.height);toast('选区已清除');break;}
+  case 'work-menu':{const w=state.works.find(w=>w.id===id);openDialog(esc(w.title),`<div class="stack"><button class="btn" data-action="edit-work" data-id="${id}">${icon('edit')}编辑这张图片</button><button class="btn" data-action="use-work" data-id="${id}">${icon('copy')}复用描述</button><button class="btn" data-action="download" data-id="${id}">${icon('download')}下载原图</button><button class="text-btn danger" data-action="delete-work" data-id="${id}">${icon('trash')}删除这张作品</button></div>`);break;}
+  case 'delete-work':openDialog('删除这张作品？',`<p class="dialog-copy">作品及原图将从你的空间中删除。</p><div class="dialog-actions"><button class="btn" data-action="close-modal">取消</button><button class="btn ink" data-action="confirm-delete" data-id="${id}">删除作品</button></div>`);break;
+  case 'confirm-delete':deleteWork(id);break;
+}}
+document.addEventListener('click',e=>{const action=e.target.closest('[data-action]');if(action){doAction(action.dataset.action,action);return;}const opt=e.target.closest('button[data-option]');if(opt){if(opt.dataset.option==='style')style=opt.dataset.value;if(opt.dataset.option==='ratio')ratio=opt.dataset.value;updateParameters();}});
+document.addEventListener('input',e=>{if(e.target.id==='prompt'){prompt=e.target.value;document.getElementById('prompt-error').textContent='';}if(e.target.id==='search'){query=e.target.value;document.getElementById('gallery').innerHTML=galleryContent();}if(e.target.id==='brush-size')brushSize=Number(e.target.value);});
+document.addEventListener('change',e=>{const el=e.target;if(el.dataset.option==='quality'){quality=el.value;updateParameters();}if(el.dataset.option==='count'){count=Number(el.value);updateParameters();}if(el.id==='image-model'){setModel(el.value);renderWorkspace();}if(el.id==='upload'&&el.files[0])handleFile(el.files[0]);});
+function handleFile(file){if(!['image/png','image/jpeg','image/webp'].includes(file.type)){toast('请使用 PNG、JPEG 或 WebP 图片。');return;}if(file.size>8*1024*1024){toast('请选择 8 MB 以内的图片。');return;}const reader=new FileReader();reader.onload=()=>{const picture=new Image();picture.onload=()=>{reference={name:file.name,url:reader.result,width:picture.naturalWidth,height:picture.naturalHeight};renderWorkspace();toast('图片已添加，大图会自动适配上传。');};picture.onerror=()=>toast('图片无法读取，请换一张图片。');picture.src=reader.result;};reader.readAsDataURL(file);}
+document.addEventListener('dragover',e=>{if(['create','edit'].includes(route))e.preventDefault();});
+document.addEventListener('drop',e=>{if(['create','edit'].includes(route)&&e.dataTransfer.files.length){e.preventDefault();handleFile(e.dataTransfer.files[0]);}});
+document.addEventListener('paste',e=>{if(['create','edit'].includes(route)){const item=[...(e.clipboardData?.items||[])].find(i=>i.type.startsWith('image/'));if(item){e.preventDefault();handleFile(item.getAsFile());}}});
+document.addEventListener('submit',e=>{if(e.target.id==='unlock-form'){e.preventDefault();unlockSpace(e.target);}});
+modal.addEventListener('click',e=>{if(e.target===modal){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)modal.close();}});
+window.addEventListener('hashchange',navigate);
+navigate();
+initialize();
+
+function ratioOptions(){return apiSettings.models.find(m=>m.id===selectedModel)?.ratios||['1:1','3:2','2:3'];}
+function qualityOptions(){return (apiSettings.models.find(m=>m.id===selectedModel)?.qualities||['low','medium','high']).map(q=>qualityLabels[q]);}
+function modelPicker(){
+  const groups=[['常用型号',false],['固定版本',true]];
+  return `<div class="model-picker"><label for="image-model">图像模型</label><select id="image-model" class="select-control" ${!apiSettings.models.length?'disabled':''}>${apiSettings.models.length?groups.map(([label,snapshot])=>`<optgroup label="${label}">${apiSettings.models.filter(m=>m.snapshot===snapshot).map(m=>`<option value="${esc(m.id)}" ${selectedModel===m.id?'selected':''}>${esc(m.id)}</option>`).join('')}</optgroup>`).join(''):'<option>模型暂不可用</option>'}</select></div>${apiSettings.error?`<p class="error-inline">${esc(apiSettings.error)}</p>`:''}`;
+}
+function setModel(id){
+  const model=apiSettings.models.find(m=>m.id===id);
+  if(!model)return;
+  selectedModel=id;
+  if(!model.ratios.includes(ratio))ratio=ratio.includes('9:')||ratio==='4:5'?'2:3':'1:1';
+  if(!qualityOptions().includes(quality))quality='快速';
+  persist();
+}
+function renderGate(){
+  app.innerHTML=`<div class="auth-shell"><header class="auth-bar">${brand()}<span class="small muted">给想象，留一个位置。</span></header><main class="main auth-main" id="main"><section class="join-layout"><div class="join-photo"><img src="assets/architecture.jpg" alt="通向大海的粉色拱门"><div class="join-photo-caption"><h2>从一句描述，到一幅画面。</h2><p>生成、修改，留住每一次灵感。</p></div></div><div class="join-form-wrap"><h1>进入映间</h1><p class="page-sub">输入邀请码，开始你的创作。</p><form class="join-form" id="unlock-form"><div class="form-field"><label for="access-code">邀请码</label><input id="access-code" name="code" type="password" placeholder="输入朋友分享的邀请码" required maxlength="128" autocomplete="off" spellcheck="false"><p class="hint">无需注册，验证后即可使用所有创作功能。</p></div><p class="error-inline" id="unlock-error" role="alert">${esc(apiSettings.error)}</p><button class="btn primary wide" type="submit">进入创作空间 ${icon('arrow')}</button></form><p class="join-foot">你的作品会保存在此浏览器对应的私人空间。</p></div></section></main></div>`;
+}
+async function apiRequest(path,options={}){
+  const response=await fetch('/api/'+path,{...options,credentials:'same-origin',cache:'no-store',headers:{...(options.body?{'Content-Type':'application/json'}:{}),...options.headers}});
+  const data=await response.json().catch(()=>({error:{message:'服务返回了无法读取的结果，请稍后重试。'}}));
+  if(!response.ok){const error=new Error(data.error?.message||'操作失败，请稍后重试。');error.code=data.error?.code;error.status=response.status;throw error;}
+  return data;
+}
+async function loadWorks(){
+  const works=[];let cursor;
+  do{const page=await apiRequest('works'+(cursor?'?cursor='+encodeURIComponent(cursor):''));works.push(...page.works);cursor=page.cursor;}while(cursor);
+  state.works=works.sort((a,b)=>b.timestamp-a.timestamp);
+  if(!state.works.some(w=>w.id===selectedId))selectedId=state.works[0]?.id||'architecture';
+}
+async function loadWorkspace(){
+  apiSettings.authenticated=true;
+  const results=await Promise.allSettled([apiRequest('config'),loadWorks()]);
+  if(results[0].status==='fulfilled'){
+    const data=results[0].value;
+    apiSettings={...apiSettings,...data,loading:false,error:''};
+    setModel(data.models.some(m=>m.id===state.selectedModel)?state.selectedModel:data.defaultModel);
+  }else{apiSettings.enabled=false;apiSettings.error=results[0].reason.message;}
+  if(results[1].status==='rejected')toast(results[1].reason.message);
+  render();
+}
+async function initialize(){
+  try{const session=await apiRequest('session');if(session.authenticated)await loadWorkspace();else{apiSettings.loading=false;renderGate();}}
+  catch(error){apiSettings.loading=false;apiSettings.error=location.protocol==='file:'?'请通过网站地址打开，或启动后端服务。':error.message;renderGate();}
+}
+async function unlockSpace(form){
+  const button=form.querySelector('button[type=submit]');button.disabled=true;button.textContent='正在验证…';
+  const code=new FormData(form).get('code');
+  try{await apiRequest('unlock',{method:'POST',body:JSON.stringify({code})});form.reset();apiSettings.error='';await loadWorkspace();}
+  catch(error){document.getElementById('unlock-error').textContent=error.message;button.disabled=false;button.innerHTML='进入创作空间 '+icon('arrow');}
+}
+async function logout(){
+  if(busy){toast('生成正在进行，请完成后再退出。');return;}
+  try{await apiRequest('session',{method:'DELETE'});apiSettings.authenticated=false;apiSettings.error='';state.works=[];reference=null;selectedId='architecture';closeDialog();renderGate();}
+  catch(error){toast(error.message);}
+}
+async function refreshModels(){
+  try{const data=await apiRequest('config?refresh=1');apiSettings={...apiSettings,...data,error:''};setModel(data.models.some(m=>m.id===selectedModel)?selectedModel:data.defaultModel);render();toast(`已更新 ${data.models.length} 个图像模型。`);}
+  catch(error){toast(error.message);}
+}
+function blobDataURL(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片无法读取。'));reader.readAsDataURL(blob);});}
+function loadImage(url){return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(new Error('原图加载失败，请重新选择图片。'));img.src=url;});}
+async function editInput(src,selection){
+  let data;
+  if(src.startsWith('data:'))data=src;
+  else{const response=await fetch(src,{credentials:'same-origin'});if(!response.ok)throw new Error('原图无法读取，请重新选择。');data=await blobDataURL(await response.blob());}
+  const original=await loadImage(data);
+  let paint=null;
+  if(selection)paint=await loadImage(selection);
+  const payloadLimit=3.7*1024*1024;
+  if(!selection&&data.length<payloadLimit)return {image:data};
+  let scale=Math.min(1,2048/Math.max(original.naturalWidth,original.naturalHeight));
+  for(let attempt=0;attempt<5;attempt++){
+    const width=Math.max(1,Math.round(original.naturalWidth*scale)),height=Math.max(1,Math.round(original.naturalHeight*scale));
+    const source=document.createElement('canvas');source.width=width;source.height=height;source.getContext('2d').drawImage(original,0,0,width,height);
+    let maskData;
+    if(paint){
+      const mask=document.createElement('canvas');mask.width=width;mask.height=height;const ctx=mask.getContext('2d');ctx.drawImage(paint,0,0,width,height);
+      const pixels=ctx.getImageData(0,0,width,height);let selected=0;
+      for(let i=0;i<pixels.data.length;i+=4){const painted=pixels.data[i+3]>0;if(painted)selected++;pixels.data[i]=255;pixels.data[i+1]=255;pixels.data[i+2]=255;pixels.data[i+3]=painted?0:255;}
+      if(!selected)throw new Error('请先涂选想修改的区域，或选择整图修改。');
+      ctx.putImageData(pixels,0,0);maskData=mask.toDataURL('image/png');
+    }
+    let image=source.toDataURL('image/png');
+    if(image.length+(maskData?.length||0)>payloadLimit){
+      const ctx=source.getContext('2d');ctx.globalCompositeOperation='destination-over';ctx.fillStyle='#ffffff';ctx.fillRect(0,0,width,height);
+      image=source.toDataURL('image/jpeg',0.9);
+    }
+    if(image.length+(maskData?.length||0)<payloadLimit)return {image,...(maskData?{mask:maskData}:{})};
+    scale*=0.75;
+  }
+  throw new Error('图片仍然过大，请换一张较小的图片。');
+}
+async function generate(){
+  if(busy)return;
+  if(!apiSettings.enabled||!selectedModel){toast('请先刷新模型列表。');return;}
+  if(!prompt.trim()){document.getElementById('prompt-error').textContent='先描述一下你想要的画面。';document.getElementById('prompt').focus();return;}
+  const source=reference?.url||(route==='edit'?current().image:null);
+  const selection=route==='edit'&&drawing?document.getElementById('mask')?.toDataURL('image/png'):null;
+  const input={requestId:crypto.randomUUID(),mode:route==='edit'?'edit':'generate',prompt:prompt.trim(),model:selectedModel,ratio,quality:Object.keys(qualityLabels).find(q=>qualityLabels[q]===quality)||'low',count,style,parentId:route==='edit'&&!reference&&current().live?current().id:null};
+  busy=true;renderWorkspace();let failure;
+  try{
+    if(source)Object.assign(input,await editInput(source,selection));
+    const data=await apiRequest('images',{method:'POST',body:JSON.stringify(input)});
+    state.works.unshift(...data.works);selectedId=data.works[0].id;reference=null;drawing=false;
+    toast(`已生成 ${data.works.length} 张图片，并保存到作品库。`);
+  }catch(error){failure=error;if(error.code==='invite_required'){apiSettings.authenticated=false;state.works=[];}}
+  finally{busy=false;render();if(failure){const el=document.getElementById('prompt-error');if(el)el.textContent=failure.message;toast(failure.message);}}
+}
+async function toggleFavorite(id){
+  const work=state.works.find(w=>w.id===id);
+  if(!work?.live){toast('生成图片后即可收藏。');return;}
+  try{const data=await apiRequest('works/'+encodeURIComponent(id),{method:'PATCH',body:JSON.stringify({favorite:!work.favorite})});Object.assign(work,data.work);render();toast(work.favorite?'已收藏':'已取消收藏');}
+  catch(error){toast(error.message);}
+}
+async function deleteWork(id){
+  try{await apiRequest('works/'+encodeURIComponent(id),{method:'DELETE'});state.works=state.works.filter(w=>w.id!==id);closeDialog();render();toast('作品已删除');}
+  catch(error){toast(error.message);}
+}

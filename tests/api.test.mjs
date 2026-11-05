@@ -1,0 +1,97 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { handleApi, capabilities, imagePayload } from '../server/api.mjs';
+
+class MemoryBucket {
+  constructor(){this.values=new Map();this.version=0;}
+  async put(key,value,options={}){
+    const previous=this.values.get(key);
+    if(options.onlyIf?.etagDoesNotMatch==='*'&&previous)return null;
+    if(options.onlyIf?.etagMatches&&previous?.etag!==options.onlyIf.etagMatches)return null;
+    const record={data:typeof value==='string'?new TextEncoder().encode(value):new Uint8Array(value),etag:String(++this.version),httpMetadata:options.httpMetadata};
+    this.values.set(key,record);return {etag:record.etag};
+  }
+  async get(key){const record=this.values.get(key);if(!record)return null;return {...record,body:new Response(record.data).body,json:async()=>JSON.parse(new TextDecoder().decode(record.data))};}
+  async delete(keys){for(const key of Array.isArray(keys)?keys:[keys])this.values.delete(key);}
+  async list({prefix}){return {objects:[...this.values.keys()].filter(key=>key.startsWith(prefix)).map(key=>({key})),truncated:false};}
+}
+const fixture=await readFile(new URL('../public/assets/architecture.jpg',import.meta.url));
+const imageData='data:image/jpeg;base64,'+fixture.toString('base64');
+const modelIds=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'];
+function environment(){return {OPENAI_API_KEY:'test-only-'+crypto.randomUUID(),INVITE_CODE:'test-invite-only',SESSION_SECRET:'test-session-secret-never-used-in-production',BUCKET:new MemoryBucket()};}
+function request(path,body,cookie,method=body?'POST':'GET',extra={}){return new Request('https://yingjian.test/api/'+path,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{}),...extra},body:body?JSON.stringify(body):undefined});}
+async function unlock(env,cookie){const response=await handleApi(request('unlock',{code:env.INVITE_CODE},cookie),env);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
+function input(extra={}){return {requestId:crypto.randomUUID(),mode:'generate',prompt:'一个白色陶瓷杯，简洁的摄影背景',model:'gpt-image-2.5-flare',ratio:'1:1',quality:'low',count:1,style:'摄影',...extra};}
+function mockOpenAI(t,handler){return t.mock.method(globalThis,'fetch',async(url,options)=>{assert.ok(url.startsWith('https://api.openai.com/v1/'));if(url.endsWith('/models'))return Response.json({data:[...modelIds,'gpt-6-astra'].map(id=>({id}))});if(handler)return handler(url,options);return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}],size:'1024x1024',usage:{total_tokens:100}});});}
+
+test('未输入邀请码时，模型、生成和图片接口均拒绝访问',async t=>{
+  const env=environment();const mock=mockOpenAI(t);
+  for(const path of ['config','works','assets/abcdefghijklmnop'])assert.equal((await handleApi(request(path),env)).status,401);
+  assert.equal((await handleApi(request('images',input()),env)).status,401);
+  assert.equal(mock.mock.calls.length,0);
+});
+
+test('邀请码错误无会话，正确会话含安全属性，篡改和退出后均失效',async t=>{
+  const env=environment();mockOpenAI(t);
+  const wrong=await handleApi(request('unlock',{code:'wrong'}),env);assert.equal(wrong.status,401);assert.equal(wrong.headers.get('set-cookie'),null);
+  const response=await handleApi(request('unlock',{code:env.INVITE_CODE}),env);
+  const header=response.headers.get('set-cookie');assert.match(header,/HttpOnly/);assert.match(header,/Secure/);assert.match(header,/SameSite=Lax/);
+  const cookie=header.split(';')[0];assert.equal((await handleApi(request('config',null,cookie),env)).status,200);
+  assert.equal((await handleApi(request('config',null,cookie+'x'),env)).status,401);
+  const logout=await handleApi(request('session',null,cookie,'DELETE'),env);
+  assert.equal((await handleApi(request('config',null,logout.headers.get('set-cookie').split(';')[0]),env)).status,401);
+  const otherCode={...env,INVITE_CODE:'changed-code'};assert.equal((await handleApi(request('config',null,cookie),otherCode)).status,401);
+});
+
+test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参数',async t=>{
+  const env=environment();mockOpenAI(t);const cookie=await unlock(env);
+  const data=await(await handleApi(request('config',null,cookie),env)).json();assert.deepEqual(new Set(data.models.map(m=>m.id)),new Set(modelIds));
+  for(const id of modelIds){const model=capabilities(id);assert.equal(imagePayload(input({model:id}),model,'owner').model,id);}
+  assert.throws(()=>imagePayload(input({ratio:'9:16'}),capabilities('gpt-image-1.5'),'owner'),/比例/);
+  assert.throws(()=>imagePayload(input({quality:'max'}),capabilities('gpt-image-2'),'owner'),/画质/);
+  assert.equal(imagePayload(input({ratio:'9:16',quality:'max'}),capabilities('gpt-image-2.6-flare'),'owner').size,'1008x1792');
+  assert.equal((await handleApi(request('images',input({model:'gpt-6-astra'}),cookie),env)).status,400);
+});
+
+test('生成结果持久保存、可收藏与读取，并隔离不同浏览器空间',async t=>{
+  const env=environment();mockOpenAI(t);const cookie=await unlock(env);const other=await unlock(env);
+  const response=await handleApi(request('images',input(),cookie),env);assert.equal(response.status,200);
+  const data=await response.json();const id=data.works[0].id;assert.equal(data.works[0].live,true);
+  assert.equal((await(await handleApi(request('works',null,cookie),env)).json()).works.length,1);
+  assert.equal((await(await handleApi(request('works',null,other),env)).json()).works.length,0);
+  const file=await handleApi(request('assets/'+id,null,cookie),env);assert.equal(file.status,200);assert.equal(file.headers.get('content-type'),'image/jpeg');
+  assert.equal((await handleApi(request('assets/'+id,null,other),env)).status,404);
+  assert.equal((await handleApi(request('works/'+id,{favorite:true},other,'PATCH'),env)).status,404);
+  const favorite=await(await handleApi(request('works/'+id,{favorite:true},cookie,'PATCH'),env)).json();assert.equal(favorite.work.favorite,true);
+});
+
+test('图片编辑使用指定模型与参考图，非法图片不会被转发',async t=>{
+  const env=environment();let captured;
+  mockOpenAI(t,(url,options)=>{captured={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
+  const cookie=await unlock(env);
+  const response=await handleApi(request('images',input({mode:'edit',model:'gpt-image-2.6-sunburst',image:imageData}),cookie),env);assert.equal(response.status,200);
+  assert.ok(captured.url.endsWith('/images/edits'));assert.equal(captured.body.model,'gpt-image-2.6-sunburst');assert.equal(captured.body.images[0].image_url,imageData);
+  assert.equal((await handleApi(request('images',input({mode:'edit',image:'http://127.0.0.1/private'}),cookie),env)).status,400);
+});
+
+test('重复提交不会重复调用付费接口，原始上游报错不会泄漏密钥',async t=>{
+  const env=environment();let calls=0;
+  mockOpenAI(t,()=>{calls++;return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
+  const cookie=await unlock(env),body=input();
+  assert.equal((await handleApi(request('images',body,cookie),env)).status,200);
+  assert.equal((await handleApi(request('images',body,cookie),env)).status,200);assert.equal(calls,1);
+  t.mock.restoreAll();
+  mockOpenAI(t,()=>Response.json({error:{code:'invalid_api_key',message:env.OPENAI_API_KEY}},{status:401}));
+  const failure=await handleApi(request('images',input(),cookie),env);assert.equal(failure.status,502);assert.equal((await failure.text()).includes(env.OPENAI_API_KEY),false);
+});
+
+test('相同空间的并发生成互斥，跨来源写请求被拒绝',async t=>{
+  const env=environment();let release,start;const entered=new Promise(r=>start=r);
+  mockOpenAI(t,()=>{start();return new Promise(r=>release=()=>r(Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]})));});
+  const cookie=await unlock(env);
+  const first=handleApi(request('images',input(),cookie),env);await entered;
+  assert.equal((await handleApi(request('images',input(),cookie),env)).status,409);
+  release();assert.equal((await first).status,200);
+  assert.equal((await handleApi(request('images',input(),cookie,'POST',{Origin:'https://elsewhere.test'}),env)).status,403);
+});
