@@ -54,6 +54,41 @@ test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参
   assert.equal((await handleApi(request('images',input({model:'gpt-6-astra'}),cookie),env)).status,400);
 });
 
+test('多个邀请码支持逗号与换行，忽略空项及重复项，拒绝未配置的码', async () => {
+  const env = { ...environment(), INVITE_CODE: ' first-code , second-code\nthird-code\r\nfourth-code，fifth-code,first-code, \n ' };
+  for (const code of ['first-code', 'second-code', ' third-code ', 'fourth-code', 'fifth-code']) {
+    const response = await handleApi(request('unlock', { code }), env);
+    assert.equal(response.status, 200);
+    const cookie = response.headers.get('set-cookie').split(';')[0];
+    assert.equal((await (await handleApi(request('session', null, cookie), env)).json()).authenticated, true);
+  }
+  assert.equal((await handleApi(request('unlock', { code: 'first-code,second-code' }), env)).status, 401);
+  assert.equal((await handleApi(request('unlock', { code: 'unknown-code' }), env)).status, 401);
+  assert.equal((await handleApi(request('unlock', { code: 'first-code' }), { ...env, INVITE_CODE: ', ，\n ' })).status, 503);
+  assert.equal((await handleApi(request('unlock', { code: 'first-code' }), { ...env, INVITE_CODE: 'a'.repeat(129) })).status, 503);
+});
+
+test('新增和调整邀请码顺序保留旧会话，删除只撤销对应码的会话', async () => {
+  const single = environment();
+  const original = await unlock(single);
+  const multi = { ...single, INVITE_CODE: `${single.INVITE_CODE},second-code` };
+  const response = await handleApi(request('unlock', { code: 'second-code' }), multi);
+  const second = response.headers.get('set-cookie').split(';')[0];
+  const reordered = { ...single, INVITE_CODE: `third-code\n second-code，${single.INVITE_CODE}` };
+  for (const cookie of [original, second]) assert.equal((await (await handleApi(request('session', null, cookie), reordered)).json()).authenticated, true);
+  const removed = { ...single, INVITE_CODE: 'second-code,third-code' };
+  assert.equal((await (await handleApi(request('session', null, original), removed)).json()).authenticated, false);
+  assert.equal((await handleApi(request('works', null, original), removed)).status, 401);
+  assert.equal((await (await handleApi(request('session', null, second), removed)).json()).authenticated, true);
+  assert.equal((await handleApi(request('unlock', { code: single.INVITE_CODE }), removed)).status, 401);
+  const restored = await handleApi(request('unlock', { code: 'third-code' }, original), removed);
+  const restoredCookie = restored.headers.get('set-cookie').split(';')[0];
+  assert.equal(restoredCookie.split('.')[0], original.split('.')[0]);
+  const loggedOut = await handleApi(request('session', null, restoredCookie, 'DELETE'), removed);
+  const expired = loggedOut.headers.get('set-cookie').split(';')[0];
+  assert.equal((await (await handleApi(request('session', null, expired), removed)).json()).authenticated, false);
+});
+
 test('生成结果持久保存、可收藏与读取，并隔离不同浏览器空间',async t=>{
   const env=environment();mockOpenAI(t);const cookie=await unlock(env);const other=await unlock(env);
   const response=await handleApi(request('images',input(),cookie),env);assert.equal(response.status,200);

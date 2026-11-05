@@ -35,41 +35,51 @@ function configured(env) {
 function hex(bytes) { return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, '0')).join(''); }
 async function digest(value) { return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))); }
 async function signingKey(env) { return crypto.subtle.importKey('raw', new TextEncoder().encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); }
-async function codeVersion(env) { return hex(await digest(env.INVITE_CODE)).slice(0, 16); }
-async function sessionToken(id, expires, env) {
-  const payload = `${id}.${expires}.${await codeVersion(env)}`;
+async function inviteEntries(env) {
+  const codes = [...new Set((env.INVITE_CODE || '').split(/[,，\r\n]+/).map(code => code.trim()).filter(Boolean))];
+  if (codes.some(code => code.length > 128)) throw new ApiError(503, 'invalid_access_config', '邀请码配置格式不正确，请联系管理员。');
+  return Promise.all(codes.map(async code => { const hash = await digest(code); return { hash, version: hex(hash).slice(0, 16) }; }));
+}
+async function sessionToken(id, expires, env, version) {
+  const payload = `${id}.${expires}.${version}`;
   return payload + '.' + hex(await crypto.subtle.sign('HMAC', await signingKey(env), new TextEncoder().encode(payload)));
 }
 async function readSession(request, env, allowExpired = false) {
-  if (!env.SESSION_SECRET || !env.INVITE_CODE) return null;
+  if (!env.SESSION_SECRET) return null;
   const raw = request.headers.get('cookie')?.split(';').map(v => v.trim()).find(v => v.startsWith(SESSION_COOKIE + '='))?.slice(SESSION_COOKIE.length + 1);
   if (!raw) return null;
   const [id, expires, version, signature, extra] = raw.split('.');
   if (extra || !ID.test(id || '') || !/^\d{1,16}$/.test(expires || '') || !/^[a-f0-9]{16}$/.test(version || '') || !/^[a-f0-9]{64}$/.test(signature || '')) return null;
   const bytes = Uint8Array.from(signature.match(/../g), v => parseInt(v, 16));
   const valid = await crypto.subtle.verify('HMAC', await signingKey(env), bytes, new TextEncoder().encode(`${id}.${expires}.${version}`));
-  if (!valid || (!allowExpired && (Number(expires) < Date.now() || version !== await codeVersion(env)))) return null;
-  return { id, expires: Number(expires) };
+  if (!valid || (!allowExpired && (Number(expires) < Date.now() || !(await inviteEntries(env)).some(entry => entry.version === version)))) return null;
+  return { id, expires: Number(expires), version };
 }
 function cookieHeader(token) { return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=31536000`; }
 async function unlock(request, env) {
-  if (!env.INVITE_CODE || !env.SESSION_SECRET) throw new ApiError(503, 'access_not_configured', '访问入口尚未配置，请稍后再试。');
+  const entries = await inviteEntries(env);
+  if (!entries.length || !env.SESSION_SECRET) throw new ApiError(503, 'access_not_configured', '访问入口尚未配置，请稍后再试。');
   const ip = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim() || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'local';
   const attempt = accessAttempts.get(ip);
   if (attempt?.until > Date.now() && attempt.count >= 8) throw new ApiError(429, 'too_many_attempts', '尝试次数较多，请一分钟后再试。');
   const input = await bodyJSON(request);
   const code = typeof input.code === 'string' ? input.code.trim() : '';
   if (!code || code.length > 128) throw new ApiError(400, 'invalid_code', '请输入邀请码。');
-  const supplied = await digest(code), expected = await digest(env.INVITE_CODE);
-  let different = 0; for (let i = 0; i < expected.length; i++) different |= supplied[i] ^ expected[i];
-  if (different) {
+  const supplied = await digest(code);
+  let matched;
+  // 遍历全部固定长度摘要，避免匹配位置影响比较次数。
+  for (const entry of entries) {
+    let different = 0; for (let i = 0; i < entry.hash.length; i++) different |= supplied[i] ^ entry.hash[i];
+    if (!different) matched = entry;
+  }
+  if (!matched) {
     if (accessAttempts.size > 5000) accessAttempts.clear();
     accessAttempts.set(ip, { count: attempt?.until > Date.now() ? attempt.count + 1 : 1, until: Date.now() + 60_000 });
     throw new ApiError(401, 'invalid_code', '邀请码不正确，请检查后重试。');
   }
   accessAttempts.delete(ip);
   const previous = await readSession(request, env, true);
-  const token = await sessionToken(previous?.id || crypto.randomUUID(), Date.now() + 30 * 86400_000, env);
+  const token = await sessionToken(previous?.id || crypto.randomUUID(), Date.now() + 30 * 86400_000, env, matched.version);
   const response = json({ authenticated: true });
   response.headers.set('Set-Cookie', cookieHeader(token));
   return response;
@@ -226,7 +236,7 @@ export async function handleApi(request, env) {
     if (url.pathname === '/api/session' && request.method === 'DELETE') {
       const previous = await readSession(request, env, true);
       const response = json({ authenticated: false });
-      if (previous) response.headers.set('Set-Cookie', cookieHeader(await sessionToken(previous.id, 1, env)));
+      if (previous) response.headers.set('Set-Cookie', cookieHeader(await sessionToken(previous.id, 1, env, previous.version)));
       return response;
     }
     const session = await readSession(request, env);
