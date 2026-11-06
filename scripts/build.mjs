@@ -4,6 +4,9 @@ import { execFileSync } from 'node:child_process';
 await mkdir(new URL('../public/vendor/', import.meta.url), { recursive: true });
 await copyFile(new URL('../node_modules/fflate/esm/browser.js', import.meta.url), new URL('../public/vendor/fflate.mjs', import.meta.url));
 await copyFile(new URL('../node_modules/fflate/LICENSE', import.meta.url), new URL('../public/vendor/fflate.LICENSE', import.meta.url));
+await copyFile(new URL('../node_modules/@vercel/analytics/dist/index.mjs', import.meta.url), new URL('../public/vendor/analytics.mjs', import.meta.url));
+await copyFile(new URL('../node_modules/@vercel/analytics/LICENSE', import.meta.url), new URL('../public/vendor/analytics.LICENSE', import.meta.url));
+execFileSync(process.execPath, ['--check', 'public/analytics.mjs'], { stdio: 'inherit' });
 
 for (const file of ['scripts/optimizer-smoke.mjs', 'server/prompt-optimizer.mjs', 'public/prompt-optimizer.mjs', 'public/optimizer-options.mjs', 'public/optimizer-admin.mjs', 'server/database.mjs', 'public/prompt-format.mjs', 'public/account-history.js', 'server/account-history.mjs', 'public/prompt-factory.js', 'public/factory-admin.mjs', 'public/factory-options.mjs', 'server/prompt-factory.mjs', 'public/tasks.mjs', 'public/bulk-actions.mjs', 'public/changelog.mjs', 'server/tasks.mjs', 'public/app.js', 'public/media-options.mjs', 'server/gif.mjs', 'public/work-selection.mjs', 'server/account-stats.mjs', 'public/community.js', 'public/pricing.mjs', 'server/accounts.mjs', 'server/square.mjs', 'server/budget.mjs', 'public/admin.js', 'public/account-admin.js', 'public/image-options.mjs', 'public/select-menu.mjs', 'server/invites.mjs', 'server/errors.mjs', 'server/provider.mjs', 'server/api.mjs', 'server/storage.mjs', 'api/index.js', 'server/oss.mjs', 'scripts/verify-oss.mjs', 'scripts/initialize-database.mjs']) {
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
