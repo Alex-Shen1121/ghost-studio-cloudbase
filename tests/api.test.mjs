@@ -375,3 +375,51 @@ test('超管可以启停其他账户但不能删除，停用撤销所有会话�
   assert.equal((await signup(env,env.INVITE_CODE)).status,409);
   const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.length,2);assert.equal(stored.users.find(row=>row.id===user.id).registrationInvite.code,env.INVITE_CODE);
 });
+
+
+test('多参考图完整按顺序发送，兼容单图并拒绝非法或超量输入',async t=>{
+  const env=environment(),cookie=await unlock(env);let sent;
+  mockOpenAI(t,(url,options)=>{sent={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
+  const second='data:image/png;base64,iVBORw0KGgo=';
+  const job=input({mode:'edit',images:[imageData,second]});
+  const response=await handleApi(request('images',job,cookie),env);assert.equal(response.status,200);
+  assert.ok(sent.url.endsWith('/images/edits'));assert.deepEqual(sent.body.images.map(row=>row.image_url),[imageData,second]);assert.equal((await response.json()).works[0].referenceCount,2);
+  const capability=capabilities('gpt-image-2.6-flare');
+  assert.equal(imagePayload(input({mode:'edit',images:Array(16).fill(second)}),capability,'owner').images.length,16);
+  for(const images of [null,{},Array(17).fill(second),['https://private.test/image'],[null]])assert.throws(()=>imagePayload(input({mode:'edit',images}),capability,'owner'));
+  assert.throws(()=>imagePayload(input({mode:'edit',images:[second],image:second}),capability,'owner'));
+  assert.throws(()=>imagePayload(input({mode:'edit',images:Array(16).fill(imageData)}),capability,'owner'),/总大小/);
+  const masked=imagePayload(input({mode:'edit',images:[second,imageData],mask:second}),capability,'owner');assert.equal(masked.mask.image_url,second);assert.equal(masked.images[0].image_url,second);
+});
+
+test('GIF 生成和参考图动图保留原始字节、真实尺寸与动画参数，作品和广场可读取',async t=>{
+  const env=environment(),cookie=await unlock(env);let sent;
+  const gif=Buffer.from('47494638396101000100800000000000ffffff21f90400140000002c000000000100010000020244010021f90400140000002c00000000010001000002024c01003b','hex');
+  mockOpenAI(t,(url,options)=>{sent={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:gif.toString('base64')}],usage:{total_tokens:100}});});
+  for(const images of [undefined,[imageData,imageData]]){
+    const response=await handleApi(request('images',input({model:'gpt-image-2.6-flare',outputFormat:'gif',size:'auto',ratio:'auto',frameCount:2,frameDurationMs:25,...(images?{images}: {})}),cookie),env);
+    assert.equal(response.status,200);const work=(await response.json()).works[0];
+    assert.equal(sent.body.output_format,'gif');assert.equal(sent.body.frame_count,2);assert.equal(sent.body.frame_duration_ms,30);assert.equal('output_compression' in sent.body,false);assert.equal('mask' in sent.body,false);
+    assert.ok(sent.url.endsWith(images?'/images/edits':'/images/generations'));
+    assert.equal(work.mime,'image/gif');assert.equal(work.size,'1x1');assert.equal(work.frameCount,2);assert.equal(work.durationMs,400);assert.equal(work.fileBytes,gif.length);
+    const asset=await handleApi(request('assets/'+work.id,null,cookie),env);assert.equal(asset.headers.get('content-type'),'image/gif');assert.deepEqual(Buffer.from(await asset.arrayBuffer()),gif);
+    await handleApi(request('works/'+work.id+'/share',{},cookie),env);
+    const shared=await handleApi(request('square/assets/'+work.id,null,cookie),env);assert.equal(shared.headers.get('content-type'),'image/gif');assert.deepEqual(Buffer.from(await shared.arrayBuffer()),gif);
+    const square=await(await handleApi(request('square',null,cookie),env)).json();assert.equal(square.posts.find(post=>post.id===work.id).frameCount,2);
+  }
+  const works=await(await handleApi(request('works',null,cookie),env)).json();assert.ok(works.works.every(work=>work.mime==='image/gif'&&work.model==='gpt-image-2.6-flare'));
+});
+
+test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒绝损坏或静态伪装输出',async t=>{
+  const gif=input({model:'gpt-image-2.6-flare',outputFormat:'gif',size:'auto',frameCount:2,frameDurationMs:200});
+  const model=capabilities(gif.model);
+  assert.throws(()=>imagePayload(gif,capabilities('gpt-image-2.5-flare'),'owner'),/2.6/);
+  assert.throws(()=>imagePayload({...gif,images:[imageData],mask:imageData},model,'owner'),/涂选/);
+  assert.throws(()=>imagePayload({...gif,frameCount:17},model,'owner'),/帧数/);
+  assert.throws(()=>imagePayload({...gif,frameDurationMs:0},model,'owner'),/时长/);
+  assert.throws(()=>imagePayload({...gif,size:'1024x1024'},model,'owner'),/自动尺寸/);
+  assert.throws(()=>imagePayload(input({frameCount:2}),model,'owner'),/只适用于/);
+  const photo=imagePayload(input(),model,'owner');assert.equal(photo.output_format,'jpeg');assert.equal(photo.output_compression,90);assert.equal('frame_count' in photo,false);
+  const env=environment(),cookie=await unlock(env);mockOpenAI(t);
+  const response=await handleApi(request('images',gif,cookie),env);assert.equal(response.status,502);assert.match((await response.json()).error.message,/格式/);
+});

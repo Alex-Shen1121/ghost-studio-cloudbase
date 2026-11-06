@@ -7,6 +7,8 @@ import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './squ
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
 import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
+import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
+import { gifInfo } from './gif.mjs';
 export { ApiError } from './errors.mjs';
 
 const API_ORIGIN = 'https://api.openai.com/v1';
@@ -58,14 +60,14 @@ async function bodyJSON(request) {
   catch { throw new ApiError(400, 'invalid_json', '请求内容无法读取。'); }
 }
 
-function upstreamError(status, code) {
+function upstreamError(status, code, format) {
   if (status === 401) return new ApiError(502, 'invalid_api_key', 'OpenAI 密钥验证失败，请联系管理员更新。');
   if (['insufficient_quota', 'credit_balance_exhausted'].includes(code) || status === 402) return new ApiError(402, 'insufficient_quota', 'OpenAI 账户额度不足，请联系管理员充值或调整预算。');
-  if (status === 403) return new ApiError(403, 'model_access_denied', '当前账号暂不能调用所选图像模型，请检查模型权限或组织验证。');
   if (code === 'moderation_blocked' || code === 'content_policy_violation') return new ApiError(400, 'content_blocked', '这次图片请求未通过内容检查，请调整描述或参考图。');
+  if (status === 403) return new ApiError(403, 'model_access_denied', format === 'gif' ? '当前密钥无法使用此模型的 GIF 生成功能，请检查模型权限与 GIF 预览访问权限。' : '当前账号暂不能调用所选图像模型，请检查模型权限或组织验证。');
   if (status === 429) return new ApiError(429, 'rate_limited', '模型当前请求较多，请稍后重试。');
   if (status === 404) return new ApiError(400, 'model_unavailable', '所选模型当前不可用，请刷新模型列表后重试。');
-  if (status === 400 || status === 422) return new ApiError(400, 'invalid_image_request', '模型未接受这组图片参数，请检查图片格式、比例或改用其他画质。');
+  if (status === 400 || status === 422) return new ApiError(400, 'invalid_image_request', format === 'gif' ? '模型未接受这组 GIF 参数，请减少帧数或生成数量，并检查 GIF 预览权限和参考图。' : '模型未接受这组图片参数，请检查图片格式、比例或改用其他画质。');
   return new ApiError(502, 'upstream_error', 'OpenAI 暂时未能完成请求，请稍后重试。');
 }
 
@@ -79,7 +81,7 @@ async function upstream(env, path, body, timeout = 240_000) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw upstreamError(response.status, data.error?.code);
+    if (!response.ok) throw upstreamError(response.status, data.error?.code, body?.output_format);
     return data;
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -106,24 +108,36 @@ function validateImage(data, mask = false) {
 export function imagePayload(input, model, owner) {
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 2000) throw new ApiError(400, 'invalid_prompt', '请填写 1 到 2000 字的图片描述。');
   if (countError(input.count)) throw new ApiError(400, 'invalid_count', countError(input.count));
-  if (!model.ratios.includes(input.ratio) && !(model.customSize && input.ratio === 'custom')) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
-  const size = input.size === undefined ? model.sizes[input.ratio] : input.size;
-  const error = sizeError(size, model);
-  if (error) throw new ApiError(400, 'invalid_size', error);
-  if (input.ratio !== 'custom') {
+  const outputFormat = input.outputFormat ?? 'jpeg', gif = outputFormat === 'gif';
+  if (!['jpeg', 'gif'].includes(outputFormat) || (gif && !supportsGif(model.id))) throw new ApiError(400, 'invalid_format', '所选模型不支持这个输出格式，GIF 需要 GPT Image 2.6。');
+  if (!gif && !model.ratios.includes(input.ratio) && !(model.customSize && input.ratio === 'custom')) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
+  const size = gif ? 'auto' : input.size === undefined ? model.sizes[input.ratio] : input.size;
+  if (gif && input.size !== undefined && input.size !== 'auto') throw new ApiError(400, 'invalid_size', 'GIF 请使用自动尺寸，由模型按帧数和数量选择合适的分辨率。');
+  const error = gif ? gifError(input.frameCount ?? GIF_DEFAULTS.frameCount, input.frameDurationMs ?? GIF_DEFAULTS.frameDurationMs) : sizeError(size, model);
+  if (error) throw new ApiError(400, gif ? 'invalid_animation' : 'invalid_size', error);
+  if (!gif && input.ratio !== 'custom') {
     const [a, b] = input.ratio.split(':').map(Number), value = dimensions(size);
     if (value.width * b !== value.height * a) throw new ApiError(400, 'invalid_size', '图片尺寸与所选比例不一致。');
   }
   if (!model.qualities.includes(input.quality)) throw new ApiError(400, 'invalid_quality', '所选模型不支持这个画质。');
   if (!['generate', 'edit'].includes(input.mode)) throw new ApiError(400, 'invalid_mode', '请选择生图或编辑模式。');
-  if (input.mode === 'edit' && !input.image) throw new ApiError(400, 'missing_image', '请先选择要编辑的图片。');
-  if (input.mask && !input.image) throw new ApiError(400, 'missing_image', '局部编辑需要原图。');
+  if (input.images !== undefined && (!Array.isArray(input.images) || input.images.length > MAX_REFERENCE_IMAGES || input.image !== undefined)) throw new ApiError(400, 'invalid_references', `参考图格式不正确，最多支持 ${MAX_REFERENCE_IMAGES} 张。`);
+  const images = input.images ?? (input.image ? [input.image] : []);
+  if (input.mode === 'edit' && !images.length) throw new ApiError(400, 'missing_image', '请先选择要编辑的图片。');
+  if (input.mask && !images.length) throw new ApiError(400, 'missing_image', '局部编辑需要原图。');
+  if (gif && input.mask) throw new ApiError(400, 'gif_mask_unsupported', 'GIF 不支持涂选区域，请使用整图与静态参考图生成。');
+  if (!gif && (input.frameCount !== undefined || input.frameDurationMs !== undefined)) throw new ApiError(400, 'invalid_animation', '帧数和每帧时长只适用于 GIF 动图。');
+  const references = images.map(image => ({ image_url: validateImage(image) }));
+  const mask = input.mask ? { image_url: validateImage(input.mask, true) } : null;
+  if (references.reduce((sum, row) => sum + row.image_url.length, mask?.image_url.length || 0) > MAX_REFERENCE_PAYLOAD) throw new ApiError(413, 'references_too_large', '参考图总大小过大，请减少图片或压缩后重试。');
   const style = ['摄影', '插画', '3D'].includes(input.style) ? `\n画面风格：${input.style}。` : '';
-  const payload = { model: model.id, prompt: input.prompt.trim() + style, n: input.count, size, quality: input.quality, output_format: 'jpeg', output_compression: 90, safety_identifier: owner };
+  const payload = { model: model.id, prompt: input.prompt.trim() + style, n: input.count, size, quality: input.quality, output_format: outputFormat, safety_identifier: owner };
+  if (gif) { payload.frame_count = input.frameCount ?? GIF_DEFAULTS.frameCount; payload.frame_duration_ms = Math.round((input.frameDurationMs ?? GIF_DEFAULTS.frameDurationMs) / 10) * 10; }
+  else payload.output_compression = 90;
   if (input.complexity !== undefined && (!model.complexities?.includes(input.complexity))) throw new ApiError(400, 'invalid_complexity', '所选模型不支持这个思考强度。');
   if (model.complexities?.length) payload.complexity = input.complexity || 'high';
-  if (input.image) payload.images = [{ image_url: validateImage(input.image) }];
-  if (input.mask) payload.mask = { image_url: validateImage(input.mask, true) };
+  if (references.length) payload.images = references;
+  if (mask) payload.mask = mask;
   return payload;
 }
 
@@ -142,13 +156,16 @@ async function lease(bucket, key, requestId) {
 }
 
 function dateText(time) { return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(time)); }
-function decodeImage(data) {
-  if (typeof data !== 'string' || data.length > 24 * 1024 * 1024) throw new ApiError(502, 'invalid_output', '生成结果格式不正确。');
+function decodeImage(data, format) {
+  if (typeof data !== 'string' || data.length > (format === 'gif' ? 128 : 24) * 1024 * 1024) throw new ApiError(502, 'invalid_output', '生成结果格式不正确。');
   let bytes;
   try { bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0)); } catch { throw new ApiError(502, 'invalid_output', '生成结果无法读取。'); }
-  const mime = bytes[0] === 255 && bytes[1] === 216 ? 'image/jpeg' : bytes[0] === 137 && bytes[1] === 80 ? 'image/png' : bytes[0] === 82 && bytes[1] === 73 ? 'image/webp' : null;
+  const mime = ['GIF87a', 'GIF89a'].includes(String.fromCharCode(...bytes.slice(0, 6))) ? 'image/gif' : bytes[0] === 255 && bytes[1] === 216 ? 'image/jpeg' : bytes[0] === 137 && bytes[1] === 80 ? 'image/png' : bytes[0] === 82 && bytes[1] === 73 ? 'image/webp' : null;
   if (!mime) throw new ApiError(502, 'invalid_output', '生成结果不是支持的图片。');
-  return { bytes, mime };
+  if ((format === 'gif') !== (mime === 'image/gif')) throw new ApiError(502, 'invalid_output', '模型返回的图片格式与请求不一致。');
+  let animation = null;
+  if (mime === 'image/gif') { try { animation = gifInfo(bytes); } catch { throw new ApiError(502, 'invalid_output', '模型返回的 GIF 数据不完整。'); } }
+  return { bytes, mime, animation };
 }
 
 async function generate(request, env, owner) {
@@ -174,10 +191,11 @@ async function generate(request, env, owner) {
     const works = [];
     const batchTime = Date.now();
     for (const [index, result] of data.data.slice(0, input.count).entries()) {
-      const { bytes, mime } = decodeImage(result.b64_json);
+      const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
       const id = crypto.randomUUID();
       const timestamp = batchTime;
-      const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: data.size || payload.size, parentId: input.parentId || null };
+      const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
+      const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);

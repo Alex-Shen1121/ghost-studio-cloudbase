@@ -5,6 +5,7 @@ import { capabilities } from '../server/api.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
+const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references');
 const models=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'].map(capabilities);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.svg':'image/svg+xml','.ttf':'font/ttf'};
 const demoUser={id:'preview-account-0001',username:'demo',displayName:'映间体验',role:process.argv.includes('--admin')?'admin':'member',mustChangePassword:false};
@@ -30,7 +31,7 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==='/api/works')return res.end(JSON.stringify({works:process.argv.includes('--batch')?Array.from({length:4},(_,i)=>({id:'preview-batch-work-000'+i,batchId:'preview-batch-0001',batchIndex:i,batchCount:4,title:'四张布局示例 · '+(i+1),prompt:'一座面朝大海的粉色拱门建筑。',image:i%2?'/assets/still-life.jpg':'/assets/architecture.jpg',ratio:i%2?'4:5':'3:2',quality:'标准',qualityCode:'medium',model:'gpt-image-2.6-sunburst',complexity:'high',size:i%2?'1024x1280':'1536x1024',timestamp:1,created:'2026-11-06 12:00',fileBytes:395000,live:true,mime:'image/jpeg'})):[],cursor:null}));
     res.statusCode=501;return res.end(JSON.stringify({error:{message:'此本地页面用于布局检查，未连接生成服务。'}}));
   }
-  try{const file=resolve(root,'.'+(url.pathname==='/'?'/index.html':url.pathname));if(!file.startsWith(root+'/'))throw new Error();const data=await readFile(file);res.setHeader('Content-Type',mime[extname(file)]||'application/octet-stream');res.end(data);}catch{res.statusCode=404;res.end('页面不存在');}
+  try{const file=resolve(root,'.'+(url.pathname==='/'?'/index.html':url.pathname));if(!file.startsWith(root+'/'))throw new Error();let data=await readFile(file);if(url.pathname==='/app.js'&&mediaPreview){data=Buffer.from(data.toString().replace('initialize();',`initialize().then(()=>{setModel('gpt-image-2.6-flare');outputFormat='${process.argv.includes('--gif')?'gif':'jpeg'}';references=[{id:'layout-reference-01',name:'建筑参考示例.jpg',url:'/assets/architecture.jpg',width:1536,height:1024,mime:'image/jpeg'},{id:'layout-reference-02',name:'色彩参考示例.jpg',url:'/assets/still-life.jpg',width:1024,height:1280,mime:'image/jpeg'}];render();});`));}res.setHeader('Content-Type',mime[extname(file)]||'application/octet-stream');res.end(data);}catch{res.statusCode=404;res.end('页面不存在');}
 });
-const port=process.argv.includes('--batch')?4178:process.argv.includes('--filled')?4177:process.argv.includes('--admin')?4176:process.argv.includes('--locked')?4175:4174;
+const port=process.argv.includes('--gif')?4179:process.argv.includes('--references')?4180:process.argv.includes('--batch')?4178:process.argv.includes('--filled')?4177:process.argv.includes('--admin')?4176:process.argv.includes('--locked')?4175:4174;
 server.listen(port,'127.0.0.1',()=>console.log(`本地布局预览：http://127.0.0.1:${port}`));

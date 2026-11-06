@@ -32,7 +32,7 @@ export async function shareWork(env, session, record, space) {
   return change(env, posts => {
     const old = posts.find(row => row.id === record.id);
     if (old) return view(old, session);
-    const post = { id: record.id, owner: session.id, space, author: session.user.displayName, sharedAt: Date.now(), title: record.title, prompt: record.prompt, style: record.style, model: record.model, size: record.size, ratio: record.ratio, quality: record.quality, qualityCode: record.qualityCode, complexity: record.complexity || null, mime: record.mime, fileBytes: record.fileBytes ?? null };
+    const post = { id: record.id, owner: session.id, space, author: session.user.displayName, sharedAt: Date.now(), title: record.title, prompt: record.prompt, style: record.style, model: record.model, size: record.size, ratio: record.ratio, quality: record.quality, qualityCode: record.qualityCode, complexity: record.complexity || null, mime: record.mime, outputFormat: record.outputFormat, frameCount: record.frameCount, frameDurationMs: record.frameDurationMs, durationMs: record.durationMs, referenceCount: record.referenceCount || 0, fileBytes: record.fileBytes ?? null };
     posts.push(post); return view(post, session);
   });
 }
