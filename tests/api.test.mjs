@@ -464,7 +464,7 @@ test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交�
   assert.equal((await handleApi(request('prompt-factory'),env)).status,401);
   const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024,goal:'建筑摄影',constraints:'保留拱门',model:'gpt-6-astra',effort:'low'};
   const submitted=await handleApi(request('prompt-factory',body,cookie),env);assert.equal(submitted.status,202);await Promise.all(background);
-  assert.equal(payload.model,'gpt-6-luna');assert.equal(payload.reasoning.effort,'max');assert.equal(payload.store,false);assert.equal(payload.input[0].content[1].type,'input_image');assert.equal(payload.input[0].content[1].image_url,imageData);assert.equal(payload.text.format.strict,true);assert.match(payload.instructions,/1-Subject/);assert.match(payload.instructions,/5-Scene lighting/);
+  assert.equal(payload.model,'gpt-6-luna');assert.equal(payload.reasoning.effort,'max');assert.equal(payload.store,false);assert.equal(payload.input[0].content[1].type,'input_image');assert.equal(payload.input[0].content[1].image_url,imageData);assert.equal(payload.text.format.strict,true);assert.match(payload.instructions,/1—Subject/);assert.match(payload.instructions,/5—Scene lighting/);
   const result=await(await handleApi(request('prompt-factory/'+body.requestId,null,cookie),env)).json();assert.equal(result.state,'done');assert.equal(result.analysis.prompt,factoryFixture.analysis.prompt);assert.equal(result.model,'gpt-6-luna');assert.equal(result.effort,'max');assert.equal(result.notes.goal,'建筑摄影');
   assert.equal((await handleApi(request('prompt-factory/'+body.requestId,null,other),env)).status,404);
   assert.equal((await handleApi(request('prompt-factory/assets/'+body.requestId,null,other),env)).status,404);
@@ -548,4 +548,22 @@ test('生成历史合并旧空间和任务快照，分页无重复且不包含�
   for(const forbidden of ['password','salt','registrationInvite','不应出现在接口','example.invalid','分析参考图','反推内容'])assert.equal(JSON.stringify({first,second}).includes(forbidden),false);
   assert.equal((await handleApi(request(path+'?cursor=invalid',null,admin),env)).status,400);
   assert.equal((await(await handleApi(request('works',null,member),env)).json()).works.length,28);
+});
+
+test('旧反推记录读取时直接整理为分章节提示词，不重新调用模型或覆盖原记录',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const {analysisPrompt}=await import('../public/prompt-format.mjs');
+  const env=environment(),cookie=await unlock(env),mock=mockOpenAI(t);const user=(await(await handleApi(request('session',null,cookie),env)).json()).user;
+  const id=crypto.randomUUID(),analysis={...factoryFixture.analysis,prompt:'旧的单段摘要',setting:factoryFixture.analysis.setting+'\n\n| 位置 | 文案与表现 |\n| --- | --- |\n| 角落 | `雲`，保留原字形 |'};
+  const key=`jobs/${user.id}/${id}.json`;await env.BUCKET.put(key,JSON.stringify({id,kind:'analysis',state:'done',model:'gpt-6-luna',effort:'max',source:factoryFixture.source,result:{analysis}}));
+  const result=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(result.analysis.prompt,analysisPrompt(analysis));assert.match(result.analysis.prompt,/\*\*4—Setting｜场景元素与文案\*\*/);assert.equal(mock.mock.calls.length,0);assert.equal((await(await env.BUCKET.get(key)).json()).result.analysis.prompt,'旧的单段摘要');
+});
+
+test('长分章节提示词从生图请求到作品、分享与后台历史均完整保留',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);let captured;
+  mockOpenAI(t,(_url,options)=>{captured=JSON.parse(options.body);return Response.json({data:[{b64_json:fixture.toString('base64')}]});});
+  const prompt='**1—Subject｜主体与核心视觉元素**\n\n'+('保留皮肤纹理、单根发丝和服饰细节。\n'.repeat(180))+'\n**4—Setting｜场景元素与文案**\n\n| 位置 | 文案与表现 |\n| --- | --- |\n| 主标题 | 黄霄雲 |\n\n**约束与冲突优先级**\n\n- 逐字保留文案。';assert.ok(prompt.length>2000);
+  const generated=await(await handleApi(request('images',input({prompt}),member),env)).json();assert.equal(captured.prompt,prompt);assert.equal(generated.works[0].prompt,prompt);
+  const works=await(await handleApi(request('works',null,member),env)).json();assert.equal(works.works[0].prompt,prompt);
+  const user=(await(await handleApi(request('session',null,member),env)).json()).user;const history=await(await handleApi(request('admin/accounts/'+user.id+'/history',null,admin),env)).json();assert.equal(history.works[0].prompt,prompt);
+  const shared=await handleApi(request('works/'+generated.works[0].id+'/share',{},member),env);assert.equal(shared.status,200);const square=await(await handleApi(request('square',null,member),env)).json();assert.equal(square.posts[0].prompt,prompt);
 });

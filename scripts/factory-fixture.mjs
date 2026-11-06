@@ -1,3 +1,4 @@
+import { analysisPrompt } from '../public/prompt-format.mjs';
 // 仅供界面预览和自动测试使用，不冒充真实模型输出。
 export const factoryFixture={
   id:'layout-analysis-0001',kind:'analysis',state:'done',started:1793970000000,completed:1793970015000,model:'gpt-6-luna',effort:'max',analysisId:'layout-analysis-0001',workIds:[],count:0,prompt:'布局示例 · 建筑画面反推',error:null,
@@ -12,7 +13,8 @@ export const factoryFixture={
     setting:'场景位于临海露台。前景为浅色石灰岩地面，中景是粉色拱门、左侧橄榄树和右侧石座，背景为平静海面与少量薄云。保留空间开阔感，不加入路人、杂乱家具或标牌。图中没有可辨认的招牌和文案。',
     lighting:'温暖的自然日光从左上侧照入，拱门外缘明亮，内侧保持柔和阴影。树叶投影落在石材地面上，阴影边缘有自然过渡。海面与天空提供偏冷的环境反射，整体明暗关系清楚、通透而不过曝。',
     constraints:'必须保留粉色拱门、海天背景、橄榄树与浅色地面之间的关系。保持干净构图，不增加人物、文字、水印或无关家具。出现冲突时，优先保留建筑比例和框景关系，其次是光照方向与主色调。',
-    prompt:'一张真实、明亮的地中海临海建筑摄影。画面中央是一座厚实的粉色灰泥拱门，圆润门洞框住远处平静的蔚蓝海面与浅蓝天空；左侧一株橄榄树伸出灰绿色枝叶，右侧放置一个低矮的浅色圆柱石座，前景铺满米白石灰岩。采用接近平视的正面机位、中远景和广角空间感，保持建筑垂直线自然、拱门比例准确，门洞是视觉中心，海平线位于中下部。暖粉色墙面与冷蓝色海天形成克制对比，石材与植物色彩低饱和。午后的自然日光从左上方照入，墙面外缘明亮，拱门内侧有柔和阴影；树叶在地面投下自然、清楚而不过硬的影子。细致表现灰泥颗粒、石材肌理和叶片层次，前景、中景、背景保持较深景深。整体极简、安静、通透，避免油亮塑料感、过度锐化、强烈暗角及夸张透视。保留拱门框景、橄榄树与海面之间的空间关系，不加入人物、标语、水印、路人或多余装饰。',
     recommendations:{quality:'high',complexity:'high',resolution:'high'}
   }
 };
+
+factoryFixture.analysis.prompt = analysisPrompt(factoryFixture.analysis);

@@ -1,7 +1,8 @@
+import { PROMPT_SECTIONS } from './prompt-format.mjs';
 import { sizeError, sizePresets } from './image-options.mjs';
 
 export const FACTORY_DEFAULTS = { model: 'gpt-6-luna', effort: 'max' };
-export const ANALYSIS_SECTIONS = [['goal','任务目标'],['subject','1 · 主体 / 核心视觉元素'],['style','2 · 风格'],['shot','3 · 镜头与构图'],['setting','4 · 场景元素与环境'],['lighting','5 · 场景光照与影调'],['constraints','约束参考']];
+export const ANALYSIS_SECTIONS = [['goal','任务目标'],...PROMPT_SECTIONS];
 // 2026-11-06 核对各模型官方页面，单位为每百万 Token 的美元价格。
 export const ANALYSIS_MODELS = {
   'gpt-6-luna': { input: .1, cached: .01, output: .5, none: true },

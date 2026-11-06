@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
+import * as promptFormat from '../public/prompt-format.mjs';
 import * as media from '../public/media-options.mjs';
 import * as selection from '../public/work-selection.mjs';
 import * as options from '../public/image-options.mjs';
@@ -20,7 +21,7 @@ async function until(check){for(let i=0;i<50;i++){if(check())return;await tick()
 function setup(t,{session,handler}={}){
   const dom=new JSDOM('<div id="app"></div><dialog id="modal"></dialog><div id="toast"></div>',{url:'https://workspace.test/#create',runScripts:'outside-only',pretendToBeVisual:true}),w=dom.window;
   const calls=[];
-  Object.assign(w,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
+  Object.assign(w,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
   w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
@@ -87,10 +88,10 @@ test('反推结果一键带入并生成，携带原图画幅与建议参数且�
   }});
   await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
   assert.equal(w.document.querySelectorAll('.factory-analysis details').length,7);
-  const text=w.document.querySelector('#factory-prompt');text.value='用户调整后的完整提示词';text.dispatchEvent(new w.Event('input',{bubbles:true}));
+  const text=w.document.querySelector('#factory-prompt');text.value='用户调整后的完整提示词\n\n'+record.analysis.prompt+'\n'+('保留发丝、皮肤和文案细节。'.repeat(200));const editedPrompt=text.value;assert.ok(editedPrompt.length>2000);text.dispatchEvent(new w.Event('input',{bubbles:true}));
   w.document.querySelector('[data-action=factory-generate]').click();await until(()=>calls.some(row=>row.path==='/api/tasks'&&row.init.method==='POST'));await until(()=>!w.document.querySelector('.generate-btn').textContent.includes('正在提交'));
   const payload=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
-  assert.equal(w.location.hash,'#create');assert.equal(payload.prompt,'用户调整后的完整提示词');assert.equal(payload.model,'gpt-image-2.6-flare');assert.equal(payload.ratio,'4:5');assert.equal(payload.size,'1600x2000');
+  assert.equal(w.location.hash,'#create');assert.equal(payload.prompt,editedPrompt);assert.equal(w.document.querySelector('#prompt').maxLength,32000);assert.equal(w.document.querySelector('#prompt').value,editedPrompt);assert.equal(payload.model,'gpt-image-2.6-flare');assert.equal(payload.ratio,'4:5');assert.equal(payload.size,'1600x2000');
   assert.equal(payload.complexity,'medium');assert.equal(payload.quality,'high');assert.equal(payload.count,1);assert.equal(payload.outputFormat,'jpeg');assert.equal(payload.images,undefined);
 });
 

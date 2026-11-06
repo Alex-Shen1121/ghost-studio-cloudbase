@@ -1,3 +1,4 @@
+import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 import { ApiError } from './errors.mjs';
 
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -25,7 +26,7 @@ function publicRecord(accountId, row) {
   const { record, space, deleted } = row, key = recordKey(space, record.id);
   return {
     key, id: record.id, deleted, image: deleted ? null : `/api/admin/accounts/${accountId}/images/${key}`,
-    title: text(record.title, 160) || text(record.prompt, 40) || '历史生成图片', prompt: text(record.prompt), model: text(record.model, 160) || null,
+    title: text(record.title, 160) || text(record.prompt, 40) || '历史生成图片', prompt: text(record.prompt, MAX_PROMPT_LENGTH), model: text(record.model, 160) || null,
     timestamp: Number.isFinite(record.timestamp) ? record.timestamp : null, created: text(record.created, 80),
     size: text(record.size, 40), ratio: text(record.ratio, 40), quality: text(record.quality, 40), qualityCode: text(record.qualityCode, 20), complexity: text(record.complexity, 20),
     mime: text(record.mime, 40), fileBytes: Number.isFinite(record.fileBytes) && record.fileBytes >= 0 ? record.fileBytes : null,

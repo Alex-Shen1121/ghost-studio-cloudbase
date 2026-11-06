@@ -1,3 +1,4 @@
+import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 import { ApiError } from './errors.mjs';
 import { changeInvites, inviteOverview } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
@@ -109,7 +110,7 @@ function validateImage(data, mask = false) {
 }
 
 export function imagePayload(input, model, owner) {
-  if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 2000) throw new ApiError(400, 'invalid_prompt', '请填写 1 到 2000 字的图片描述。');
+  if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > MAX_PROMPT_LENGTH) throw new ApiError(400, 'invalid_prompt', `请填写 1 到 ${MAX_PROMPT_LENGTH} 字的图片描述。`);
   if (countError(input.count)) throw new ApiError(400, 'invalid_count', countError(input.count));
   const outputFormat = input.outputFormat ?? 'jpeg', gif = outputFormat === 'gif';
   if (!['jpeg', 'gif'].includes(outputFormat) || (gif && !supportsGif(model.id))) throw new ApiError(400, 'invalid_format', '所选模型不支持这个输出格式，GIF 需要 GPT Image 2.6。');
