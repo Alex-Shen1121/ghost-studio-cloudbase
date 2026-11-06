@@ -11,3 +11,4 @@ dist/
 .wrangler/
 node_modules/
 .vercel/
+public/vendor/

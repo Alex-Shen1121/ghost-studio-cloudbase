@@ -9,6 +9,7 @@ import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
 import { gifInfo } from './gif.mjs';
+import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 export { ApiError } from './errors.mjs';
 
 const API_ORIGIN = 'https://api.openai.com/v1';
@@ -168,27 +169,48 @@ function decodeImage(data, format) {
   return { bytes, mime, animation };
 }
 
-async function generate(request, env, owner) {
+async function generate(request, env, owner, background = false) {
   const input = await bodyJSON(request);
   if (!ID.test(input.requestId || '')) throw new ApiError(400, 'invalid_request_id', '请求标识不正确，请刷新页面后重试。');
+  const previous = await readTask(env.BUCKET, owner, input.requestId);
+  if (previous) {
+    if (background) return json({ task: publicTask(previous) }, 200);
+    if (previous.state === 'done') return json(previous.result);
+    throw new ApiError(409, 'duplicate_request', '这个请求已提交，请在任务中心查看进度。');
+  }
+  if (background && typeof env.waitUntil !== 'function') throw new ApiError(503, 'tasks_unavailable', '任务服务尚未就绪，请稍后再试。');
   const models = await availableModels(env);
   const selected = models.find(model => model.id === input.model);
   if (!selected) throw new ApiError(400, 'model_unavailable', '这个模型不在当前账号的可用图像模型列表中。');
   const payload = imagePayload(input, selected, owner);
-  const jobKey = `jobs/${owner}/${input.requestId}.json`;
-  const previous = await getJSON(env.BUCKET, jobKey);
-  if (previous?.state === 'done') return json(previous.result);
-  if (previous) throw new ApiError(409, 'duplicate_request', '这个请求已提交，请检查作品库后再开始新的生成。');
-  const created = await putJSON(env.BUCKET, jobKey, { state: 'running', started: Date.now() }, { onlyIf: { etagDoesNotMatch: '*' } });
-  if (!created) throw new ApiError(409, 'duplicate_request', '这个请求已提交。');
-  let release;
+  const release = await reserveTask(env.BUCKET, owner, input.requestId);
   const startedAt = Date.now();
+  const task = { id: input.requestId, state: 'queued', started: startedAt, expires: startedAt + TASK_LIFETIME, prompt: input.prompt.trim(), model: input.model, count: input.count, outputFormat: payload.output_format };
   try {
-    release = await lease(env.BUCKET, `locks/${owner}.json`, input.requestId);
+    const created = await writeTask(env.BUCKET, owner, task, { onlyIf: { etagDoesNotMatch: '*' }, requireFeed: true });
+    if (!created) throw new ApiError(409, 'duplicate_request', '这个任务已经提交，请在任务中心查看进度。');
+  } catch (error) {
+    if (error.code !== 'duplicate_request') await writeTask(env.BUCKET, owner, { ...task, state: 'failed', completed: Date.now(), message: '任务尚未开始，未调用生图服务。请稍后再提交。' }).catch(() => {});
+    await release().catch(() => {}); throw error;
+  }
+  const execution = executeGeneration(env, owner, input, payload, task, release);
+  if (background) {
+    env.waitUntil(execution.catch(() => {}));
+    return json({ task: publicTask(task) }, 202);
+  }
+  return json(await execution);
+}
+
+async function executeGeneration(env, owner, input, payload, task, release) {
+  const startedAt = task.started, works = [];
+  try {
+    task.state = 'running';
+    await writeTask(env.BUCKET, owner, task);
     const data = await upstream(env, payload.images ? '/images/edits' : '/images/generations', payload);
     if (!Array.isArray(data.data) || !data.data.length) throw new ApiError(502, 'empty_output', '模型没有返回图片，请调整描述后再试。');
     await recordUsage(env, owner, input.requestId, input.model, data.usage || null, data.data.length, startedAt);
-    const works = [];
+    task.state = 'saving';
+    await writeTask(env.BUCKET, owner, task);
     const batchTime = Date.now();
     for (const [index, result] of data.data.slice(0, input.count).entries()) {
       const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
@@ -201,12 +223,12 @@ async function generate(request, env, owner) {
       works.push(record);
     }
     const result = { works, usage: data.usage || null, model: input.model };
-    await putJSON(env.BUCKET, jobKey, { state: 'done', result, completed: Date.now() });
-    return json(result);
+    await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed: Date.now() });
+    return result;
   } catch (error) {
-    await putJSON(env.BUCKET, jobKey, { state: 'failed', code: error.code || 'internal_error', completed: Date.now() }).catch(() => {});
+    await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || 'internal_error', message: error instanceof ApiError ? error.message : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
-  } finally { if (release) await release().catch(() => {}); }
+  } finally { await release().catch(() => {}); }
 }
 
 async function ownWork(env, session, id) {
@@ -275,7 +297,7 @@ export async function handleApi(request, env) {
     }
     configured(env);
     const owner = session.id;
-    if (url.pathname === '/api/config' || url.pathname === '/api/images') {
+    if (url.pathname === '/api/config' || url.pathname === '/api/images' || (url.pathname === '/api/tasks' && request.method === 'POST')) {
       const key = await activeApiKey(env);
       if (!key) throw new ApiError(503, 'not_configured', '图片服务尚未配置，请联系管理员。');
       env = { ...env, OPENAI_API_KEY: key };
@@ -284,6 +306,8 @@ export async function handleApi(request, env) {
       const models = await availableModels(env, url.searchParams.get('refresh') === '1');
       return json({ enabled: true, role: session.role, user: publicAccount(session.user), models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
     }
+    if (url.pathname === '/api/tasks' && request.method === 'GET') return json(await listTasks(env.BUCKET, owner));
+    if (url.pathname === '/api/tasks' && request.method === 'POST') return await generate(request, env, owner, true);
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {
       const keys = [];

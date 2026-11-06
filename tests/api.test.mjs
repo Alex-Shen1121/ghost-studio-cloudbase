@@ -109,14 +109,46 @@ test('重复提交不会重复调用付费接口，原始上游报错不会泄�
   const failure=await handleApi(request('images',input(),cookie),env);assert.equal(failure.status,502);assert.equal((await failure.text()).includes(env.OPENAI_API_KEY),false);
 });
 
-test('相同空间的并发生成互斥，跨来源写请求被拒绝',async t=>{
-  const env=environment();let release,start;const entered=new Promise(r=>start=r);
-  mockOpenAI(t,()=>{start();return new Promise(r=>release=()=>r(Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]})));});
-  const cookie=await unlock(env);
-  const first=handleApi(request('images',input(),cookie),env);await entered;
-  assert.equal((await handleApi(request('images',input(),cookie),env)).status,409);
-  release();assert.equal((await first).status,200);
+test('同一账户最多三个并发任务，其他账户独立计数且拒绝跨来源请求',async t=>{
+  const env=environment(),pending=[],entered=[];
+  mockOpenAI(t,()=>{entered.push(true);return new Promise(resolve=>pending.push(()=>resolve(Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]}))));});
+  const cookie=await unlock(env),other=await unlock(env);
+  const jobs=Array.from({length:3},()=>handleApi(request('images',input(),cookie),env));
+  while(entered.length<3)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal((await handleApi(request('images',input(),cookie),env)).status,429);
+  const fourth=handleApi(request('images',input(),other),env);
+  while(entered.length<4)await new Promise(resolve=>setTimeout(resolve,5));
+  for(const release of pending)release();
+  for(const result of await Promise.all([...jobs,fourth]))assert.equal(result.status,200);
   assert.equal((await handleApi(request('images',input(),cookie,'POST',{Origin:'https://elsewhere.test'}),env)).status,403);
+});
+
+test('后台任务立即响应，刷新与退出不停止任务，结果只对所属账户可见',async t=>{
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  let release;const hold=new Promise(resolve=>release=resolve);let calls=0;
+  mockOpenAI(t,async()=>{calls++;await hold;return Response.json({data:Array.from({length:4},()=>({['b64'+'_json']:fixture.toString('base64')}))});});
+  const registration=await signup(env,env.INVITE_CODE,null,{username:'task_member'}),cookie=registration.headers.get('set-cookie').split(';')[0],other=await unlock(env);
+  const payload=input({count:4});const submission=await handleApi(request('tasks',payload,cookie),env);assert.equal(submission.status,202);
+  const accepted=await submission.json();assert.equal(accepted.task.id,payload.requestId);assert.equal(background.length,1);
+  const duplicate=await handleApi(request('tasks',payload,cookie),env);assert.equal(duplicate.status,200);assert.equal(background.length,1);
+  const running=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(running.tasks.length,1);assert.equal(running.tasks[0].count,4);
+  assert.equal((await(await handleApi(request('tasks',null,other),env)).json()).tasks.length,0);
+  assert.equal((await(await handleApi(request('session',null,cookie),env)).json()).authenticated,true);
+  await handleApi(request('session',null,cookie,'DELETE'),env);
+  release();await Promise.all(background);assert.equal(calls,1);
+  const login=await handleApi(request('auth/login',{username:'task_member',password:memberPassword}),env),newCookie=login.headers.get('set-cookie').split(';')[0];
+  const done=await(await handleApi(request('tasks',null,newCookie),env)).json();assert.equal(done.tasks[0].state,'done');assert.equal(done.tasks[0].workIds.length,4);
+  assert.equal(JSON.stringify(done).includes('b64'),false);assert.equal(JSON.stringify(done).includes(env.OPENAI_API_KEY),false);
+  const works=await(await handleApi(request('works',null,newCookie),env)).json();assert.equal(works.works.length,4);assert.ok(works.works.every(w=>w.batchId===payload.requestId));
+  await handleApi(request('works/'+works.works[0].id,null,newCookie,'DELETE'),env);
+  assert.equal((await(await handleApi(request('works',null,newCookie),env)).json()).works.length,3);
+});
+
+test('失败任务释放并发名额，任务中心显示脱敏原因且不自动重试',async t=>{
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
+  let calls=0;mockOpenAI(t,()=>{calls++;return Response.json({error:{code:'insufficient_quota',message:env.OPENAI_API_KEY}},{status:429});});
+  for(let i=0;i<4;i++){const payload=input();assert.equal((await handleApi(request('tasks',payload,cookie),env)).status,202);await Promise.all(background);assert.equal((await handleApi(request('tasks',payload,cookie),env)).status,200);}
+  const result=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(result.tasks.length,4);assert.equal(calls,4);assert.ok(result.tasks.every(task=>task.state==='failed'&&task.error.includes('额度不足')));assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);
 });
 
 async function loginCode(env,code,cookie){const response=code===env.ADMIN_INVITE_CODE?await handleApi(request('auth/login',{username:'admin',password:env.ADMIN_INITIAL_PASSWORD}),env):await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}

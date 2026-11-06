@@ -26,7 +26,7 @@ export function createCommunity({ request, esc, icon, toast, openDialog, closeDi
     state.budgetLoading = true; state.budgetError = '';
     try { state.budget = await request(getUser().role === 'admin' ? 'admin/budget' : 'budget'); }
     catch (error) { state.budgetError = error.message; }
-    finally { state.budgetLoading = false; rerender(); }
+    finally { state.budgetLoading = false; rerender('budget'); }
   }
   async function loadSquare(more = false) {
     if (state.loading) return;

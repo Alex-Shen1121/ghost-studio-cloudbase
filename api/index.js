@@ -1,3 +1,4 @@
+import { waitUntil } from '@vercel/functions';
 import { handleApi } from '../server/api.mjs';
 import { createStorage } from '../server/storage.mjs';
 
@@ -13,6 +14,7 @@ export default {
       ADMIN_USERNAME: process.env.ADMIN_USERNAME,
       SESSION_SECRET: process.env.SESSION_SECRET,
       BUCKET: bucket,
+      waitUntil,
     });
   },
 };
