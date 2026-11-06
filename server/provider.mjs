@@ -7,6 +7,7 @@ const masked = value => value ? '••••••••' + value.slice(-4) : '
 
 async function encryptionKey(env) {
   if (!env.SESSION_SECRET) throw new ApiError(503, 'settings_unavailable', '服务端配置暂时不可用。');
+  // 前缀参与既有密钥派生，品牌更名时保留，确保已保存的密钥仍可解密。
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('yingjian-provider:' + env.SESSION_SECRET));
   return crypto.subtle.importKey('raw', digest, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }

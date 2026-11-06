@@ -1,10 +1,10 @@
-# 映间 · AI 图片工作台
+# Ghost Studio · AI 图片工作台
 
 面向自己与少量朋友的图片创作网站。使用邀请码注册账号，然后以用户名和密码登录，支持手机、平板和桌面浏览器。
 
-正式地址：[映间](https://image.codingshen.top)
+正式地址：[Ghost Studio](https://image.codingshen.top)
 
-源码仓库：[Alex-Shen1121/yingjian-image-studio](https://github.com/Alex-Shen1121/yingjian-image-studio)（私有），默认分支为 `main`。
+源码仓库：[Alex-Shen1121/ghost-studio](https://github.com/Alex-Shen1121/ghost-studio)（私有），默认分支为 `main`。
 
 ## 已实现
 
@@ -92,7 +92,7 @@ node scripts/design-preview.mjs
 
 布局预览地址为 `http://127.0.0.1:4174`。使用 `--locked` 参数在 4175 端口查看邀请码入口，使用 `--admin` 参数在 4176 端口查看后台布局，使用 `--batch` 参数在 4178 端口查看四张图片的批次布局。使用 `--gif` 参数在 4179 端口查看 GIF 参数与多图布局，使用 `--references` 在 4180 端口查看多参考图编辑。可叠加 `--tasks`、`--selection`、`--parameter-pane` 查看任务中心、多选和参数页；`--factory-filled`、`--factory-running` 可查看提示词工厂的结果态与进行中状态；`PREVIEW_PORT` 可指定端口。布局预览使用本地夹具，真实数据操作以正式网站为准。
 
-正式版本使用 Vercel 项目 `yingjian-image-studio`，所属团队 `alex-shency`，已连接上述 GitHub 私有仓库。生产分支为 `main`；后续推送到 `main` 会自动触发 Vercel 构建并更新正式网站，其他分支和拉取请求用于预览部署。
+正式版本使用 Vercel 项目 `ghost-studio`，所属团队 `alex-shency`，已连接上述 GitHub 私有仓库。生产分支为 `main`；后续推送到 `main` 会自动触发 Vercel 构建并更新正式网站，其他分支和拉取请求用于预览部署。
 
 在本地完成修改后运行 `npm test` 和 `npm run build`，再提交并推送。可在 Vercel 项目的部署列表查看构建状态与日志；正式地址为 `https://image.codingshen.top`，原 Vercel 默认地址继续可用。
 
@@ -115,7 +115,7 @@ node scripts/design-preview.mjs
 已登录 Vercel CLI 后，可从此目录重新部署：
 
 ```bash
-npx vercel link --project yingjian-image-studio --scope alex-shency
+npx vercel link --project ghost-studio --scope alex-shency
 npx vercel deploy --prod --scope alex-shency
 ```
 

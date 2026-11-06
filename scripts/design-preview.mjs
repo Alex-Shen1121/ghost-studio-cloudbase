@@ -12,7 +12,7 @@ const extraPreview=historyPreview||process.argv.includes('--tasks')||process.arg
 const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references')||process.argv.includes('--stress');
 const models=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'].map(capabilities);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.svg':'image/svg+xml','.ttf':'font/ttf'};
-const demoUser={id:'preview-account-0001',username:'demo',displayName:'映间体验',role:process.argv.includes('--admin')?'admin':'member',mustChangePassword:false};
+const demoUser={id:'preview-account-0001',username:'demo',displayName:'Ghost Studio 体验',role:process.argv.includes('--admin')?'admin':'member',mustChangePassword:false};
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1');
   if(url.pathname.startsWith('/api/')){

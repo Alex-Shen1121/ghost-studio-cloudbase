@@ -1,4 +1,4 @@
-# 映间 H5 设计记录
+# Ghost Studio H5 设计记录
 
 - 技能：design-taste-frontend，应用界面流程。
 - 方向：Accent ladder；种子：712861309；没有重新抽取。

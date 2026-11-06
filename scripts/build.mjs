@@ -9,5 +9,5 @@ for (const file of ['public/prompt-format.mjs', 'public/account-history.js', 'se
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 }
 const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
-if (!html.includes('映间')) throw new Error('首页校验失败');
+if (!html.includes('Ghost Studio')) throw new Error('首页校验失败');
 console.log('构建检查通过：静态页面与 Vercel 服务端入口均已就绪。');
