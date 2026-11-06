@@ -20,7 +20,6 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@vercel/blob": "^2.8.2",
     "jsdom": "^27.0.1"
   }
 }
