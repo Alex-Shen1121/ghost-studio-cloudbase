@@ -107,7 +107,7 @@ export async function submitAnalysis(env,owner,input){
   return {task:publicTask(task),reused:false};
 }
 function terminalResult(task,data){
-  const base={...task,completed:Date.now(),syncMessage:'',responseStatus:data.status,nextPollAt:0,cleanupPending:Boolean(task.responseId)};
+  const base={...task,completed:Date.now(),syncMessage:'',responseStatus:data.status,nextPollAt:0,cleanupPending:true};
   try{
     const content=(data.output||[]).flatMap(item=>item.type==='message'?item.content||[]:[]);
     if(data.status==='cancelled')throw new ApiError(400,'analysis_cancelled',task.cancelReason==='deadline'?'反推超过一小时，已停止后台任务。':'已停止这次反推。');
@@ -120,10 +120,11 @@ function terminalResult(task,data){
   }catch(error){return {...base,state:'failed',code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能完成，请稍后再试。'};}
 }
 async function cleanupResponse(env,owner,task){
-  await releaseAnalysisTask(env.BUCKET,owner,task).catch(()=>{});
-  if(!task.cleanupPending||!task.responseId)return task;
   try{
-    await openai(env,'/responses/'+task.responseId,undefined,'DELETE');
+    // 名额与上游副本都清理完成后才撤销标记，临时故障留待下次读取重试。
+    await releaseAnalysisTask(env.BUCKET,owner,task);
+    if(!task.cleanupPending)return task;
+    if(task.responseId)await openai(env,'/responses/'+task.responseId,undefined,'DELETE');
     const updated={...task,cleanupPending:false};await writeTask(env.BUCKET,owner,updated);return updated;
   }catch{return task;}
 }

@@ -608,11 +608,11 @@ test('可停止自己的后台反推，一小时后仍未完成时停止，释�
 
 test('后台结果入库失败时保留上游响应，并发查询恢复后用量只记一次',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),owner=(await(await handleApi(request('session',null,cookie),env)).json()).user.id;
-  let now=Date.now(),deleted=0,created=0,failSave=true;t.mock.method(Date,'now',()=>now);const put=env.BUCKET.put.bind(env.BUCKET);
-  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{if(failSave&&key.startsWith('jobs/')&&JSON.parse(value).state==='done'){failSave=false;throw new Error('测试存储故障');}return put(key,value,options);});
+  let now=Date.now(),deleted=0,created=0,failSave=true,failRelease=true;t.mock.method(Date,'now',()=>now);const put=env.BUCKET.put.bind(env.BUCKET);
+  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{if(failRelease&&key===`locks/analysis-${owner}.json`&&JSON.parse(value).slots?.length===0){failRelease=false;throw new Error('测试名额释放故障');}if(failSave&&key.startsWith('jobs/')&&JSON.parse(value).state==='done'){failSave=false;throw new Error('测试存储故障');}return put(key,value,options);});
   mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE'){deleted++;return Response.json({deleted:true});}if(url.endsWith('/responses')){created++;return Response.json({id:'resp_storage_recovery',status:'queued'});}return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}});});
   const id=crypto.randomUUID();await handleApi(request('prompt-factory',{requestId:id,image:imageData,width:1536,height:1024},cookie),env);await Promise.all(background);now+=6000;
   const waiting=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.ok(['queued','running'].includes(waiting.state));assert.equal(deleted,0);
   now+=11000;await Promise.all([handleApi(request('tasks',null,cookie),env),handleApi(request('prompt-factory/'+id,null,cookie),env)]);
-  const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);
+  const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);assert.equal((await(await env.BUCKET.get(`locks/analysis-${owner}.json`)).json()).slots.length,0);
 });
