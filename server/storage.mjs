@@ -1,4 +1,9 @@
 import * as blob from '@vercel/blob';
+import { neon } from '@neondatabase/serverless';
+import { createDatabaseStorage, MIGRATION_KEY } from './database.mjs';
+import { ApiError } from './errors.mjs';
+
+export const imageKey = key => key.startsWith('images/') || key.startsWith('analysis-images/');
 
 // 私有存储仅由服务端访问；条件写入用于避免重复生成和跨实例并发。
 export function createStorage(client = blob) {
@@ -6,7 +11,7 @@ export function createStorage(client = blob) {
     async get(key) {
       // 压缩传输会把强 ETag 改成弱 ETag，导致后续 ifMatch 永远冲突。
       // 获取原始表示，同时让 Content-Length 对应文件的真实字节数。
-      const result = await client.get(key, { access: 'private', useCache: false, headers: { 'Accept-Encoding': 'identity' } });
+      const result = await client.get(key, { access: 'private', useCache: imageKey(key), headers: { 'Accept-Encoding': 'identity' } });
       if (!result) return null;
       if (result.statusCode !== 200) throw new Error('存储返回了非预期状态');
       return {
@@ -42,6 +47,48 @@ export function createStorage(client = blob) {
     async list({ prefix, limit, cursor }) {
       const result = await client.list({ prefix, limit, ...(cursor ? { cursor } : {}) });
       return { objects: result.blobs.map(item => ({ key: item.pathname })), truncated: result.hasMore, cursor: result.cursor };
+    },
+  };
+}
+
+export function createApplicationStorage({ backend = process.env.RECORDS_BACKEND || 'postgres', databaseUrl = process.env.DATABASE_URL, client = blob, records } = {}) {
+  const images = createStorage(client);
+  if (backend === 'blob') return { ...images, ready: async () => {} };
+  let verified = false;
+  const database = () => {
+    if (backend !== 'postgres' || (!records && !databaseUrl)) throw new ApiError(503, 'storage_unavailable', '存储服务尚未配置完成。');
+    return records ||= createDatabaseStorage(neon(databaseUrl));
+  };
+  async function ready() {
+    if (verified) return;
+    try {
+      const file = await database().get(MIGRATION_KEY), migration = file && await file.json();
+      if (migration?.state !== 'ready' || !await database().get('auth/accounts.json')) throw new Error('迁移未完成');
+      verified = true;
+    } catch { throw new ApiError(503, 'storage_migration_pending', '存储升级尚未完成，请稍后再试。'); }
+  }
+  const storeFor = key => {
+    if (imageKey(key)) return images;
+    if (!key.endsWith('.json')) throw new Error('不支持的存储路径');
+    return database();
+  };
+  return {
+    ready,
+    async get(key) { await ready(); return storeFor(key).get(key); },
+    async put(key, value, options) {
+      await ready();
+      if (imageKey(key) && !options?.httpMetadata?.contentType?.startsWith('image/')) throw new Error('图片存储仅接收图片文件');
+      return storeFor(key).put(key, value, options);
+    },
+    async list(options) { await ready(); return (imageKey(options.prefix || '') ? images : database()).list(options); },
+    async delete(keys) {
+      await ready();
+      const paths = Array.isArray(keys) ? keys : [keys];
+      paths.forEach(storeFor);
+      const media = paths.filter(imageKey), data = paths.filter(key => !imageKey(key));
+      // 图片删除失败时保留作品记录，用户仍可重试。
+      if (media.length) await images.delete(media);
+      if (data.length) await database().delete(data);
     },
   };
 }
