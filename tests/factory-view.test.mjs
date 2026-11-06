@@ -13,7 +13,7 @@ test('上传原图后提交分析结构与补充要求，完成后可带入；�
   try{
     await factory.files([{name:'我的原图.jpg'}]);factory.input({dataset:{factoryField:'goal'},value:'产品封面'});await factory.action('factory-analyze',{});
     const input=JSON.parse(calls[0].options.body);assert.equal(input.goal,'产品封面');assert.equal(input.image,'data:image/jpeg;base64,TEST');assert.equal(input.model,undefined);assert.equal(input.effort,undefined);
-    active=0;await factory.finished([factoryFixture]);assert.match(factory.html(),/完整提示词/);assert.match(factory.html(),/画面拆解/);await factory.action('factory-use',{});assert.equal(handoff.generateNow,false);assert.equal(handoff.prompt,factoryFixture.analysis.prompt);
+    active=0;await factory.finished([factoryFixture]);assert.match(factory.html(),/完整提示词/);assert.doesNotMatch(factory.html(),/画面拆解|factory-analysis"|factory-result-foot|<details|反推模型：|本次分析估算/);await factory.action('factory-use',{});assert.equal(handoff.generateNow,false);assert.equal(handoff.prompt,factoryFixture.analysis.prompt);
     factory.reset();assert.doesNotMatch(factory.html(),/建筑参考示例.jpg|布局示例 · 海风/);
   }finally{factory.reset();dom.window.close();}
 });
@@ -23,7 +23,7 @@ test('复制与带入使用同一份完整分章内容，手动修改后仍保�
   const record={...factoryFixture,analysis:{...factoryFixture.analysis,subject:'- **皮肤：**保留真实纹理。\n'+('保持发丝、衣饰与构图细节。'.repeat(220)),setting:'| 位置 | 文案 |\n| --- | --- |\n| 中央 | 黄霄雲 |',prompt:'旧的单段摘要'}};
   const factory=createPromptFactory({request:async()=>record,esc:value=>String(value??'').replaceAll('<','&lt;'),icon:()=>'',toast:()=>{},document:dom.window.document,navigator:{clipboard:{writeText:async text=>copied=text}},rerender:()=>{},prepareImage:async()=>{},sourceData:async()=>'',getModels:()=>[modelCapabilities('gpt-image-2.6-flare')],getSelectedModel:()=>'',getTasks:()=>({activeCount:0,analysisActiveCount:0}),onTask:()=>{},onHandoff:value=>handoff=value});
   try{
-    await factory.open(record.id);await factory.action('factory-copy',{});assert.equal(copied,analysisPrompt(record.analysis));assert.ok(copied.length>2000);
+    await factory.action('factory-open',{dataset:{id:record.id}});assert.doesNotMatch(factory.html(),/画面拆解|factory-analysis"|factory-result-foot|<details|反推模型：|本次分析估算/);await factory.action('factory-copy',{});assert.equal(copied,analysisPrompt(record.analysis));assert.ok(copied.length>2000);
     await factory.action('factory-use',{});assert.equal(handoff.prompt,copied);assert.match(factory.html(),/maxlength="32000"/);
     const edited=copied+'\n\n- 用户补充：优先保留「雲」字形。';factory.input({dataset:{factoryField:'prompt'},value:edited});await factory.action('factory-copy',{});await factory.action('factory-use',{});assert.equal(copied,edited);assert.equal(handoff.prompt,edited);
   }finally{factory.reset();dom.window.close();}
