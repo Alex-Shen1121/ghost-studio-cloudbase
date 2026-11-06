@@ -53,6 +53,38 @@ test('轮询期间新提交的任务不会被较早的列表响应抹掉', async
   release({ tasks: [] });await pending;assert.equal(center.snapshot().activeCount, 1);center.stop();
 });
 
+test('空闲和完成后停止轮询，隐藏页面暂停，返回页面只同步一次', async () => {
+  let tasks = [], calls = 0, shown = true, nextId = 0;
+  const timers = new Map(), finished = [];
+  const center = createTaskCenter({
+    request: async () => { calls++; return { tasks: structuredClone(tasks) }; },
+    onChange: () => {}, onFinished: async rows => finished.push(...rows), visible: () => shown,
+    schedule: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, delay }); return id; },
+    cancel: id => timers.delete(id),
+  });
+  await center.start(); assert.equal(calls, 1); assert.equal(timers.size, 0);
+  tasks = [{ id: 'active', state: 'running', started: Date.now(), workIds: [] }];
+  center.add(tasks[0]); assert.equal(timers.size, 1); assert.equal([...timers.values()][0].delay, 5000);
+  shown = false; await center.refresh(); assert.equal(calls, 1); assert.equal(timers.size, 0);
+  shown = true; await center.refresh(); assert.equal(calls, 2); assert.equal(timers.size, 1);
+  tasks[0].state = 'done'; await center.refresh(); assert.equal(finished.length, 1); assert.equal(timers.size, 0);
+  center.stop();
+});
+
+test('执行中的任务遇到网络故障逐步降低查询频率，恢复后回到正常间隔', async () => {
+  let fail = false, delay;
+  const center = createTaskCenter({
+    request: async () => { if (fail) throw new Error('连接失败'); return { tasks: [{ id: 'active', state: 'running', workIds: [] }] }; },
+    onChange: () => {}, onFinished: async () => {}, schedule: (_fn, ms) => { delay = ms; return 1; }, cancel: () => {},
+  });
+  await center.start(); assert.equal(delay, 5000);
+  fail = true; await center.refresh(); assert.equal(delay, 10000);
+  await center.refresh(); assert.equal(delay, 20000);
+  await center.refresh(); assert.equal(delay, 30000);
+  fail = false; await center.refresh(); assert.equal(delay, 5000);
+  center.stop();
+});
+
 test('批量操作限制并发并保留逐项失败，ZIP 包含全部原图且名称不冲突', async t => {
   let active = 0, peak = 0;
   const results = await processSelected([1, 2, 3, 4, 5], async item => { active++;peak = Math.max(active, peak);await new Promise(resolve => setTimeout(resolve, 5));active--;if (item === 3) throw new Error('单项失败');return item * 2; });
