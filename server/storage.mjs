@@ -1,10 +1,10 @@
 import { neon } from '@neondatabase/serverless';
-import { createDatabaseStorage, MIGRATION_KEY } from './database.mjs';
+import { createDatabaseStorage } from './database.mjs';
 import { createOssStorage, imageKey } from './oss.mjs';
 import { ApiError } from './errors.mjs';
 export { imageKey } from './oss.mjs';
 
-// 正式服务只访问 PostgreSQL 与 OSS；Blob 仅由离线迁移脚本读取。
+// 业务数据由 PostgreSQL 持久化，图片二进制仅交给 OSS。
 export function createApplicationStorage({ databaseUrl = process.env.DATABASE_URL, records, images = createOssStorage() } = {}) {
   let verified = false;
   const database = () => {
@@ -14,8 +14,7 @@ export function createApplicationStorage({ databaseUrl = process.env.DATABASE_UR
   async function ready() {
     if (verified) return;
     try {
-      const file = await database().get(MIGRATION_KEY), migration = file && await file.json();
-      if (migration?.state !== 'ready' || !await database().get('auth/accounts.json')) throw new Error('迁移未完成');
+      await database().ready();
       verified = true;
     } catch { throw new ApiError(503, 'storage_migration_pending', '存储升级尚未完成，请稍后再试。'); }
   }
@@ -26,6 +25,12 @@ export function createApplicationStorage({ databaseUrl = process.env.DATABASE_UR
   };
   return {
     ready,
+    get accounts() { return database().accounts; },
+    get invites() { return database().invites; },
+    get tasks() { return database().tasks; },
+    get works() { return database().works; },
+    get posts() { return database().posts; },
+    get statistics() { return database().statistics; },
     async get(key) { await ready(); return storeFor(key).get(key); },
     async put(key, value, options) {
       await ready();

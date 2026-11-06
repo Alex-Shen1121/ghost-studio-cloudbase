@@ -1,37 +1,35 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { reserveTask, listTasks, TASK_LIFETIME } from '../server/tasks.mjs';
 import { createTaskCenter } from '../public/tasks.mjs';
 import { processSelected, downloadName, downloadArchive } from '../public/bulk-actions.mjs';
 import { unzipSync } from 'fflate';
 
-class Bucket {
-  data = new Map(); version = 0;
-  async get(key) { const value = this.data.get(key); return value ? { etag: value.etag, json: async () => structuredClone(value.data) } : null; }
-  async put(key, text, options = {}) { const previous = this.data.get(key); if (options.onlyIf?.etagDoesNotMatch === '*' && previous) return null; if (options.onlyIf?.etagMatches && options.onlyIf.etagMatches !== previous?.etag) return null; const value = { etag: String(++this.version), data: JSON.parse(text) }; this.data.set(key, value); return { etag: value.etag }; }
-  async list({ prefix }) { return { objects: [...this.data.keys()].filter(key => key.startsWith(prefix)).map(key => ({ key })), truncated: false }; }
-}
+import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
+afterEach(closeTestDatabases);
+
+async function taskBucket() { const env=await databaseEnvironment();const admin=(await env.BUCKET.accounts.all())[0];return {bucket:env.BUCKET,owner:admin.id}; }
 
 test('跨实例争抢只允许三个名额，释放旧令牌不会误删新任务', async () => {
-  const bucket = new Bucket();
-  const outcomes = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => reserveTask(bucket, 'account', 'request-' + i)));
+  const {bucket,owner} = await taskBucket();
+  const outcomes = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => reserveTask(bucket, owner, 'request-' + i)));
   const admitted = outcomes.filter(row => row.status === 'fulfilled');
   assert.equal(admitted.length, 3);
   assert.ok(outcomes.filter(row => row.status === 'rejected').every(row => row.reason.code === 'task_limit'));
   await admitted[0].value();
-  const releaseNew = await reserveTask(bucket, 'account', 'new-request');
+  const releaseNew = await reserveTask(bucket, owner, 'new-request');
   await admitted[0].value();
-  await assert.rejects(reserveTask(bucket, 'account', 'fourth-request'), error => error.code === 'task_limit');
+  await assert.rejects(reserveTask(bucket, owner, 'fourth-request'), error => error.code === 'task_limit');
   await releaseNew();
 });
 
 test('旧版执行锁计入并发，过期任务标记中断，不产生新的付费请求', async () => {
-  const bucket = new Bucket();
-  await bucket.put('locks/account.json', JSON.stringify({ expires: Date.now() + 60000 }));
-  await reserveTask(bucket, 'account', 'one'); await reserveTask(bucket, 'account', 'two');
-  await assert.rejects(reserveTask(bucket, 'account', 'three'), error => error.code === 'task_limit');
-  await bucket.put('jobs/account/stale-job.json', JSON.stringify({ state: 'running', started: Date.now() - TASK_LIFETIME - 1000, model: 'gpt-image-2.6-flare' }));
-  const result = await listTasks(bucket, 'account');
+  const {bucket,owner} = await taskBucket();
+  await bucket.put(`locks/${owner}.json`, JSON.stringify({ expires: Date.now() + 60000 }));
+  await reserveTask(bucket, owner, 'one'); await reserveTask(bucket, owner, 'two');
+  await assert.rejects(reserveTask(bucket, owner, 'three'), error => error.code === 'task_limit');
+  await bucket.put(`jobs/${owner}/stale-job.json`, JSON.stringify({ state: 'running', started: Date.now() - TASK_LIFETIME - 1000, model: 'gpt-image-2.6-flare' }));
+  const result = await listTasks(bucket, owner);
   assert.equal(result.tasks[0].state, 'failed');assert.match(result.tasks[0].error, /超时或已中断/);
   assert.deepEqual((await listTasks(bucket, 'other')).tasks, []);
 });

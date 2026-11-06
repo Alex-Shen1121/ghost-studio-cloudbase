@@ -328,22 +328,11 @@ export async function handleApi(request, env) {
     if (url.pathname === '/api/tasks' && request.method === 'POST') return await generate(request, env, owner, true);
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {
-      const keys = [];
-      for (const space of session.spaces) {
-        let cursor;
-        do {
-          const page = await env.BUCKET.list({ prefix: `works/${space}/`, limit: 200, ...(cursor ? { cursor } : {}) });
-          keys.push(...page.objects.map(item => ({ key: item.key, space })));
-          cursor = page.truncated ? page.cursor : null;
-        } while (cursor);
-      }
-      const shared = await sharedIds(env, session);
-      const works = (await Promise.all(keys.map(async ({ key, space }) => {
-        const file = await env.BUCKET.get(key); if (!file) return null;
-        const record = await file.json();
-        await enrichBytes(env, record, space, key, file.etag);
+      const [rows, shared] = await Promise.all([env.BUCKET.works.list(session.spaces), sharedIds(env, session)]);
+      const works = (await Promise.all(rows.map(async ({ data: record, space, etag }) => {
+        await enrichBytes(env, record, space, `works/${space}/${record.id}.json`, etag);
         return { ...record, shared: shared.has(record.id) };
-      }))).filter(Boolean).sort(compareWorks);
+      }))).sort(compareWorks);
       return json({ works, cursor: null });
     }
     const asset = /^\/api\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);

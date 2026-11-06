@@ -1,50 +1,40 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleApi, capabilities, imagePayload } from '../server/api.mjs';
 import { loadInvites, changeInvites } from '../server/invites.mjs';
 
-class MemoryBucket {
-  constructor(){this.values=new Map();this.version=0;}
-  async put(key,value,options={}){
-    const previous=this.values.get(key);
-    if(options.onlyIf?.etagDoesNotMatch==='*'&&previous)return null;
-    if(options.onlyIf?.etagMatches&&previous?.etag!==options.onlyIf.etagMatches)return null;
-    const record={data:typeof value==='string'?new TextEncoder().encode(value):new Uint8Array(value),etag:String(++this.version),httpMetadata:options.httpMetadata};
-    this.values.set(key,record);return {etag:record.etag};
-  }
-  async get(key){const record=this.values.get(key);if(!record)return null;return {...record,body:new Response(record.data).body,json:async()=>JSON.parse(new TextDecoder().decode(record.data))};}
-  async delete(keys){for(const key of Array.isArray(keys)?keys:[keys])this.values.delete(key);}
-  async list({prefix}){return {objects:[...this.values.keys()].filter(key=>key.startsWith(prefix)).map(key=>({key})),truncated:false};}
-}
+import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
+afterEach(closeTestDatabases);
+
 const fixture=await readFile(new URL('../public/assets/architecture.jpg',import.meta.url));
 const imageData='data:image/jpeg;base64,'+fixture.toString('base64');
 const modelIds=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'];
-function environment(){return {OPENAI_API_KEY:'test-only-'+crypto.randomUUID(),INVITE_CODE:'test-invite-only',ADMIN_INITIAL_PASSWORD:'initial-admin-password-for-tests',SESSION_SECRET:'test-session-secret-never-used-in-production',BUCKET:new MemoryBucket()};}
+const environment = databaseEnvironment;
 function request(path,body,cookie,method=body?'POST':'GET',extra={}){return new Request('https://yingjian.test/api/'+path,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{}),...extra},body:body?JSON.stringify(body):undefined});}
 const memberPassword='member-password-for-tests';
 async function signup(env,code=env.INVITE_CODE,cookie,extra={}){return handleApi(request('auth/register',{username:'user_'+crypto.randomUUID().replaceAll('-','').slice(0,15),password:memberPassword,inviteCode:code,...extra},cookie),env);}
 async function extraInvite(env){const {data}=await loadInvites(env);const code='test-'+crypto.randomUUID();await changeInvites(env,{revision:data.revision,codes:code});return code;}
-async function unlock(env,cookie){const file=await env.BUCKET.get('auth/accounts.json');const used=file&&(await file.json()).users.some(user=>user.registrationInvite?.code===env.INVITE_CODE);const code=used?await extraInvite(env):env.INVITE_CODE;const response=await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
+async function unlock(env,cookie){const users=await env.BUCKET.accounts.all();const used=users.some(user=>user.registrationInvite?.code===env.INVITE_CODE);const code=used?await extraInvite(env):env.INVITE_CODE;const response=await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
 function input(extra={}){return {requestId:crypto.randomUUID(),mode:'generate',prompt:'一个白色陶瓷杯，简洁的摄影背景',model:'gpt-image-2.5-flare',ratio:'1:1',quality:'low',count:1,style:'摄影',...extra};}
 function mockOpenAI(t,handler){return t.mock.method(globalThis,'fetch',async(url,options)=>{assert.ok(url.startsWith('https://api.openai.com/v1/'));if(url.endsWith('/models'))return Response.json({data:[...modelIds,'gpt-6-astra','gpt-6-luna','gpt-6-sol','gpt-6.1-sol','gpt-6.1-terra'].map(id=>({id}))});if(handler)return handler(url,options);return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}],size:'1024x1024',usage:{total_tokens:100}});});}
 
 test('未输入邀请码时，模型、生成和图片接口均拒绝访问',async t=>{
-  const env=environment();const mock=mockOpenAI(t);
+  const env=await environment();const mock=mockOpenAI(t);
   for(const path of ['config','works','assets/abcdefghijklmnop'])assert.equal((await handleApi(request(path),env)).status,401);
   assert.equal((await handleApi(request('images',input()),env)).status,401);
   assert.equal(mock.mock.calls.length,0);
 });
 
 test('账号注册需邀请码且密码哈希保存，登录与退出会话由服务端校验',async t=>{
-  const env=environment();mockOpenAI(t);
+  const env=await environment();mockOpenAI(t);
   assert.equal((await signup(env,'wrong')).status,403);
   assert.equal((await signup(env,'')).status,400);
   const registration=await signup(env,env.INVITE_CODE,null,{username:'alice',role:'admin'});
   assert.equal(registration.status,200);
   const header=registration.headers.get('set-cookie');assert.match(header,/HttpOnly/);assert.match(header,/Secure/);assert.match(header,/SameSite=Lax/);
   const cookie=header.split(';')[0];const account=await registration.json();assert.equal(account.role,'member');
-  const saved=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(JSON.stringify(saved).includes(memberPassword),false);
+  const saved=({users:await env.BUCKET.accounts.all()});assert.equal(JSON.stringify(saved).includes(memberPassword),false);
   assert.equal((await handleApi(request('config',null,cookie),env)).status,200);
   assert.equal((await handleApi(request('config',null,cookie+'x'),env)).status,401);
   assert.equal((await signup(env,env.INVITE_CODE,null,{username:'ALICE'})).status,409);
@@ -57,7 +47,7 @@ test('账号注册需邀请码且密码哈希保存，登录与退出会话由�
 });
 
 test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参数',async t=>{
-  const env=environment();mockOpenAI(t);const cookie=await unlock(env);
+  const env=await environment();mockOpenAI(t);const cookie=await unlock(env);
   const data=await(await handleApi(request('config',null,cookie),env)).json();assert.deepEqual(new Set(data.models.map(m=>m.id)),new Set(modelIds));
   for(const id of modelIds){const model=capabilities(id);assert.equal(imagePayload(input({model:id}),model,'owner').model,id);}
   assert.throws(()=>imagePayload(input({ratio:'9:16'}),capabilities('gpt-image-1.5'),'owner'),/比例/);
@@ -67,18 +57,18 @@ test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参
 });
 
 test('多个邀请码支持分隔格式，删除邀请码只阻止新注册',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code',INVITE_CODE:' first-code , second-code\nthird-code，fourth-code,first-code'};
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code',INVITE_CODE:' first-code , second-code\nthird-code，fourth-code,first-code'});
   for(const code of ['second-code',' third-code ','fourth-code'])assert.equal((await signup(env,code)).status,200);
   assert.equal((await signup(env,'first-code,second-code')).status,403);
   const response=await signup(env,'first-code',null,{username:'kept_account'});const cookie=response.headers.get('set-cookie').split(';')[0];
-  const file=await env.BUCKET.get('settings/invites.json'),data=await file.json();data.invites=data.invites.filter(row=>row.code!=='first-code');await env.BUCKET.put('settings/invites.json',JSON.stringify(data));
+  const {data}=await loadInvites(env);await changeInvites(env,{revision:data.revision},data.invites.find(row=>row.code==='first-code').id,true);
   assert.equal((await signup(env,'first-code')).status,409);
   assert.equal((await handleApi(request('works',null,cookie),env)).status,200);
   assert.equal((await handleApi(request('auth/login',{username:'kept_account',password:memberPassword}),env)).status,200);
 });
 
 test('生成结果持久保存、可收藏与读取，并隔离不同浏览器空间',async t=>{
-  const env=environment();mockOpenAI(t);const cookie=await unlock(env);const other=await unlock(env);
+  const env=await environment();mockOpenAI(t);const cookie=await unlock(env);const other=await unlock(env);
   const response=await handleApi(request('images',input(),cookie),env);assert.equal(response.status,200);
   const data=await response.json();const id=data.works[0].id;assert.equal(data.works[0].live,true);
   assert.equal((await(await handleApi(request('works',null,cookie),env)).json()).works.length,1);
@@ -90,7 +80,7 @@ test('生成结果持久保存、可收藏与读取，并隔离不同浏览器�
 });
 
 test('图片编辑使用指定模型与参考图，非法图片不会被转发',async t=>{
-  const env=environment();let captured;
+  const env=await environment();let captured;
   mockOpenAI(t,(url,options)=>{captured={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
   const cookie=await unlock(env);
   const response=await handleApi(request('images',input({mode:'edit',model:'gpt-image-2.6-sunburst',image:imageData}),cookie),env);assert.equal(response.status,200);
@@ -99,7 +89,7 @@ test('图片编辑使用指定模型与参考图，非法图片不会被转发',
 });
 
 test('重复提交不会重复调用付费接口，原始上游报错不会泄漏密钥',async t=>{
-  const env=environment();let calls=0;
+  const env=await environment();let calls=0;
   mockOpenAI(t,()=>{calls++;return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
   const cookie=await unlock(env),body=input();
   assert.equal((await handleApi(request('images',body,cookie),env)).status,200);
@@ -110,7 +100,7 @@ test('重复提交不会重复调用付费接口，原始上游报错不会泄�
 });
 
 test('同一账户最多三个并发任务，其他账户独立计数且拒绝跨来源请求',async t=>{
-  const env=environment(),pending=[],entered=[];
+  const env=await environment(),pending=[],entered=[];
   mockOpenAI(t,()=>{entered.push(true);return new Promise(resolve=>pending.push(()=>resolve(Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]}))));});
   const cookie=await unlock(env),other=await unlock(env);
   const jobs=Array.from({length:3},()=>handleApi(request('images',input(),cookie),env));
@@ -124,7 +114,7 @@ test('同一账户最多三个并发任务，其他账户独立计数且拒绝�
 });
 
 test('后台任务立即响应，刷新与退出不停止任务，结果只对所属账户可见',async t=>{
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);
   let release;const hold=new Promise(resolve=>release=resolve);let calls=0;
   mockOpenAI(t,async()=>{calls++;await hold;return Response.json({data:Array.from({length:4},()=>({['b64'+'_json']:fixture.toString('base64')}))});});
   const registration=await signup(env,env.INVITE_CODE,null,{username:'task_member'}),cookie=registration.headers.get('set-cookie').split(';')[0],other=await unlock(env);
@@ -145,7 +135,7 @@ test('后台任务立即响应，刷新与退出不停止任务，结果只对�
 });
 
 test('失败任务释放并发名额，任务中心显示脱敏原因且不自动重试',async t=>{
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
   let calls=0;mockOpenAI(t,()=>{calls++;return Response.json({error:{code:'insufficient_quota',message:env.OPENAI_API_KEY}},{status:429});});
   for(let i=0;i<4;i++){const payload=input();assert.equal((await handleApi(request('tasks',payload,cookie),env)).status,202);await Promise.all(background);assert.equal((await handleApi(request('tasks',payload,cookie),env)).status,200);}
   const result=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(result.tasks.length,4);assert.equal(calls,4);assert.ok(result.tasks.every(task=>task.state==='failed'&&task.error.includes('额度不足')));assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);
@@ -154,7 +144,7 @@ test('失败任务释放并发名额，任务中心显示脱敏原因且不自�
 async function loginCode(env,code,cookie){const response=code===env.ADMIN_INVITE_CODE?await handleApi(request('auth/login',{username:'admin',password:env.ADMIN_INITIAL_PASSWORD}),env):await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
 
 test('超级管理员独立登录，普通注册无法获得后台权限',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'};mockOpenAI(t);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'});mockOpenAI(t);
   const member=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   assert.equal((await(await handleApi(request('session',null,admin),env)).json()).role,'admin');
   assert.equal((await signup(env,env.ADMIN_INVITE_CODE)).status,403);
@@ -169,7 +159,7 @@ test('超级管理员独立登录，普通注册无法获得后台权限',async 
 });
 
 test('后台批量邀请码可注册，停用与删除不撤销已有账号',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'});const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   const get=async()=>(await handleApi(request('admin/invites',null,admin),env)).json();
   const initial=await get();const made=await(await handleApi(request('admin/invites',{revision:initial.revision,count:3,label:'朋友'},admin),env)).json();
   const records=made.invites.filter(row=>made.createdIds.includes(row.id));assert.equal(records.length,3);assert.equal(new Set(records.map(row=>row.code)).size,3);
@@ -181,7 +171,7 @@ test('后台批量邀请码可注册，停用与删除不撤销已有账号',asy
 });
 
 test('后台并发修改使用版本保护，不会覆盖另一个管理员的更新',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const env=await environment({ADMIN_INVITE_CODE:'test-admin.'});const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   const before=await(await handleApi(request('admin/invites',null,admin),env)).json();
   const results=await Promise.all(['first-new-code','second-new-code'].map(code=>handleApi(request('admin/invites',{revision:before.revision,codes:code},admin),env)));
   assert.deepEqual(results.map(response=>response.status).sort(),[200,409]);
@@ -189,7 +179,7 @@ test('后台并发修改使用版本保护，不会覆盖另一个管理员的�
 });
 
 test('API Key 验证后加密保存，不向浏览器返回明文，并立即用于模型请求',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const env=await environment({ADMIN_INVITE_CODE:'test-admin.'});const admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
   const key='sk-'+('test-only-secret-'.repeat(4));let usedKey='';
   t.mock.method(globalThis,'fetch',async(url,options)=>{usedKey=options.headers.Authorization;return Response.json({data:modelIds.map(id=>({id}))});});
   const info=await(await handleApi(request('admin/provider',null,admin),env)).json();assert.equal(info.revision,null);assert.equal(JSON.stringify(info).includes(env.OPENAI_API_KEY),false);
@@ -202,14 +192,14 @@ test('API Key 验证后加密保存，不向浏览器返回明文，并立即用
 });
 
 test('无效 API Key 不覆盖现有配置',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'test-admin.'};const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const env=await environment({ADMIN_INVITE_CODE:'test-admin.'});const admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   t.mock.method(globalThis,'fetch',async()=>Response.json({error:{code:'invalid_api_key',message:'测试中的无效密钥'}},{status:401}));
   const response=await handleApi(request('admin/provider',{revision:null,key:'sk-'+('invalid-test-key-'.repeat(4))},admin,'PUT'),env);
   assert.equal(response.status,400);assert.equal(await env.BUCKET.get('settings/openai.json'),null);
 });
 
 test('并发注册不产生重名账号，修改密码撤销其他设备会话',async()=>{
-  const env=environment();
+  const env=await environment();
   const registrations=await Promise.all([signup(env,env.INVITE_CODE,null,{username:'same_name'}),signup(env,env.INVITE_CODE,null,{username:'same_name'})]);
   assert.deepEqual(registrations.map(r=>r.status).sort(),[200,409]);
   const first=registrations.find(r=>r.status===200).headers.get('set-cookie').split(';')[0];
@@ -224,12 +214,13 @@ test('并发注册不产生重名账号，修改密码撤销其他设备会话',
 });
 
 test('旧空间凭据只能被一个账号认领，跨设备登录保留作品并补齐文件大小',async()=>{
-  const env=environment(),owner=crypto.randomUUID(),id=crypto.randomUUID();
+  const env=await environment(),owner=crypto.randomUUID(),id=crypto.randomUUID();
   const payload=owner+'.1.'+'a'.repeat(16);
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(env.SESSION_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const signature=Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(payload))).toString('hex');
   const legacy='yingjian_session='+payload+'.'+signature;
   await env.BUCKET.put(`images/${owner}/${id}`,fixture,{httpMetadata:{contentType:'image/jpeg'}});
+  await env.TEST_SQL.query('INSERT INTO account_spaces(space_id) VALUES($1)',[owner]);
   await env.BUCKET.put(`works/${owner}/${id}.json`,JSON.stringify({id,title:'原有作品',prompt:'原有描述',timestamp:1,live:true}));
   const registered=await signup(env,env.INVITE_CODE,legacy,{username:'migration_owner'});const cookie=registered.headers.get('set-cookie').split(';')[0];
   const works=await(await handleApi(request('works',null,cookie),env)).json();assert.equal(works.works[0].id,id);assert.equal(works.works[0].fileBytes,fixture.length);
@@ -242,7 +233,7 @@ test('旧空间凭据只能被一个账号认领，跨设备登录保留作品�
 });
 
 test('分享必须由作品主人发起，广场只展示分享内容，撤回与删除立即阻断图片',async t=>{
-  const env=environment();mockOpenAI(t);const owner=await unlock(env),other=await unlock(env);
+  const env=await environment();mockOpenAI(t);const owner=await unlock(env),other=await unlock(env);
   const generated=await(await handleApi(request('images',input(),owner),env)).json();const work=generated.works[0];
   assert.equal(work.fileBytes,fixture.length);
   assert.equal((await handleApi(request('square'),env)).status,401);
@@ -262,7 +253,7 @@ test('分享必须由作品主人发起，广场只展示分享内容，撤回�
 });
 
 test('余额未设置时不虚构剩余金额，只有管理员可校准且用量只扣一次',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},member=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),member=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   const before=await(await handleApi(request('budget',null,member),env)).json();assert.equal(before.remainingUsd,null);assert.equal(before.configured,false);
   assert.equal((await handleApi(request('admin/budget',{balanceUsd:1,revision:null},member,'PUT'),env)).status,403);
   assert.equal((await handleApi(request('admin/budget',{balanceUsd:1,revision:null},admin,'PUT'),env)).status,200);
@@ -274,7 +265,7 @@ test('余额未设置时不虚构剩余金额，只有管理员可校准且用�
 });
 
 test('思考强度仅发送给支持的模型，账单拒绝不会暴露密钥',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   assert.equal(imagePayload(input({complexity:'low'}),capabilities('gpt-image-2.6-flare'),'owner').complexity,'low');
   assert.throws(()=>imagePayload(input({complexity:'low'}),capabilities('gpt-image-2.5-flare'),'owner'),/思考强度/);
   t.mock.method(globalThis,'fetch',async()=>Response.json({error:{message:env.OPENAI_API_KEY}},{status:403}));
@@ -283,7 +274,7 @@ test('思考强度仅发送给支持的模型，账单拒绝不会暴露密钥',
 });
 
 test('手动生成数量支持 1–10 的整数，多张结果保留模型与稳定批次顺序',async t=>{
-  const env=environment(),cookie=await unlock(env);let sent;
+  const env=await environment(),cookie=await unlock(env);let sent;
   mockOpenAI(t,(url,options)=>{sent=JSON.parse(options.body);return Response.json({data:Array.from({length:sent.n},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{input_tokens:1,input_tokens_details:{text_tokens:1,image_tokens:0},output_tokens:100}});});
   for(const value of [0,11,2.5,'3',null])assert.throws(()=>imagePayload(input({count:value}),capabilities('gpt-image-2.6-flare'),'owner'),/整数/);
   for(const count of [3,4,10]){
@@ -298,18 +289,18 @@ test('手动生成数量支持 1–10 的整数，多张结果保留模型与稳
 });
 
 test('每个邀请码仅能注册一个账户，并发注册只有一个成功',async()=>{
-  const env=environment();
+  const env=await environment();
   const results=await Promise.all(['first_friend','second_friend'].map(username=>signup(env,env.INVITE_CODE,null,{username})));
   assert.deepEqual(results.map(result=>result.status).sort(),[200,409]);
   const rejection=await results.find(result=>result.status===409).json();assert.equal(rejection.error.code,'invite_used');assert.match(rejection.error.message,/换一个邀请码/);
-  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.filter(user=>user.role==='member').length,1);
+  const stored=({users:await env.BUCKET.accounts.all()});assert.equal(stored.users.filter(user=>user.role==='member').length,1);
   const second=await extraInvite(env);const winner=stored.users.find(user=>user.role==='member');
   assert.equal((await signup(env,second,null,{username:winner.username})).status,409);
   assert.equal((await signup(env,second)).status,200);
 });
 
 test('已绑定邀请码不能改码或更换账户，删除重建也不能重复使用',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
   const account=(await(await handleApi(request('session',null,member),env)).json()).user;
   let data=await(await handleApi(request('admin/invites',null,admin),env)).json();const invitation=data.invites[0];
   assert.equal(invitation.boundAccounts[0].id,account.id);assert.equal('imageCount' in invitation,false);assert.equal('totalImages' in data,false);
@@ -322,26 +313,24 @@ test('已绑定邀请码不能改码或更换账户，删除重建也不能重�
   assert.equal((await handleApi(request('admin/invites',{revision:data.revision,codes:env.INVITE_CODE},admin),env)).status,409);
   assert.equal((await signup(env,env.INVITE_CODE)).status,409);
   assert.equal((await handleApi(request('works',null,member),env)).status,200);
-  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.find(user=>user.id===account.id).registrationInvite.code,env.INVITE_CODE);
+  const stored=({users:await env.BUCKET.accounts.all()});assert.equal(stored.users.find(user=>user.id===account.id).registrationInvite.code,env.INVITE_CODE);
   assert.equal((await signup(env,secondCode)).status,200);
 });
 
-test('注册与邀请码编辑串行处理，不会在绑定完成后改码',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+test('注册与邀请码编辑事务互斥，成功绑定后不能改码',async()=>{
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   const data=await(await handleApi(request('admin/invites',null,admin),env)).json();
-  let release,entered;const waiting=new Promise(resolve=>entered=resolve);const put=env.BUCKET.put.bind(env.BUCKET);
-  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{
-    if(key==='auth/accounts.json'&&JSON.parse(value).users.some(user=>user.username==='race_friend')){entered();await new Promise(resolve=>release=resolve);}
-    return put(key,value,options);
-  });
-  const registration=signup(env,env.INVITE_CODE,null,{username:'race_friend'});await waiting;
-  const rename=handleApi(request('admin/invites/'+data.invites[0].id,{revision:data.revision,code:'edited-code'},admin,'PATCH'),env);
-  release();assert.equal((await registration).status,200);assert.equal((await rename).status,409);
-  const after=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(after.invites[0].code,env.INVITE_CODE);
+  const [registration,rename]=await Promise.all([
+    signup(env,env.INVITE_CODE,null,{username:'race_friend'}),
+    handleApi(request('admin/invites/'+data.invites[0].id,{revision:data.revision,code:'edited-code'},admin,'PATCH'),env),
+  ]);
+  const after=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  if(registration.status===200){assert.equal(rename.status,409);assert.equal(after.invites[0].code,env.INVITE_CODE);}
+  else {assert.equal(registration.status,403);assert.equal(rename.status,200);assert.equal(after.invites[0].boundAccounts.length,0);}
 });
 
 test('账户按模型累计统计包含超管和删除图片，任务与账本不重复计数',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
   const user=(await(await handleApi(request('session',null,member),env)).json()).user;
   const administrator=(await(await handleApi(request('session',null,admin),env)).json()).user;
   mockOpenAI(t,(url,options)=>Response.json({data:Array.from({length:JSON.parse(options.body).n},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{total_tokens:100}}));
@@ -366,9 +355,9 @@ test('账户按模型累计统计包含超管和删除图片，任务与账本�
 });
 
 test('历史账户和旧空间按实际模型统计，没有模型的记录明确标记未知',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
-  const file=await env.BUCKET.get('auth/accounts.json'),data=await file.json(),user=data.users.find(row=>row.role==='member');
-  delete user.registrationInvite;user.spaces=['legacy-space-0001'];await env.BUCKET.put('auth/accounts.json',JSON.stringify(data));
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const user=(await env.BUCKET.accounts.all()).find(row=>row.role==='member');
+  await env.TEST_SQL.query('SELECT gs_claim_space($1,$2)',[user.id,'legacy-space-0001']);
   await env.BUCKET.put(`jobs/${user.id}/legacy-request.json`,JSON.stringify({state:'done',result:{works:[{id:'old-image-1',model:'gpt-image-1.5'},{id:'old-image-2'}]}}));
   await env.BUCKET.put(`works/${user.id}/old-image-1.json`,JSON.stringify({id:'old-image-1',model:'gpt-image-1.5'}));
   await env.BUCKET.put('works/legacy-space-0001/standalone-work-0001.json',JSON.stringify({id:'standalone-work-0001',model:'gpt-image-2'}));
@@ -381,7 +370,7 @@ test('历史账户和旧空间按实际模型统计，没有模型的记录明�
 });
 
 test('超管可以启停其他账户但不能删除，停用撤销所有会话且重新启用不会恢复旧会话',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);const mocked=mockOpenAI(t);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);const mocked=mockOpenAI(t);
   const user=(await(await handleApi(request('session',null,member),env)).json()).user;
   const administrator=(await(await handleApi(request('session',null,admin),env)).json()).user;
   const path='admin/accounts/'+user.id;
@@ -405,12 +394,12 @@ test('超管可以启停其他账户但不能删除，停用撤销所有会话�
   const restored=await login();assert.equal(restored.status,200);
   const cookie=restored.headers.get('set-cookie').split(';')[0];assert.equal((await handleApi(request('works',null,cookie),env)).status,200);
   assert.equal((await signup(env,env.INVITE_CODE)).status,409);
-  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.length,2);assert.equal(stored.users.find(row=>row.id===user.id).registrationInvite.code,env.INVITE_CODE);
+  const stored=({users:await env.BUCKET.accounts.all()});assert.equal(stored.users.length,2);assert.equal(stored.users.find(row=>row.id===user.id).registrationInvite.code,env.INVITE_CODE);
 });
 
 
 test('多参考图完整按顺序发送，兼容单图并拒绝非法或超量输入',async t=>{
-  const env=environment(),cookie=await unlock(env);let sent;
+  const env=await environment(),cookie=await unlock(env);let sent;
   mockOpenAI(t,(url,options)=>{sent={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
   const second='data:image/png;base64,iVBORw0KGgo=';
   const job=input({mode:'edit',images:[imageData,second]});
@@ -425,7 +414,7 @@ test('多参考图完整按顺序发送，兼容单图并拒绝非法或超量�
 });
 
 test('GIF 生成和参考图动图保留原始字节、真实尺寸与动画参数，作品和广场可读取',async t=>{
-  const env=environment(),cookie=await unlock(env);let sent;
+  const env=await environment(),cookie=await unlock(env);let sent;
   const gif=Buffer.from('47494638396101000100800000000000ffffff21f90400140000002c000000000100010000020244010021f90400140000002c00000000010001000002024c01003b','hex');
   mockOpenAI(t,(url,options)=>{sent={url,body:JSON.parse(options.body)};return Response.json({data:[{['b64'+'_json']:gif.toString('base64')}],usage:{total_tokens:100}});});
   for(const images of [undefined,[imageData,imageData]]){
@@ -452,13 +441,13 @@ test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒�
   assert.throws(()=>imagePayload({...gif,size:'1024x1024'},model,'owner'),/自动尺寸/);
   assert.throws(()=>imagePayload(input({frameCount:2}),model,'owner'),/只适用于/);
   const photo=imagePayload(input(),model,'owner');assert.equal(photo.output_format,'jpeg');assert.equal(photo.output_compression,90);assert.equal('frame_count' in photo,false);
-  const env=environment(),cookie=await unlock(env);mockOpenAI(t);
+  const env=await environment(),cookie=await unlock(env);mockOpenAI(t);
   const response=await handleApi(request('images',gif,cookie),env);assert.equal(response.status,502);assert.match((await response.json()).error.message,/格式/);
 });
 
 test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交不再调用模型',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);
   const cookie=await unlock(env),other=await unlock(env);let payload,calls=0;
   mockOpenAI(t,(url,options)=>{assert.ok(url.endsWith('/responses'));payload=JSON.parse(options.body);calls++;return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:1000,input_tokens_details:{cached_tokens:0},output_tokens:2000}});});
   assert.equal((await handleApi(request('prompt-factory'),env)).status,401);
@@ -475,7 +464,7 @@ test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交�
 });
 
 test('反推模型与思考强度仅超级管理员可改，保存校验可用型号与并发版本',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'admin-code'},cookie=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);mockOpenAI(t);
+  const env=await environment({ADMIN_INVITE_CODE:'admin-code'}),cookie=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);mockOpenAI(t);
   assert.equal((await handleApi(request('admin/prompt-factory',null,cookie),env)).status,403);
   assert.equal((await handleApi(request('admin/prompt-factory',{model:'gpt-6-astra',effort:'max',revision:null},cookie,'PUT'),env)).status,403);
   const config=await(await handleApi(request('admin/prompt-factory',null,admin),env)).json();assert.equal(config.model,'gpt-6-luna');assert.equal(config.effort,'max');assert.ok(config.models.includes('gpt-6-astra'));
@@ -489,7 +478,7 @@ test('反推模型与思考强度仅超级管理员可改，保存校验可用�
 
 test('反推与三个生图任务独立限流，拒绝第二个反推，释放后可继续使用',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let release,calls=0;const hold=new Promise(resolve=>release=resolve);
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let release,calls=0;const hold=new Promise(resolve=>release=resolve);
   mockOpenAI(t,async url=>{calls++;await hold;return url.endsWith('/responses')?Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}]}):Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
   const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024};assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,202);
   for(let i=0;i<3;i++)assert.equal((await handleApi(request('tasks',input(),cookie),env)).status,202);
@@ -500,7 +489,7 @@ test('反推与三个生图任务独立限流，拒绝第二个反推，释放�
 });
 
 test('拒绝非法原图，分析拒绝与截断结果保留失败状态且不自动重试',async t=>{
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let calls=0,kind='refusal';
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let calls=0,kind='refusal';
   mockOpenAI(t,()=>{calls++;return Response.json({status:kind==='incomplete'?'incomplete':'completed',output:[{type:'message',content:kind==='refusal'?[{type:'refusal',refusal:env.OPENAI_API_KEY}]:[{type:'output_text',text:'{"prompt":"错误结构"}'}]}],usage:{input_tokens:100,output_tokens:100}});});
   const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024};
   for(const image of ['http://localhost/private','data:image/svg+xml;base64,AAAA','data:image/png;base64,AAAA'])assert.equal((await handleApi(request('prompt-factory',{...body,image},cookie),env)).status,400);
@@ -510,7 +499,7 @@ test('拒绝非法原图，分析拒绝与截断结果保留失败状态且不�
 });
 
 test('管理员按账户读取图片历史与私有原图，普通用户无法越权，删除原图后只保留记录',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
   mockOpenAI(t,(url,options)=>Response.json({data:Array.from({length:JSON.parse(options.body).n},()=>({b64_json:fixture.toString('base64')}))}));
   const user=(await(await handleApi(request('session',null,member),env)).json()).user,otherUser=(await(await handleApi(request('session',null,other),env)).json()).user;
   const generated=await(await handleApi(request('images',input({count:4,prompt:'这个账户的完整提示词',model:'gpt-image-2.6-flare',complexity:'high'}),member),env)).json();
@@ -535,8 +524,8 @@ test('管理员按账户读取图片历史与私有原图，普通用户无法�
 });
 
 test('生成历史合并旧空间和任务快照，分页无重复且不包含反推、参考图或敏感账户字段',async()=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
-  const file=await env.BUCKET.get('auth/accounts.json'),accounts=await file.json(),user=accounts.users.find(user=>user.role==='member');user.spaces=['legacy-history-space'];await env.BUCKET.put('auth/accounts.json',JSON.stringify(accounts));
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const user=(await env.BUCKET.accounts.all()).find(user=>user.role==='member');await env.TEST_SQL.query('SELECT gs_claim_space($1,$2)',[user.id,'legacy-history-space']);
   for(let i=0;i<27;i++)await env.BUCKET.put(`works/${user.id}/history-image-${i}.json`,JSON.stringify({id:'history-image-'+i,timestamp:100+i,title:'画面 '+i,prompt:'完整描述 '+i,model:'gpt-image-2.6-sunburst',password:'不应出现在接口',image:'https://example.invalid/unsafe'}));
   await env.BUCKET.put(`jobs/${user.id}/overlap.json`,JSON.stringify({state:'done',result:{works:[{id:'history-image-1',timestamp:1,prompt:'旧快照'}]}}));
   await env.BUCKET.put('works/legacy-history-space/legacy-image-01.json',JSON.stringify({id:'legacy-image-01',timestamp:90,model:'gpt-image-1.5'}));
@@ -552,14 +541,14 @@ test('生成历史合并旧空间和任务快照，分页无重复且不包含�
 
 test('旧反推记录读取时直接整理为分章节提示词，不重新调用模型或覆盖原记录',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const {analysisPrompt}=await import('../public/prompt-format.mjs');
-  const env=environment(),cookie=await unlock(env),mock=mockOpenAI(t);const user=(await(await handleApi(request('session',null,cookie),env)).json()).user;
+  const env=await environment(),cookie=await unlock(env),mock=mockOpenAI(t);const user=(await(await handleApi(request('session',null,cookie),env)).json()).user;
   const id=crypto.randomUUID(),analysis={...factoryFixture.analysis,prompt:'旧的单段摘要',setting:factoryFixture.analysis.setting+'\n\n| 位置 | 文案与表现 |\n| --- | --- |\n| 角落 | `雲`，保留原字形 |'};
   const key=`jobs/${user.id}/${id}.json`;await env.BUCKET.put(key,JSON.stringify({id,kind:'analysis',state:'done',model:'gpt-6-luna',effort:'max',source:factoryFixture.source,result:{analysis}}));
   const result=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(result.analysis.prompt,analysisPrompt(analysis));assert.match(result.analysis.prompt,/\*\*4—Setting｜场景元素与文案\*\*/);assert.equal(mock.mock.calls.length,0);assert.equal((await(await env.BUCKET.get(key)).json()).result.analysis.prompt,'旧的单段摘要');
 });
 
 test('长分章节提示词从生图请求到作品、分享与后台历史均完整保留',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);let captured;
+  const env=await environment({ADMIN_INVITE_CODE:'reserved-admin-code'}),admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);let captured;
   mockOpenAI(t,(_url,options)=>{captured=JSON.parse(options.body);return Response.json({data:[{b64_json:fixture.toString('base64')}]});});
   const prompt='**1—Subject｜主体与核心视觉元素**\n\n'+('保留皮肤纹理、单根发丝和服饰细节。\n'.repeat(180))+'\n**4—Setting｜场景元素与文案**\n\n| 位置 | 文案与表现 |\n| --- | --- |\n| 主标题 | 黄霄雲 |\n\n**约束与冲突优先级**\n\n- 逐字保留文案。';assert.ok(prompt.length>2000);
   const generated=await(await handleApi(request('images',input({prompt}),member),env)).json();assert.equal(captured.prompt,prompt);assert.equal(generated.works[0].prompt,prompt);
@@ -569,7 +558,7 @@ test('长分章节提示词从生图请求到作品、分享与后台历史均�
 });
 
 test('Astra max 超过四分钟仍可恢复同一个后台反推，跨过函数时限后完成而不重复计费',async t=>{
-  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);
   const cookie=await unlock(env);await env.BUCKET.put('settings/prompt-factory.json',JSON.stringify({model:'gpt-6-astra',effort:'max',revision:'slow-analysis'}));
   const originalTimeout=AbortSignal.timeout.bind(AbortSignal);t.mock.method(AbortSignal,'timeout',duration=>{if(duration!==240000)return originalTimeout(duration);const controller=new AbortController();setTimeout(()=>controller.abort(new DOMException('连接超时','TimeoutError')),15);return controller.signal;});
   let advanced=false,created=0;
@@ -587,7 +576,7 @@ test('Astra max 超过四分钟仍可恢复同一个后台反推，跨过函数�
 });
 
 test('后台查询网络错误和损坏响应只提示等待，恢复后取回同一任务并清理响应',async t=>{
-  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
   let now=Date.now(),phase='network',created=0,deleted=0;t.mock.method(Date,'now',()=>now);
   mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE'){deleted++;return Response.json({error:{}},{status:404});}if(url.endsWith('/responses')){created++;return Response.json({id:'resp_recover_network',status:'queued'});}if(phase==='network')throw new Error('测试连接中断');if(phase==='malformed')return new Response('not-json');return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}});});
   const id=crypto.randomUUID(),body={requestId:id,image:imageData,width:1536,height:1024};await handleApi(request('prompt-factory',body,cookie),env);await Promise.all(background);
@@ -596,7 +585,7 @@ test('后台查询网络错误和损坏响应只提示等待，恢复后取回�
 });
 
 test('可停止自己的后台反推，一小时后仍未完成时停止，释放名额且禁止跨账户停止',async t=>{
-  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),other=await unlock(env);let now=Date.now(),created=0,cancelled=0;t.mock.method(Date,'now',()=>now);
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),other=await unlock(env);let now=Date.now(),created=0,cancelled=0;t.mock.method(Date,'now',()=>now);
   mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE')return Response.json({deleted:true});if(url.endsWith('/cancel')){cancelled++;return Response.json({status:'cancelled',usage:{input_tokens:10,output_tokens:20}});}if(url.endsWith('/responses'))return Response.json({id:'resp_stop_'+(++created),status:'queued'});return Response.json({status:'in_progress'});});
   const first=crypto.randomUUID(),input={requestId:first,image:imageData,width:1536,height:1024};await handleApi(request('prompt-factory',input,cookie),env);await Promise.all(background);
   assert.equal((await handleApi(request('prompt-factory/'+first+'/cancel',{},other),env)).status,404);assert.equal(cancelled,0);
@@ -607,18 +596,19 @@ test('可停止自己的后台反推，一小时后仍未完成时停止，释�
 });
 
 test('后台结果入库失败时保留上游响应，并发查询恢复后用量只记一次',async t=>{
-  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),owner=(await(await handleApi(request('session',null,cookie),env)).json()).user.id;
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),owner=(await(await handleApi(request('session',null,cookie),env)).json()).user.id;
   let now=Date.now(),deleted=0,created=0,failSave=true,failRelease=true;t.mock.method(Date,'now',()=>now);const put=env.BUCKET.put.bind(env.BUCKET);
-  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{if(failRelease&&key===`locks/analysis-${owner}.json`&&JSON.parse(value).slots?.length===0){failRelease=false;throw new Error('测试名额释放故障');}if(failSave&&key.startsWith('jobs/')&&JSON.parse(value).state==='done'){failSave=false;throw new Error('测试存储故障');}return put(key,value,options);});
+  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{if(failSave&&key.startsWith('jobs/')&&JSON.parse(value).state==='done'){failSave=false;throw new Error('测试存储故障');}return put(key,value,options);});
+  const releaseLease=env.BUCKET.tasks.release;t.mock.method(env.BUCKET.tasks,'release',async(...args)=>{if(failRelease){failRelease=false;throw new Error('测试名额释放故障');}return releaseLease(...args);});
   mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE'){deleted++;return Response.json({deleted:true});}if(url.endsWith('/responses')){created++;return Response.json({id:'resp_storage_recovery',status:'queued'});}return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}});});
   const id=crypto.randomUUID();await handleApi(request('prompt-factory',{requestId:id,image:imageData,width:1536,height:1024},cookie),env);await Promise.all(background);now+=6000;
   const waiting=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.ok(['queued','running'].includes(waiting.state));assert.equal(deleted,0);
   now+=11000;await Promise.all([handleApi(request('tasks',null,cookie),env),handleApi(request('prompt-factory/'+id,null,cookie),env)]);
-  const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);assert.equal((await(await env.BUCKET.get(`locks/analysis-${owner}.json`)).json()).slots.length,0);
+  const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);assert.equal((await env.TEST_SQL.query('SELECT * FROM task_slots WHERE account_id=$1',[owner])).length,0);
 });
 
 test('优化配置仅管理员可读写，默认独立且校验模型、强度和并发版本',async t=>{
-  const env=environment();mockOpenAI(t);const member=await unlock(env);
+  const env=await environment();mockOpenAI(t);const member=await unlock(env);
   for(const method of ['GET','PUT'])assert.equal((await handleApi(request('admin/prompt-optimizer',method==='PUT'?{}:null,member,method),env)).status,403);
   const login=await handleApi(request('auth/login',{username:'admin',password:env.ADMIN_INITIAL_PASSWORD}),env),admin=login.headers.get('set-cookie').split(';')[0];
   const initial=await(await handleApi(request('admin/prompt-optimizer',null,admin),env)).json();assert.equal(initial.model,'gpt-6.1-sol');assert.equal(initial.effort,'xhigh');assert.equal(initial.revision,null);
@@ -631,7 +621,7 @@ test('优化配置仅管理员可读写，默认独立且校验模型、强度�
 });
 
 test('优化真实协议使用服务器配置，保留完整原文及模式，拒绝覆盖与超限',async t=>{
-  const env=environment();let body;const full='# Subject\n\n- '+('主体，光线，材质。'.repeat(3500));
+  const env=await environment();let body;const full='# Subject\n\n- '+('主体，光线，材质。'.repeat(3500));
   mockOpenAI(t,(url,options)=>{assert.ok(url.endsWith('/responses'));body=JSON.parse(options.body);return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({candidate:full,changes:['保留结构。']})}]}],usage:{input_tokens:80,output_tokens:50}});});
   const cookie=await unlock(env),base={prompt:full,requirements:'',mode:'generate',outputFormat:'jpeg'};
   assert.equal((await handleApi(request('prompt-optimizer',base),env)).status,401);
@@ -644,7 +634,7 @@ test('优化真实协议使用服务器配置，保留完整原文及模式，�
 });
 
 test('优化锁限制并发，失败释放；不可用默认模型不降级',async t=>{
-  const env=environment();let release,submitted;const called=new Promise(resolve=>submitted=resolve);
+  const env=await environment();let release,submitted;const called=new Promise(resolve=>submitted=resolve);
   const mock=mockOpenAI(t,()=>{submitted();return new Promise(resolve=>release=resolve);});const cookie=await unlock(env),base={prompt:'粉色拱门建筑，午后阳光',mode:'generate',outputFormat:'jpeg'};
   const first=handleApi(request('prompt-optimizer',base,cookie),env);await called;
   assert.equal((await handleApi(request('prompt-optimizer',base,cookie),env)).status,429);

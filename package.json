@@ -21,6 +21,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.15",
     "jsdom": "^27.0.1"
   }
 }

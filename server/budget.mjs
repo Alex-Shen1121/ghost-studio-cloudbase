@@ -4,25 +4,14 @@ import { usageCost, PRICING_DATE, PRICING_SOURCE } from '../public/pricing.mjs';
 
 const KEY = 'settings/budget.json';
 async function read(env, key) { const file = await env.BUCKET.get(key); return file ? { data: await file.json(), etag: file.etag } : { data: null, etag: null }; }
-async function ledger(env) {
-  const entries = []; let cursor;
-  do {
-    const page = await env.BUCKET.list({ prefix: 'usage/', limit: 200, ...(cursor ? { cursor } : {}) });
-    entries.push(...(await Promise.all(page.objects.map(row => read(env, row.key)))).map(row => row.data).filter(Boolean));
-    cursor = page.truncated ? page.cursor : null;
-  } while (cursor);
-  return entries;
-}
 export async function recordUsage(env, owner, requestId, model, usage, count, startedAt) {
   const data = { model, usage, count, startedAt, timestamp: Date.now(), costUsd: usageCost(model, usage), pricingDate: PRICING_DATE };
   await env.BUCKET.put(`usage/${owner}/${requestId}.json`, JSON.stringify(data), { onlyIf: { etagDoesNotMatch: '*' }, httpMetadata: { contentType: 'application/json' } });
 }
 export async function budgetInfo(env) {
-  const [{ data }, { data: probe }, entries] = await Promise.all([read(env, KEY), read(env, 'settings/billing-probe.json'), ledger(env)]);
-  const after = data ? entries.filter(row => row.startedAt >= data.asOf) : entries;
-  const spentUsd = after.reduce((sum, row) => sum + (row.costUsd || 0), 0);
-  const unpriced = after.filter(row => row.costUsd === null).length;
-  return { configured: Boolean(data), revision: data?.revision || null, balanceUsd: data?.balanceUsd ?? null, asOf: data?.asOf || null, expiresAt: data?.expiresAt || null, expired: Boolean(data?.expiresAt && Date.now() >= data.expiresAt), remainingUsd: data ? Math.max(0, data.balanceUsd - spentUsd) : null, spentUsd, unpriced, imageCount: entries.reduce((sum, row) => sum + row.count, 0), probe, pricingDate: PRICING_DATE, pricingSource: PRICING_SOURCE, source: 'manual' };
+  const [{ data }, { data: probe }] = await Promise.all([read(env, KEY), read(env, 'settings/billing-probe.json')]);
+  const { spentUsd, unpriced, imageCount } = await env.BUCKET.statistics.budget(data?.asOf ?? null);
+  return { configured: Boolean(data), revision: data?.revision || null, balanceUsd: data?.balanceUsd ?? null, asOf: data?.asOf || null, expiresAt: data?.expiresAt || null, expired: Boolean(data?.expiresAt && Date.now() >= data.expiresAt), remainingUsd: data ? Math.max(0, data.balanceUsd - spentUsd) : null, spentUsd, unpriced, imageCount, probe, pricingDate: PRICING_DATE, pricingSource: PRICING_SOURCE, source: 'manual' };
 }
 export async function saveBudget(env, input) {
   if (typeof input.balanceUsd !== 'number' || !Number.isFinite(input.balanceUsd) || input.balanceUsd < 0 || input.balanceUsd > 10000000) throw new ApiError(400, 'invalid_budget', '请填写有效的美元余额。');

@@ -4,8 +4,7 @@ import { ApiError } from './errors.mjs';
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,100}$/;
 const text = (value, max = 2000) => typeof value === 'string' ? value.slice(0, max) : '';
 async function targetAccount(env, id) {
-  const file = await env.BUCKET.get('auth/accounts.json');
-  const user = file && (await file.json()).users.find(user => user.id === id);
+  const user = await env.BUCKET.accounts.get(id);
   if (!user) throw new ApiError(404, 'account_not_found', '这个账户不存在。');
   return { user, spaces: [...new Set([user.id, ...(user.spaces || [])])].filter(space => SAFE_ID.test(space)) };
 }
