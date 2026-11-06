@@ -27,7 +27,7 @@ async function signup(env,code=env.INVITE_CODE,cookie,extra={}){return handleApi
 async function extraInvite(env){const {data}=await loadInvites(env);const code='test-'+crypto.randomUUID();await changeInvites(env,{revision:data.revision,codes:code});return code;}
 async function unlock(env,cookie){const file=await env.BUCKET.get('auth/accounts.json');const used=file&&(await file.json()).users.some(user=>user.registrationInvite?.code===env.INVITE_CODE);const code=used?await extraInvite(env):env.INVITE_CODE;const response=await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
 function input(extra={}){return {requestId:crypto.randomUUID(),mode:'generate',prompt:'一个白色陶瓷杯，简洁的摄影背景',model:'gpt-image-2.5-flare',ratio:'1:1',quality:'low',count:1,style:'摄影',...extra};}
-function mockOpenAI(t,handler){return t.mock.method(globalThis,'fetch',async(url,options)=>{assert.ok(url.startsWith('https://api.openai.com/v1/'));if(url.endsWith('/models'))return Response.json({data:[...modelIds,'gpt-6-astra'].map(id=>({id}))});if(handler)return handler(url,options);return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}],size:'1024x1024',usage:{total_tokens:100}});});}
+function mockOpenAI(t,handler){return t.mock.method(globalThis,'fetch',async(url,options)=>{assert.ok(url.startsWith('https://api.openai.com/v1/'));if(url.endsWith('/models'))return Response.json({data:[...modelIds,'gpt-6-astra','gpt-6-luna','gpt-6-sol','gpt-6.1-sol','gpt-6.1-terra'].map(id=>({id}))});if(handler)return handler(url,options);return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}],size:'1024x1024',usage:{total_tokens:100}});});}
 
 test('未输入邀请码时，模型、生成和图片接口均拒绝访问',async t=>{
   const env=environment();const mock=mockOpenAI(t);
@@ -454,4 +454,57 @@ test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒�
   const photo=imagePayload(input(),model,'owner');assert.equal(photo.output_format,'jpeg');assert.equal(photo.output_compression,90);assert.equal('frame_count' in photo,false);
   const env=environment(),cookie=await unlock(env);mockOpenAI(t);
   const response=await handleApi(request('images',gif,cookie),env);assert.equal(response.status,502);assert.match((await response.json()).error.message,/格式/);
+});
+
+test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交不再调用模型',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const cookie=await unlock(env),other=await unlock(env);let payload,calls=0;
+  mockOpenAI(t,(url,options)=>{assert.ok(url.endsWith('/responses'));payload=JSON.parse(options.body);calls++;return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:1000,input_tokens_details:{cached_tokens:0},output_tokens:2000}});});
+  assert.equal((await handleApi(request('prompt-factory'),env)).status,401);
+  const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024,goal:'建筑摄影',constraints:'保留拱门',model:'gpt-6-astra',effort:'low'};
+  const submitted=await handleApi(request('prompt-factory',body,cookie),env);assert.equal(submitted.status,202);await Promise.all(background);
+  assert.equal(payload.model,'gpt-6-luna');assert.equal(payload.reasoning.effort,'max');assert.equal(payload.store,false);assert.equal(payload.input[0].content[1].type,'input_image');assert.equal(payload.input[0].content[1].image_url,imageData);assert.equal(payload.text.format.strict,true);assert.match(payload.instructions,/1-Subject/);assert.match(payload.instructions,/5-Scene lighting/);
+  const result=await(await handleApi(request('prompt-factory/'+body.requestId,null,cookie),env)).json();assert.equal(result.state,'done');assert.equal(result.analysis.prompt,factoryFixture.analysis.prompt);assert.equal(result.model,'gpt-6-luna');assert.equal(result.effort,'max');assert.equal(result.notes.goal,'建筑摄影');
+  assert.equal((await handleApi(request('prompt-factory/'+body.requestId,null,other),env)).status,404);
+  assert.equal((await handleApi(request('prompt-factory/assets/'+body.requestId,null,other),env)).status,404);
+  const asset=await handleApi(request('prompt-factory/assets/'+body.requestId,null,cookie),env);assert.equal(asset.status,200);assert.deepEqual(Buffer.from(await asset.arrayBuffer()),fixture);
+  assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,200);assert.equal(calls,1);
+  const budget=await(await handleApi(request('budget',null,cookie),env)).json();assert.equal(budget.imageCount,0);assert.ok(Math.abs(budget.spentUsd-.0011)<1e-10);assert.equal(budget.unpriced,0);
+  const listing=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(listing.tasks[0].kind,'analysis');assert.equal(listing.tasks[0].count,0);assert.equal(listing.tasks[0].analysisId,body.requestId);assert.equal(JSON.stringify(listing).includes('base64'),false);assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);
+});
+
+test('反推模型与思考强度仅超级管理员可改，保存校验可用型号与并发版本',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'admin-code'},cookie=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);mockOpenAI(t);
+  assert.equal((await handleApi(request('admin/prompt-factory',null,cookie),env)).status,403);
+  assert.equal((await handleApi(request('admin/prompt-factory',{model:'gpt-6-astra',effort:'max',revision:null},cookie,'PUT'),env)).status,403);
+  const config=await(await handleApi(request('admin/prompt-factory',null,admin),env)).json();assert.equal(config.model,'gpt-6-luna');assert.equal(config.effort,'max');assert.ok(config.models.includes('gpt-6-astra'));
+  assert.equal((await handleApi(request('admin/prompt-factory',{model:'gpt-6-astra',effort:'none',revision:null},admin,'PUT'),env)).status,400);
+  assert.equal((await handleApi(request('admin/prompt-factory',{model:'gpt-image-2.6-flare',effort:'max',revision:null},admin,'PUT'),env)).status,400);
+  const saved=await handleApi(request('admin/prompt-factory',{model:'gpt-6.1-terra',effort:'high',revision:null},admin,'PUT'),env);assert.equal(saved.status,200);
+  assert.equal((await handleApi(request('admin/prompt-factory',{model:'gpt-6-luna',effort:'max',revision:null},admin,'PUT'),env)).status,409);
+  const overview=await(await handleApi(request('prompt-factory',null,cookie),env)).json();assert.deepEqual(overview.config,{model:'gpt-6.1-terra',effort:'high'});
+  assert.equal((await handleApi(request('prompt-factory',{requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024},cookie,'POST',{Origin:'https://elsewhere.test'}),env)).status,403);
+});
+
+test('反推与三个生图任务独立限流，拒绝第二个反推，释放后可继续使用',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let release,calls=0;const hold=new Promise(resolve=>release=resolve);
+  mockOpenAI(t,async url=>{calls++;await hold;return url.endsWith('/responses')?Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}]}):Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}]});});
+  const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024};assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,202);
+  for(let i=0;i<3;i++)assert.equal((await handleApi(request('tasks',input(),cookie),env)).status,202);
+  assert.equal((await handleApi(request('prompt-factory',{...body,requestId:crypto.randomUUID()},cookie),env)).status,429);
+  assert.equal((await handleApi(request('tasks',input(),cookie),env)).status,429);
+  release();await Promise.all(background);assert.equal(calls,4);
+  assert.equal((await handleApi(request('prompt-factory',{...body,requestId:crypto.randomUUID()},cookie),env)).status,202);await Promise.all(background);assert.equal(calls,5);
+});
+
+test('拒绝非法原图，分析拒绝与截断结果保留失败状态且不自动重试',async t=>{
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);let calls=0,kind='refusal';
+  mockOpenAI(t,()=>{calls++;return Response.json({status:kind==='incomplete'?'incomplete':'completed',output:[{type:'message',content:kind==='refusal'?[{type:'refusal',refusal:env.OPENAI_API_KEY}]:[{type:'output_text',text:'{"prompt":"错误结构"}'}]}],usage:{input_tokens:100,output_tokens:100}});});
+  const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024};
+  for(const image of ['http://localhost/private','data:image/svg+xml;base64,AAAA','data:image/png;base64,AAAA'])assert.equal((await handleApi(request('prompt-factory',{...body,image},cookie),env)).status,400);
+  assert.equal(calls,0);
+  for(const value of ['refusal','incomplete','malformed']){kind=value;const id=crypto.randomUUID();assert.equal((await handleApi(request('prompt-factory',{...body,requestId:id},cookie),env)).status,202);await Promise.all(background);const result=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(result.state,'failed');assert.equal(result.analysis,null);assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);assert.equal((await handleApi(request('prompt-factory',{...body,requestId:id},cookie),env)).status,200);}
+  assert.equal(calls,3);assert.equal((await(await handleApi(request('budget',null,cookie),env)).json()).imageCount,0);
 });

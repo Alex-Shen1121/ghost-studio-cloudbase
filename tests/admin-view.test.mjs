@@ -45,3 +45,10 @@ test('邀请码列表仅显示绑定关系，已用邀请码编辑时只允许�
   const location=globalThis.location;globalThis.location={hash:''};
   try{admin.handleAction('invite-tab-accounts',{dataset:{}});assert.equal(globalThis.location.hash,'admin-accounts');}finally{if(location===undefined)delete globalThis.location;else globalThis.location=location;}
 });
+
+test('后台反推配置保存模型和独立思考强度，模型不支持的 none 不能留在表单中',async()=>{
+  const {createFactoryAdmin}=await import('../public/factory-admin.mjs');const calls=[];
+  const factory=createFactoryAdmin({request:async(path,options)=>{calls.push({path,options});return {model:options?'gpt-6-astra':'gpt-6-luna',effort:options?'high':'none',revision:options?'next':null,models:['gpt-6-luna','gpt-6-astra']};},esc,icon:()=>'',toast:()=>{},rerender:()=>{}});
+  await factory.refresh();factory.input({name:'model',value:'gpt-6-astra'});assert.doesNotMatch(factory.html(),/value="none"/);factory.input({name:'effort',value:'high'});await factory.submit();
+  assert.equal(calls[1].path,'admin/prompt-factory');assert.deepEqual(JSON.parse(calls[1].options.body),{model:'gpt-6-astra',effort:'high',revision:null});
+});

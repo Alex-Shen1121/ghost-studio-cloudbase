@@ -1,10 +1,10 @@
 export const activeTask = task => ['queued', 'running', 'saving'].includes(task.state);
-export const taskLabel = task => ({ queued: '已提交', running: '正在生成', saving: '正在保存', done: '已完成', failed: '未完成' })[task.state] || '正在同步';
+export const taskLabel = task => task.kind === 'analysis' && task.state === 'running' ? '正在反推' : ({ queued: '已提交', running: '正在生成', saving: '正在保存', done: '已完成', failed: '未完成' })[task.state] || '正在同步';
 
 export function createTaskCenter({ request, onChange, onFinished, schedule = setTimeout, cancel = clearTimeout }) {
   let tasks = [], error = '', loading = false, epoch = 0, timer, enabled = false, initialized = false;
   let inFlight = null, openedAt = Date.now();
-  const snapshot = () => ({ tasks, error, loading, activeCount: tasks.filter(activeTask).length, maxActive: 3 });
+  const snapshot = () => ({ tasks, error, loading, activeCount: tasks.filter(task => activeTask(task) && task.kind !== 'analysis').length, analysisActiveCount: tasks.filter(task => activeTask(task) && task.kind === 'analysis').length, totalActiveCount: tasks.filter(activeTask).length, maxActive: 3 });
   const emit = () => onChange(snapshot());
   function plan() {
     cancel(timer);

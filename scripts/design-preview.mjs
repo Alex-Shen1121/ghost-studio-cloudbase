@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
+import { factoryFixture } from './factory-fixture.mjs';
 import { capabilities } from '../server/api.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
@@ -13,7 +14,12 @@ const demoUser={id:'preview-account-0001',username:'demo',displayName:'映间体
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1');
   if(url.pathname.startsWith('/api/')){
+    if(url.pathname.startsWith('/api/prompt-factory/assets/')){res.setHeader('Content-Type','image/jpeg');return res.end(await readFile(resolve(root,'assets/architecture.jpg')));}
     res.setHeader('Content-Type','application/json');
+    const analysis=process.argv.includes('--factory-running')?{...factoryFixture,state:'running',analysis:null,completed:null,analysisId:null}:factoryFixture;
+    if(url.pathname==='/api/prompt-factory')return res.end(JSON.stringify({config:{model:'gpt-6-luna',effort:'max'},tasks:process.argv.includes('--factory-filled')||process.argv.includes('--factory-running')?[analysis]:[]}));
+    if(url.pathname==='/api/prompt-factory/'+analysis.id)return res.end(JSON.stringify(analysis));
+    if(url.pathname==='/api/admin/prompt-factory')return res.end(JSON.stringify({model:'gpt-6-luna',effort:'max',revision:null,models:['gpt-6-luna','gpt-6-sol','gpt-6.1-sol','gpt-6.1-terra','gpt-6-astra']}));
     if(url.pathname==='/api/session'&&process.argv.includes('--checking'))await new Promise(resolve=>setTimeout(resolve,15000));
     if(url.pathname==='/api/tasks')return res.end(JSON.stringify({tasks:process.argv.includes('--tasks')?Array.from({length:3},(_,i)=>({id:'preview-task-000'+i,state:i===0?'saving':'running',started:Date.now()-60000*(i+1),prompt:['粉色建筑，柔和日落光线与宁静的海面。','钴蓝色花瓶，玻璃折射与两枝马蹄莲。','白色陶瓷杯，干净的商业摄影背景。'][i],model:'gpt-image-2.6-sunburst',count:i+1,outputFormat:'jpeg',workIds:[],error:null})):[],maxActive:3}));
     if(url.pathname==='/api/session')return res.end(JSON.stringify({authenticated:!process.argv.includes('--locked'),user:demoUser,role:process.argv.includes('--admin')?'admin':'member'}));

@@ -8,6 +8,8 @@
 
 ## 已实现
 
+- 提示词工厂：上传一张原图，按任务目标、主体、风格、构图、场景、光照与约束生成分析和完整提示词；支持编辑、复制、一键带入工作台或直接生图。
+- 默认使用 `gpt-6-luna` 和 `reasoning.effort: max` 反推，超级管理员可在「后台管理 → 提示词工厂」更换模型和强度；与生图共用服务端 API Key。
 - 文字生图、最多 16 张参考图、整图编辑、画笔涂选局部编辑；支持批量选择、拖放、粘贴、逐张移除与设置首图。
 - GPT Image 2.6 支持原生 GIF 动图生成，可设置 2–16 帧、每帧 20–2000 毫秒，默认自动选择尺寸；支持静态参考图引导动图。
 - 从官方 OpenAI 账号动态读取所有 `gpt-image-*` 模型，保留固定版本，并列出 `chatgpt-image-latest` 别名。
@@ -31,6 +33,10 @@
 
 ## 使用方式
 
+提示词工厂位于主导航。上传 PNG、JPEG 或 WebP 原图，按需补充用途、保留或避免事项，再点击「反推提示词」。原图与分析私有保存；刷新、退出再登录后可从任务中心查看。每账户可同时执行一个反推任务，独立于三个生图名额。完整提示词可以编辑，生成建议按原图画幅和所选图像模型的能力适配。点击「带入工作台」只填入参数；点击「带入并生成」提交一张静态图片；勾选后也可把原图带作参考。
+
+反推是视觉重建建议，不能恢复不可见的原始提示词或原始生成参数。分析采用官方 Responses API 的图像输入和严格结构化输出，思考强度不会混入生图参数；分析用量计入共享预算，但生成图片张数保持为零。模型目录和思考强度以已核对的 GPT-6 Luna、GPT-6 Sol、GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra 及其日期版本为范围，再与当前密钥的可用模型取交集。参考 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)、[图像输入](https://developers.openai.com/api/docs/guides/images-vision)。
+
 打开网站，选择「注册账户」，填写用户名、密码和邀请码；以后使用用户名与密码登录。进入后选择模型并填写描述。图片编辑可以从作品进入，也可以上传图片。参考图支持 PNG、JPEG、WebP，最多 16 张、每张原文件不超过 8 MB；多图共用请求容量，大图自动缩放、压缩。第 1 张是编辑主图，其他图用于参考；涂选只作用于第 1 张，点击缩略图可更换首图。
 
 选择 GPT Image 2.6 后，可在模型下方切换「GIF 动图」，帧数和速度在参数中设置。GIF 以原始动图保存、预览、分享和下载，记录实际尺寸、帧数、总时长及文件大小；GIF 不使用涂选蒙版，上传参考图仍需静态图片。动图生成还取决于当前 API Key 的 GIF 预览权限；格式不被接受时会明确显示错误。GIF 费用以实际返回用量为准，静态图片价格估算不套用于动图。
@@ -50,6 +56,8 @@ API Key 只在服务端读取。后台保存前验证模型访问，成功后使
 - `server/api.mjs`：会话、模型目录、图像请求与作品接口。
 - `server/accounts.mjs`：账号、密码哈希、会话、一次性邀请码绑定、账户启停与旧空间认领。
 - `server/tasks.mjs` 与 `public/tasks.mjs`：后台任务、三个并发名额、近期任务记录与状态同步。
+- `server/prompt-factory.mjs`：反推配置、原图校验、后台分析、私有结果与实际用量记录。
+- `public/prompt-factory.js`、`public/factory-options.mjs`、`public/factory-admin.mjs`：提示词工厂界面、模型适配与管理员配置。
 - `public/bulk-actions.mjs`：批量作品操作与 ZIP 下载；构建时复制带许可证的 fflate 浏览器模块。
 - `public/changelog.mjs`：按日期记录公开更新内容。
 - `server/account-stats.mjs`：按账户及模型累计统计、任务去重与删除后的历史保留。
@@ -76,7 +84,7 @@ npm run build
 node scripts/design-preview.mjs
 ```
 
-布局预览地址为 `http://127.0.0.1:4174`。使用 `--locked` 参数在 4175 端口查看邀请码入口，使用 `--admin` 参数在 4176 端口查看后台布局，使用 `--batch` 参数在 4178 端口查看四张图片的批次布局。使用 `--gif` 参数在 4179 端口查看 GIF 参数与多图布局，使用 `--references` 在 4180 端口查看多参考图编辑。可叠加 `--tasks`、`--selection`、`--parameter-pane` 查看任务中心、多选和参数页；`PREVIEW_PORT` 可指定端口。布局预览使用本地夹具，真实数据操作以正式网站为准。
+布局预览地址为 `http://127.0.0.1:4174`。使用 `--locked` 参数在 4175 端口查看邀请码入口，使用 `--admin` 参数在 4176 端口查看后台布局，使用 `--batch` 参数在 4178 端口查看四张图片的批次布局。使用 `--gif` 参数在 4179 端口查看 GIF 参数与多图布局，使用 `--references` 在 4180 端口查看多参考图编辑。可叠加 `--tasks`、`--selection`、`--parameter-pane` 查看任务中心、多选和参数页；`--factory-filled`、`--factory-running` 可查看提示词工厂的结果态与进行中状态；`PREVIEW_PORT` 可指定端口。布局预览使用本地夹具，真实数据操作以正式网站为准。
 
 正式版本使用 Vercel 项目 `yingjian-image-studio`，所属团队 `alex-shency`，已连接上述 GitHub 私有仓库。生产分支为 `main`；后续推送到 `main` 会自动触发 Vercel 构建并更新正式网站，其他分支和拉取请求用于预览部署。
 

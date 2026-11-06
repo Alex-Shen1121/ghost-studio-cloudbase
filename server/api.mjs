@@ -8,6 +8,7 @@ import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs'
 import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
+import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset } from './prompt-factory.mjs';
 import { gifInfo } from './gif.mjs';
 import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 export { ApiError } from './errors.mjs';
@@ -270,6 +271,7 @@ export async function handleApi(request, env) {
     if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      if (url.pathname === '/api/admin/prompt-factory' && ['GET', 'PUT'].includes(request.method)) return json(await factoryAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/budget' && request.method === 'GET') return json(await budgetInfo(env));
       if (url.pathname === '/api/admin/accounts' && request.method === 'GET') return json(await accountStatistics(env));
       const account = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
@@ -296,6 +298,12 @@ export async function handleApi(request, env) {
     }
     configured(env);
     const owner = session.id;
+    if (url.pathname === '/api/prompt-factory' && request.method === 'GET') return json(await factoryOverview(env, owner));
+    if (url.pathname === '/api/prompt-factory' && request.method === 'POST') { const result = await submitAnalysis(env, owner, await bodyJSON(request)); return json({ task: result.task }, result.reused ? 200 : 202); }
+    const factoryAsset = /^\/api\/prompt-factory\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+    if (factoryAsset && request.method === 'GET') return await analysisAsset(env, owner, factoryAsset[1]);
+    const factoryResult = /^\/api\/prompt-factory\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+    if (factoryResult && request.method === 'GET') return json(await getAnalysis(env, owner, factoryResult[1]));
     if (url.pathname === '/api/config' || url.pathname === '/api/images' || (url.pathname === '/api/tasks' && request.method === 'POST')) {
       const key = await activeApiKey(env);
       if (!key) throw new ApiError(503, 'not_configured', '图片服务尚未配置，请联系管理员。');

@@ -1,16 +1,19 @@
+import { createFactoryAdmin } from './factory-admin.mjs';
 import { createAccountAdmin } from './account-admin.js';
 
 export function createInviteAdmin({ request, esc, icon, toast, openDialog, closeDialog, rerender, onProviderChanged, budgetHTML, getUser = () => null }) {
   const fresh=()=>({loaded:false,loading:false,busy:false,error:'',revision:'',invites:[],created:[],tab:'invites',provider:null,providerLoading:false,providerBusy:false,providerError:'',draft:{count:5,label:'',codes:''}});
   let state=fresh();
+  const factory=createFactoryAdmin({request,esc,icon,toast,rerender});
   const accounts=createAccountAdmin({request,esc,icon,toast,rerender,getUser});
-  function tabs(){return `<div class="admin-intro"><span class="admin-role">超级管理员</span><p>配置访问方式和图片服务，保存后直接生效。</p></div><nav class="admin-tabs" aria-label="后台设置"><button data-action="invite-tab-invites" aria-pressed="${state.tab==='invites'}">邀请码</button><button data-action="invite-tab-accounts" aria-pressed="${state.tab==='accounts'}">账户管理</button><button data-action="invite-tab-budget" aria-pressed="${state.tab==='budget'}">额度设置</button><button data-action="invite-tab-provider" aria-pressed="${state.tab==='provider'}">API 设置</button></nav>`;}
+  function tabs(){return `<div class="admin-intro"><span class="admin-role">超级管理员</span><p>配置访问方式和图片服务，保存后直接生效。</p></div><nav class="admin-tabs" aria-label="后台设置"><button data-action="invite-tab-invites" aria-pressed="${state.tab==='invites'}">邀请码</button><button data-action="invite-tab-accounts" aria-pressed="${state.tab==='accounts'}">账户管理</button><button data-action="invite-tab-budget" aria-pressed="${state.tab==='budget'}">额度设置</button><button data-action="invite-tab-provider" aria-pressed="${state.tab==='provider'}">API 设置</button><button data-action="invite-tab-factory" aria-pressed="${state.tab==='factory'}">提示词工厂</button></nav>`;}
 
   function providerHTML(){
     const value=state.provider;
     return `${tabs()}<section class="api-settings" aria-label="API 设置"><h2>OpenAI API Key</h2><p>配置图片服务使用的密钥，所有注册账户共享此服务。</p><div class="api-current"><div><strong>${value?.configured?'已配置密钥':state.providerLoading?'正在读取配置…':'尚未配置'}</strong><p>${value?.configured?esc(value.maskedKey):'保存有效密钥后即可生成图片'}${value?.modelCount!==null&&value?.modelCount!==undefined?' · '+value.modelCount+' 个图像模型':''}</p></div><button class="text-btn" data-action="invite-provider-refresh" ${state.providerLoading||state.providerBusy?'disabled':''}>${icon('refresh')}刷新</button></div><form id="api-key-form"><div class="form-field"><label for="admin-api-key">新的 API Key</label><input id="admin-api-key" name="key" type="password" required maxlength="4096" placeholder="粘贴完整的 OpenAI API Key" autocomplete="new-password" spellcheck="false"><p class="hint">仅支持 OpenAI 官方 API。密钥在服务端加密保存，不回显完整内容。</p></div><p class="error-inline" role="alert">${esc(state.providerError)}</p><button class="btn primary" type="submit" ${state.providerBusy||!value?'disabled':''}>${state.providerBusy?'正在验证…':'验证并保存'}</button></form></section>`;
   }
   function html() {
+    if(state.tab==='factory')return tabs()+factory.html();
     if(state.tab==='accounts')return tabs()+accounts.html();
     if(state.tab==='provider')return providerHTML();
     if(state.tab==='budget')return tabs()+budgetHTML();
@@ -65,6 +68,8 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
   }
 
   function handleAction(action, button) {
+    if(action==='factory-admin-refresh'){factory.refresh();return;}
+    if(action==='invite-tab-factory'){location.hash='admin-factory';return;}
     if(action.startsWith('admin-account-'))return accounts.handleAction(action,button);
     if(action==='invite-tab-accounts'){location.hash='admin-accounts';return;}
     if(action==='invite-tab-invites'){location.hash='admin';return;}
@@ -83,6 +88,7 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
 
   function handleSubmit(form) {
     const values = Object.fromEntries(new FormData(form));
+    if(form.id==='factory-settings-form'){factory.submit();return;}
     if(form.id==='api-key-form'){saveApiKey(form);return;}
     if (form.id === 'invite-batch-form') save({ count: Number(values.count), label: values.label });
     if (form.id === 'invite-add-form') save({ codes: values.codes });
@@ -102,11 +108,12 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
     catch(error){state.providerError=error.message;toast(error.message);if(error.code==='provider_conflict'){state.providerBusy=false;await refreshProvider();}}
     finally{state.providerBusy=false;rerender();}
   }
-  function handleInput(input){const form=input.closest('form');if(form?.id==='invite-add-form')state.draft.codes=input.value;if(form?.id==='invite-batch-form')state.draft[input.name]=input.name==='count'?Number(input.value):input.value;}
+  function handleInput(input){const form=input.closest('form');if(form?.id==='factory-settings-form'){factory.input(input);return;}if(form?.id==='invite-add-form')state.draft.codes=input.value;if(form?.id==='invite-batch-form')state.draft[input.name]=input.name==='count'?Number(input.value):input.value;}
   return { html, handleAction, handleSubmit, handleInput, refresh, selectTab: tab=>{state.tab=tab;}, ensureLoaded: () => {
+    if(state.tab==='factory')return factory.ensureLoaded();
     if(state.tab==='accounts')return accounts.ensureLoaded();
     if(state.tab==='budget')return;
     if(state.tab==='provider'){if(!state.provider&&!state.providerLoading&&!state.providerError)refreshProvider();}
     else if (!state.loaded && !state.loading && !state.error) refresh();
-  }, reset: () => { state=fresh(); accounts.reset(); } };
+  }, reset: () => { state=fresh(); accounts.reset(); factory.reset(); } };
 }
