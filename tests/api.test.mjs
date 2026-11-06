@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleApi, capabilities, imagePayload } from '../server/api.mjs';
+import { loadInvites, changeInvites } from '../server/invites.mjs';
 
 class MemoryBucket {
   constructor(){this.values=new Map();this.version=0;}
@@ -23,7 +24,8 @@ function environment(){return {OPENAI_API_KEY:'test-only-'+crypto.randomUUID(),I
 function request(path,body,cookie,method=body?'POST':'GET',extra={}){return new Request('https://yingjian.test/api/'+path,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{}),...extra},body:body?JSON.stringify(body):undefined});}
 const memberPassword='member-password-for-tests';
 async function signup(env,code=env.INVITE_CODE,cookie,extra={}){return handleApi(request('auth/register',{username:'user_'+crypto.randomUUID().replaceAll('-','').slice(0,15),password:memberPassword,inviteCode:code,...extra},cookie),env);}
-async function unlock(env,cookie){const response=await signup(env,env.INVITE_CODE,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
+async function extraInvite(env){const {data}=await loadInvites(env);const code='test-'+crypto.randomUUID();await changeInvites(env,{revision:data.revision,codes:code});return code;}
+async function unlock(env,cookie){const file=await env.BUCKET.get('auth/accounts.json');const used=file&&(await file.json()).users.some(user=>user.registrationInvite?.code===env.INVITE_CODE);const code=used?await extraInvite(env):env.INVITE_CODE;const response=await signup(env,code,cookie);assert.equal(response.status,200);return response.headers.get('set-cookie').split(';')[0];}
 function input(extra={}){return {requestId:crypto.randomUUID(),mode:'generate',prompt:'一个白色陶瓷杯，简洁的摄影背景',model:'gpt-image-2.5-flare',ratio:'1:1',quality:'low',count:1,style:'摄影',...extra};}
 function mockOpenAI(t,handler){return t.mock.method(globalThis,'fetch',async(url,options)=>{assert.ok(url.startsWith('https://api.openai.com/v1/'));if(url.endsWith('/models'))return Response.json({data:[...modelIds,'gpt-6-astra'].map(id=>({id}))});if(handler)return handler(url,options);return Response.json({data:[{['b64'+'_json']:fixture.toString('base64')}],size:'1024x1024',usage:{total_tokens:100}});});}
 
@@ -66,11 +68,11 @@ test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参
 
 test('多个邀请码支持分隔格式，删除邀请码只阻止新注册',async()=>{
   const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code',INVITE_CODE:' first-code , second-code\nthird-code，fourth-code,first-code'};
-  for(const code of ['first-code','second-code',' third-code ','fourth-code'])assert.equal((await signup(env,code)).status,200);
+  for(const code of ['second-code',' third-code ','fourth-code'])assert.equal((await signup(env,code)).status,200);
   assert.equal((await signup(env,'first-code,second-code')).status,403);
   const response=await signup(env,'first-code',null,{username:'kept_account'});const cookie=response.headers.get('set-cookie').split(';')[0];
   const file=await env.BUCKET.get('settings/invites.json'),data=await file.json();data.invites=data.invites.filter(row=>row.code!=='first-code');await env.BUCKET.put('settings/invites.json',JSON.stringify(data));
-  assert.equal((await signup(env,'first-code')).status,403);
+  assert.equal((await signup(env,'first-code')).status,409);
   assert.equal((await handleApi(request('works',null,cookie),env)).status,200);
   assert.equal((await handleApi(request('auth/login',{username:'kept_account',password:memberPassword}),env)).status,200);
 });
@@ -124,7 +126,7 @@ test('超级管理员独立登录，普通注册无法获得后台权限',async 
   const member=await unlock(env),admin=await loginCode(env,env.ADMIN_INVITE_CODE);
   assert.equal((await(await handleApi(request('session',null,admin),env)).json()).role,'admin');
   assert.equal((await signup(env,env.ADMIN_INVITE_CODE)).status,403);
-  for(const path of ['admin/invites','admin/provider']){
+  for(const path of ['admin/invites','admin/provider','admin/accounts']){
     assert.equal((await handleApi(request(path),env)).status,401);
     assert.equal((await handleApi(request(path,null,member),env)).status,403);
     assert.equal((await handleApi(request(path,{role:'admin'},member,'POST'),env)).status,403);
@@ -141,9 +143,9 @@ test('后台批量邀请码可注册，停用与删除不撤销已有账号',asy
   const records=made.invites.filter(row=>made.createdIds.includes(row.id));assert.equal(records.length,3);assert.equal(new Set(records.map(row=>row.code)).size,3);
   const member=await loginCode(env,records[0].code);
   let response=await handleApi(request('admin/invites/'+records[0].id,{revision:made.revision,enabled:false},admin,'PATCH'),env);assert.equal(response.status,200);
-  assert.equal((await signup(env,records[0].code)).status,403);assert.equal((await handleApi(request('works',null,member),env)).status,200);
+  assert.equal((await signup(env,records[0].code)).status,409);assert.equal((await handleApi(request('works',null,member),env)).status,200);
   const data=await response.json();response=await handleApi(request('admin/invites/'+records[0].id,{revision:data.revision},admin,'DELETE'),env);assert.equal(response.status,200);
-  assert.equal((await signup(env,records[0].code)).status,403);assert.equal((await handleApi(request('works',null,member),env)).status,200);
+  assert.equal((await signup(env,records[0].code)).status,409);assert.equal((await handleApi(request('works',null,member),env)).status,200);
 });
 
 test('后台并发修改使用版本保护，不会覆盖另一个管理员的更新',async()=>{
@@ -199,7 +201,7 @@ test('旧空间凭据只能被一个账号认领，跨设备登录保留作品�
   await env.BUCKET.put(`works/${owner}/${id}.json`,JSON.stringify({id,title:'原有作品',prompt:'原有描述',timestamp:1,live:true}));
   const registered=await signup(env,env.INVITE_CODE,legacy,{username:'migration_owner'});const cookie=registered.headers.get('set-cookie').split(';')[0];
   const works=await(await handleApi(request('works',null,cookie),env)).json();assert.equal(works.works[0].id,id);assert.equal(works.works[0].fileBytes,fixture.length);
-  const second=(await signup(env,env.INVITE_CODE,legacy)).headers.get('set-cookie').split(';')[0];
+  const second=(await signup(env,await extraInvite(env),legacy)).headers.get('set-cookie').split(';')[0];
   assert.equal((await(await handleApi(request('works',null,second),env)).json()).works.length,0);
   assert.equal((await handleApi(request('assets/'+id,null,second),env)).status,404);
   const another=(await handleApi(request('auth/login',{username:'migration_owner',password:memberPassword}),env)).headers.get('set-cookie').split(';')[0];
@@ -263,38 +265,113 @@ test('手动生成数量支持 1–10 的整数，多张结果保留模型与稳
   }
 });
 
-test('邀请码累计统计包含多图与已删除图片，同一请求不重复计数且不暴露作品内容',async t=>{
-  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),cookie=await unlock(env);
-  const user=(await(await handleApi(request('session',null,cookie),env)).json()).user;
-  mockOpenAI(t,()=>Response.json({data:Array.from({length:4},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{total_tokens:100}}));
-  const job=input({count:4,prompt:'仅属于这个账户的私人提示词'});
-  const result=await(await handleApi(request('images',job,cookie),env)).json();
-  await handleApi(request('images',job,cookie),env);
-  await handleApi(request('works/'+result.works[0].id,null,cookie,'DELETE'),env);
-  assert.equal((await handleApi(request('admin/invites',null,cookie),env)).status,403);
-  assert.equal((await handleApi(request('admin/budget',null,cookie),env)).status,403);
-  assert.equal((await handleApi(request('admin/budget',null,admin),env)).status,200);
-  let stats=await(await handleApi(request('admin/invites',null,admin),env)).json();
-  const group=stats.invites.find(i=>i.code===env.INVITE_CODE);
-  assert.equal(group.users.length,1);assert.equal(group.users[0].id,user.id);assert.equal(group.imageCount,4);assert.equal(group.users[0].imageCount,4);
-  assert.equal(stats.totalImages,4);assert.equal(stats.unassigned.length,0);
-  for(const secret of [job.prompt,env.OPENAI_API_KEY,memberPassword,'password','salt'])assert.equal(JSON.stringify(stats).includes(secret),false);
-  await handleApi(request('admin/invites/'+group.id,{revision:stats.revision,code:'renamed-invite'},admin,'PATCH'),env);
-  stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.invites[0].imageCount,4);
-  await handleApi(request('admin/invites/'+group.id,{revision:stats.revision},admin,'DELETE'),env);
-  stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.archived[0].imageCount,4);assert.equal(stats.archived[0].users[0].id,user.id);
+test('每个邀请码仅能注册一个账户，并发注册只有一个成功',async()=>{
+  const env=environment();
+  const results=await Promise.all(['first_friend','second_friend'].map(username=>signup(env,env.INVITE_CODE,null,{username})));
+  assert.deepEqual(results.map(result=>result.status).sort(),[200,409]);
+  const rejection=await results.find(result=>result.status===409).json();assert.equal(rejection.error.code,'invite_used');assert.match(rejection.error.message,/换一个邀请码/);
+  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.filter(user=>user.role==='member').length,1);
+  const second=await extraInvite(env);const winner=stored.users.find(user=>user.role==='member');
+  assert.equal((await signup(env,second,null,{username:winner.username})).status,409);
+  assert.equal((await signup(env,second)).status,200);
 });
 
-test('历史账号明确标记未关联，管理员补齐后统计归属生效并保留账号会话',async()=>{
+test('已绑定邀请码不能改码或更换账户，删除重建也不能重复使用',async()=>{
   const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
-  const accountFile=await env.BUCKET.get('auth/accounts.json'),accounts=await accountFile.json(),user=accounts.users.find(u=>u.role==='member');delete user.registrationInvite;
-  await env.BUCKET.put('auth/accounts.json',JSON.stringify(accounts));
-  await env.BUCKET.put(`jobs/${user.id}/legacy-request.json`,JSON.stringify({state:'done',result:{works:[{id:'old-image-1'},{id:'old-image-2'}]}}));
-  const stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.unassigned[0].imageCount,2);assert.equal(stats.invites[0].imageCount,0);
-  const path='admin/accounts/'+user.id+'/invite',body={inviteId:stats.invites[0].id,expectedInviteId:null};
-  assert.equal((await handleApi(request(path,body,member,'PATCH'),env)).status,403);
-  assert.equal((await handleApi(request(path,{...body,expectedInviteId:'stale-association'},admin,'PATCH'),env)).status,409);
-  const result=await handleApi(request(path,body,admin,'PATCH'),env);assert.equal(result.status,200);const linked=await result.json();
-  assert.equal(linked.unassigned.length,0);assert.equal(linked.invites[0].imageCount,2);assert.equal(linked.invites[0].users[0].invite.source,'manual');
+  const account=(await(await handleApi(request('session',null,member),env)).json()).user;
+  let data=await(await handleApi(request('admin/invites',null,admin),env)).json();const invitation=data.invites[0];
+  assert.equal(invitation.boundAccounts[0].id,account.id);assert.equal('imageCount' in invitation,false);assert.equal('totalImages' in data,false);
+  assert.equal((await handleApi(request('admin/invites/'+invitation.id,{revision:data.revision,code:'different-code'},admin,'PATCH'),env)).status,409);
+  for(const who of [member,admin])assert.equal((await handleApi(request('admin/accounts/'+account.id+'/invite',{inviteId:'another-invite'},who,'PATCH'),env)).status,who===admin?405:403);
+  const secondCode=await extraInvite(env);
+  data=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  const changed=await handleApi(request('admin/invites/'+invitation.id,{revision:data.revision,label:'已绑定仍可改备注'},admin,'PATCH'),env);assert.equal(changed.status,200);data=await changed.json();
+  const deleted=await handleApi(request('admin/invites/'+invitation.id,{revision:data.revision},admin,'DELETE'),env);assert.equal(deleted.status,200);data=await deleted.json();
+  assert.equal((await handleApi(request('admin/invites',{revision:data.revision,codes:env.INVITE_CODE},admin),env)).status,409);
+  assert.equal((await signup(env,env.INVITE_CODE)).status,409);
   assert.equal((await handleApi(request('works',null,member),env)).status,200);
+  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.find(user=>user.id===account.id).registrationInvite.code,env.INVITE_CODE);
+  assert.equal((await signup(env,secondCode)).status,200);
+});
+
+test('注册与邀请码编辑串行处理，不会在绑定完成后改码',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE);
+  const data=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  let release,entered;const waiting=new Promise(resolve=>entered=resolve);const put=env.BUCKET.put.bind(env.BUCKET);
+  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{
+    if(key==='auth/accounts.json'&&JSON.parse(value).users.some(user=>user.username==='race_friend')){entered();await new Promise(resolve=>release=resolve);}
+    return put(key,value,options);
+  });
+  const registration=signup(env,env.INVITE_CODE,null,{username:'race_friend'});await waiting;
+  const rename=handleApi(request('admin/invites/'+data.invites[0].id,{revision:data.revision,code:'edited-code'},admin,'PATCH'),env);
+  release();assert.equal((await registration).status,200);assert.equal((await rename).status,409);
+  const after=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(after.invites[0].code,env.INVITE_CODE);
+});
+
+test('账户按模型累计统计包含超管和删除图片，任务与账本不重复计数',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
+  const user=(await(await handleApi(request('session',null,member),env)).json()).user;
+  const administrator=(await(await handleApi(request('session',null,admin),env)).json()).user;
+  mockOpenAI(t,(url,options)=>Response.json({data:Array.from({length:JSON.parse(options.body).n},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{total_tokens:100}}));
+  const job=input({count:4,prompt:'仅属于这个账户的私人提示词'});
+  const result=await(await handleApi(request('images',job,member),env)).json();
+  await handleApi(request('images',job,member),env);
+  await handleApi(request('images',input({count:2,model:'gpt-image-2.6-sunburst'}),member),env);
+  await handleApi(request('images',input({model:'gpt-image-1.5'}),admin),env);
+  await handleApi(request('works/'+result.works[0].id,null,member,'DELETE'),env);
+  assert.equal((await handleApi(request('admin/accounts',null,member),env)).status,403);
+  assert.equal((await handleApi(request('admin/budget',null,member),env)).status,403);
+  assert.equal((await handleApi(request('admin/budget',null,admin),env)).status,200);
+  let stats=await(await handleApi(request('admin/accounts',null,admin),env)).json();
+  const account=stats.accounts.find(row=>row.id===user.id);assert.equal(account.imageCount,6);
+  assert.deepEqual(Object.fromEntries(account.modelCounts.map(row=>[row.model,row.imageCount])),{'gpt-image-2.5-flare':4,'gpt-image-2.6-sunburst':2});
+  assert.equal(stats.accounts.find(row=>row.id===administrator.id).imageCount,1);assert.equal(stats.totalAccounts,3);assert.equal(stats.totalImages,7);
+  for(const secret of [job.prompt,env.OPENAI_API_KEY,memberPassword,'password','salt','registrationInvite'])assert.equal(JSON.stringify(stats).includes(secret),false);
+  const invites=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  await handleApi(request('admin/invites/'+invites.invites[0].id,{revision:invites.revision},admin,'DELETE'),env);
+  stats=await(await handleApi(request('admin/accounts',null,admin),env)).json();assert.equal(stats.accounts.find(row=>row.id===user.id).imageCount,6);
+  assert.equal((await handleApi(request('works',null,other),env)).status,200);
+});
+
+test('历史账户和旧空间按实际模型统计，没有模型的记录明确标记未知',async()=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const file=await env.BUCKET.get('auth/accounts.json'),data=await file.json(),user=data.users.find(row=>row.role==='member');
+  delete user.registrationInvite;user.spaces=['legacy-space-0001'];await env.BUCKET.put('auth/accounts.json',JSON.stringify(data));
+  await env.BUCKET.put(`jobs/${user.id}/legacy-request.json`,JSON.stringify({state:'done',result:{works:[{id:'old-image-1',model:'gpt-image-1.5'},{id:'old-image-2'}]}}));
+  await env.BUCKET.put(`works/${user.id}/old-image-1.json`,JSON.stringify({id:'old-image-1',model:'gpt-image-1.5'}));
+  await env.BUCKET.put('works/legacy-space-0001/standalone-work-0001.json',JSON.stringify({id:'standalone-work-0001',model:'gpt-image-2'}));
+  await env.BUCKET.put(`jobs/${user.id}/failed.json`,JSON.stringify({state:'failed',result:{works:[{id:'failed-image'}]}}));
+  const stats=await(await handleApi(request('admin/accounts',null,admin),env)).json();const found=stats.accounts.find(row=>row.id===user.id);
+  assert.equal(found.imageCount,3);assert.deepEqual(Object.fromEntries(found.modelCounts.map(row=>[row.model,row.imageCount])),{'gpt-image-1.5':1,'gpt-image-2':1,'null':1});
+  assert.equal((await handleApi(request('works',null,member),env)).status,200);
+  assert.equal((await handleApi(request('works/standalone-work-0001',null,member,'DELETE'),env)).status,200);
+  const after=await(await handleApi(request('admin/accounts',null,admin),env)).json();assert.equal(after.accounts.find(row=>row.id===user.id).imageCount,3);
+});
+
+test('超管可以启停其他账户但不能删除，停用撤销所有会话且重新启用不会恢复旧会话',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);const mocked=mockOpenAI(t);
+  const user=(await(await handleApi(request('session',null,member),env)).json()).user;
+  const administrator=(await(await handleApi(request('session',null,admin),env)).json()).user;
+  const path='admin/accounts/'+user.id;
+  const login=()=>handleApi(request('auth/login',{username:user.username,password:memberPassword}),env);
+  const another=(await login()).headers.get('set-cookie').split(';')[0];
+  const body={enabled:false,expectedStatusRevision:null};
+  assert.equal((await handleApi(request(path,body,member,'PATCH'),env)).status,403);
+  assert.equal((await handleApi(request('admin/accounts/'+administrator.id,body,admin,'PATCH'),env)).status,403);
+  assert.equal((await handleApi(request(path,{...body,registrationInvite:{id:'replace-invite'}},admin,'PATCH'),env)).status,400);
+  assert.equal((await handleApi(request(path,{},admin,'DELETE'),env)).status,405);
+  const changed=await handleApi(request(path,body,admin,'PATCH'),env);assert.equal(changed.status,200);const disabled=(await changed.json()).account;assert.equal(disabled.disabled,true);
+  for(const cookie of [member,another]){
+    for(const target of ['works','config','square','budget'])assert.equal((await handleApi(request(target,null,cookie),env)).status,401);
+    assert.equal((await handleApi(request('images',input(),cookie),env)).status,401);
+    assert.equal((await(await handleApi(request('session',null,cookie),env)).json()).authenticated,false);
+  }
+  assert.equal(mocked.mock.calls.length,0);const rejected=await login();assert.equal(rejected.status,403);assert.equal((await rejected.json()).error.code,'account_disabled');
+  assert.equal((await handleApi(request(path,{enabled:true,expectedStatusRevision:null},admin,'PATCH'),env)).status,409);
+  assert.equal((await handleApi(request(path,{enabled:true,expectedStatusRevision:disabled.statusRevision},admin,'PATCH'),env)).status,200);
+  assert.equal((await handleApi(request('works',null,member),env)).status,401);
+  const restored=await login();assert.equal(restored.status,200);
+  const cookie=restored.headers.get('set-cookie').split(';')[0];assert.equal((await handleApi(request('works',null,cookie),env)).status,200);
+  assert.equal((await signup(env,env.INVITE_CODE)).status,409);
+  const stored=await(await env.BUCKET.get('auth/accounts.json')).json();assert.equal(stored.users.length,2);assert.equal(stored.users.find(row=>row.id===user.id).registrationInvite.code,env.INVITE_CODE);
 });

@@ -1,7 +1,7 @@
 import { scrypt, randomBytes, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { ApiError } from './errors.mjs';
-import { memberEntries, loadInvites } from './invites.mjs';
+import { memberEntries, withInviteMutation, boundAccounts } from './invites.mjs';
 
 const derive = promisify(scrypt);
 const KEY = 'auth/accounts.json';
@@ -114,13 +114,19 @@ export async function authenticate(request, env, input, mode, legacyId) {
     const code = typeof input.inviteCode === 'string' ? input.inviteCode.trim() : '';
     if (!code || code.length > 128) throw new ApiError(400, 'invite_required', '注册需要填写有效邀请码。');
     const supplied = Buffer.from(await hash(code), 'hex');
-    const entries = await memberEntries(env);
-    const invitation = entries.find(entry => timingSafeEqual(supplied, Buffer.from(entry.hash)));
-    if (!invitation) throw new ApiError(403, 'invalid_code', '邀请码无效或已停用。');
-    const user = { id: crypto.randomUUID(), username: name, displayName: displayName(input.displayName, name), role: 'member', registrationInvite: { id: invitation.id, code: invitation.code, source: 'registration' }, password: await passwordHash(pass), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: false };
-    await changeRegistry(env, data => {
-      if (data.users.some(row => row.username === name)) throw new ApiError(409, 'username_taken', '这个用户名已被使用。');
-      claimSpace(data, user, legacyId); data.users.push(user);
+    const user = { id: crypto.randomUUID(), username: name, displayName: displayName(input.displayName, name), role: 'member', password: await passwordHash(pass), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: false };
+    await withInviteMutation(env, async () => {
+      const { data } = await registry(env);
+      if (data.users.some(row => row.registrationInvite?.code === code)) throw new ApiError(409, 'invite_used', '这个邀请码已被使用，请换一个邀请码。');
+      const entries = await memberEntries(env);
+      const invitation = entries.find(entry => timingSafeEqual(supplied, Buffer.from(entry.hash)));
+      if (!invitation) throw new ApiError(403, 'invalid_code', '邀请码无效或已停用。');
+      user.registrationInvite = { id: invitation.id, code: invitation.code, source: 'registration' };
+      await changeRegistry(env, data => {
+        if (data.users.some(row => row.username === name)) throw new ApiError(409, 'username_taken', '这个用户名已被使用。');
+        if (boundAccounts(data.users, invitation).length) throw new ApiError(409, 'invite_used', '这个邀请码已被使用，请换一个邀请码。');
+        claimSpace(data, user, legacyId); data.users.push(user);
+      });
     });
     return newSession(env, user);
   }
@@ -128,7 +134,8 @@ export async function authenticate(request, env, input, mode, legacyId) {
   const user = data.users.find(row => row.username === name);
   const stored = user?.password || { salt: '00000000000000000000000000000000', hash: '0'.repeat(128) };
   const valid = await passwordMatches(pass, stored);
-  if (!user || !valid || user.disabled) throw new ApiError(401, 'invalid_credentials', '用户名或密码不正确。');
+  if (!user || !valid) throw new ApiError(401, 'invalid_credentials', '用户名或密码不正确。');
+  if (user.disabled) throw new ApiError(403, 'account_disabled', '账户已停用，请联系管理员。');
   const current = await changeRegistry(env, data => {
     const row = data.users.find(row => row.id === user.id && row.version === user.version && !row.disabled);
     if (!row) throw new ApiError(401, 'invalid_credentials', '账号已更新，请重新登录。');
@@ -153,16 +160,22 @@ export async function updateAccount(env, session, input) {
   return newSession(env, user);
 }
 
-export async function linkAccountInvite(env, id, input) {
-  const { data } = await loadInvites(env);
-  const invitation = data.invites.find(row => row.id === input.inviteId);
-  if (!invitation) throw new ApiError(400, 'invalid_invite', '请选择一个现有邀请码。');
+export async function setAccountEnabled(env, session, id, input) {
+  if (typeof input.enabled !== 'boolean' || !Object.hasOwn(input, 'expectedStatusRevision')) throw new ApiError(400, 'invalid_state', '账户状态不正确，请刷新后重试。');
+  if (Object.keys(input).some(key => !['enabled', 'expectedStatusRevision'].includes(key))) throw new ApiError(400, 'invalid_account_update', '只能启用或停用账户，不能修改账户资料与邀请码。');
   return changeRegistry(env, data => {
-    const user = data.users.find(row => row.id === id && row.role === 'member');
-    if (!user) throw new ApiError(404, 'not_found', '普通账户不存在。');
-    if (user.registrationInvite?.source === 'registration') throw new ApiError(409, 'invite_already_recorded', '这个账户的注册邀请码已有真实记录。');
-    if ((user.registrationInvite?.id || null) !== (input.expectedInviteId || null)) throw new ApiError(409, 'invite_association_conflict', '账户关联已更新，请刷新后重试。');
-    user.registrationInvite = { id: invitation.id, code: invitation.code, source: 'manual', assignedAt: Date.now() };
-    return { ok: true };
+    const actor = data.users.find(row => row.id === session.id && row.version === session.user.version && row.role === 'admin' && !row.disabled);
+    if (!actor) throw new ApiError(403, 'admin_required', '当前管理员会话已失效，请重新登录。');
+    const user = data.users.find(row => row.id === id);
+    if (!user) throw new ApiError(404, 'not_found', '账户不存在。');
+    if (user.id === actor.id) throw new ApiError(403, 'self_status_change', '不能停用或修改自己的账户状态。');
+    if ((user.statusRevision || null) !== input.expectedStatusRevision) throw new ApiError(409, 'account_state_conflict', '账户状态已更新，请刷新后重试。');
+    if (!input.enabled && user.role === 'admin' && !data.users.some(row => row.id !== id && row.role === 'admin' && !row.disabled)) throw new ApiError(409, 'last_admin', '至少需要保留一个启用的超级管理员。');
+    if (Boolean(user.disabled) !== !input.enabled) {
+      user.disabled = !input.enabled;
+      user.statusRevision = crypto.randomUUID();
+      user.version = crypto.randomUUID();
+    }
+    return { account: { ...publicAccount(user), disabled: Boolean(user.disabled), statusRevision: user.statusRevision || null } };
   });
 }

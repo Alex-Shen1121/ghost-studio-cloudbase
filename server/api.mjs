@@ -1,11 +1,11 @@
 import { ApiError } from './errors.mjs';
-import { changeInvites } from './invites.mjs';
+import { changeInvites, inviteOverview } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
 import { modelCapabilities, sizeError, ratioOf, dimensions, countError } from '../public/image-options.mjs';
-import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount, linkAccountInvite } from './accounts.mjs';
+import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount, setAccountEnabled } from './accounts.mjs';
 import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
-import { inviteStatistics } from './invite-stats.mjs';
+import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
 export { ApiError } from './errors.mjs';
 
@@ -232,8 +232,11 @@ export async function handleApi(request, env) {
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
       if (url.pathname === '/api/admin/budget' && request.method === 'GET') return json(await budgetInfo(env));
-      const accountInvite = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})\/invite$/.exec(url.pathname);
-      if (accountInvite && request.method === 'PATCH') { await linkAccountInvite(env, accountInvite[1], await bodyJSON(request)); return json(await inviteStatistics(env)); }
+      if (url.pathname === '/api/admin/accounts' && request.method === 'GET') return json(await accountStatistics(env));
+      const account = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+      if (account && request.method === 'PATCH') return json(await setAccountEnabled(env, session, account[1], await bodyJSON(request)));
+      if (account && request.method === 'DELETE') throw new ApiError(405, 'account_deletion_forbidden', '账户不能删除，只能启用或停用。');
+      if (/^\/api\/admin\/accounts\/[^/]+\/invite$/.test(url.pathname)) throw new ApiError(405, 'invite_binding_immutable', '邀请码绑定后不能修改。');
       if (url.pathname === '/api/admin/budget' && request.method === 'PUT') return json(await saveBudget(env, await bodyJSON(request)));
       if (url.pathname === '/api/admin/billing-probe' && request.method === 'POST') return json(await probeBilling(env));
       if (url.pathname === '/api/admin/provider' && request.method === 'GET') return json(await providerInfo(env));
@@ -246,10 +249,10 @@ export async function handleApi(request, env) {
           return models.length;
         }));
       }
-      if (url.pathname === '/api/admin/invites' && request.method === 'GET') return json(await inviteStatistics(env));
-      if (url.pathname === '/api/admin/invites' && request.method === 'POST') { const changed = await changeInvites(env, await bodyJSON(request)); return json({ ...await inviteStatistics(env), createdIds: changed.createdIds }); }
+      if (url.pathname === '/api/admin/invites' && request.method === 'GET') return json(await inviteOverview(env));
+      if (url.pathname === '/api/admin/invites' && request.method === 'POST') { const changed = await changeInvites(env, await bodyJSON(request)); return json({ ...await inviteOverview(env), createdIds: changed.createdIds }); }
       const invitation = /^\/api\/admin\/invites\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
-      if (invitation && ['PATCH', 'DELETE'].includes(request.method)) { await changeInvites(env, await bodyJSON(request), invitation[1], request.method === 'DELETE'); return json(await inviteStatistics(env)); }
+      if (invitation && ['PATCH', 'DELETE'].includes(request.method)) { await changeInvites(env, await bodyJSON(request), invitation[1], request.method === 'DELETE'); return json(await inviteOverview(env)); }
       throw new ApiError(404, 'not_found', '没有找到这个管理接口。');
     }
     configured(env);
@@ -303,6 +306,7 @@ export async function handleApi(request, env) {
         }
         if (workMatch[2]) throw new ApiError(405, 'method_not_allowed', '不支持此操作。');
         if (request.method === 'DELETE') {
+          await retainWorkHistory(env, space, record);
           await unshareWork(env, session, record.id);
           await env.BUCKET.delete([key, `images/${space}/${record.id}`]);
           return json({ ok: true });
