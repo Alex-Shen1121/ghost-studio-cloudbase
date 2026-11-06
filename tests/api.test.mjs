@@ -616,3 +616,39 @@ test('后台结果入库失败时保留上游响应，并发查询恢复后用�
   now+=11000;await Promise.all([handleApi(request('tasks',null,cookie),env),handleApi(request('prompt-factory/'+id,null,cookie),env)]);
   const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);assert.equal((await(await env.BUCKET.get(`locks/analysis-${owner}.json`)).json()).slots.length,0);
 });
+
+test('优化配置仅管理员可读写，默认独立且校验模型、强度和并发版本',async t=>{
+  const env=environment();mockOpenAI(t);const member=await unlock(env);
+  for(const method of ['GET','PUT'])assert.equal((await handleApi(request('admin/prompt-optimizer',method==='PUT'?{}:null,member,method),env)).status,403);
+  const login=await handleApi(request('auth/login',{username:'admin',password:env.ADMIN_INITIAL_PASSWORD}),env),admin=login.headers.get('set-cookie').split(';')[0];
+  const initial=await(await handleApi(request('admin/prompt-optimizer',null,admin),env)).json();assert.equal(initial.model,'gpt-6.1-sol');assert.equal(initial.effort,'xhigh');assert.equal(initial.revision,null);
+  const put=value=>handleApi(request('admin/prompt-optimizer',{...initial,...value},admin,'PUT'),env);
+  assert.equal((await put({effort:'none'})).status,400);assert.equal((await put({model:'unlisted'})).status,400);
+  const results=await Promise.all([put({model:'gpt-6-luna',effort:'max'}),put({model:'gpt-6-sol',effort:'high'})]);assert.deepEqual(results.map(x=>x.status).sort(),[200,409]);
+  assert.equal((await put({})).status,409);
+  const saved=await(await handleApi(request('admin/prompt-optimizer',null,admin),env)).json();assert.notEqual(saved.revision,null);
+  const factory=await(await handleApi(request('admin/prompt-factory',null,admin),env)).json();assert.equal(factory.model,'gpt-6-luna');assert.equal(factory.effort,'max');assert.equal(factory.revision,null);
+});
+
+test('优化真实协议使用服务器配置，保留完整原文及模式，拒绝覆盖与超限',async t=>{
+  const env=environment();let body;const full='# Subject\n\n- '+('主体，光线，材质。'.repeat(3500));
+  mockOpenAI(t,(url,options)=>{assert.ok(url.endsWith('/responses'));body=JSON.parse(options.body);return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({candidate:full,changes:['保留结构。']})}]}],usage:{input_tokens:80,output_tokens:50}});});
+  const cookie=await unlock(env),base={prompt:full,requirements:'',mode:'generate',outputFormat:'jpeg'};
+  assert.equal((await handleApi(request('prompt-optimizer',base),env)).status,401);
+  for(const patch of [{model:'gpt-6-luna'},{effort:'low'},{prompt:'  \n'},{prompt:'a'.repeat(32001)},{requirements:'a'.repeat(2001)},{mode:'unknown'},{outputFormat:'png'}])assert.equal((await handleApi(request('prompt-optimizer',{...base,...patch},cookie),env)).status,400);
+  for(const mode of ['generate','edit'])for(const outputFormat of ['jpeg','gif']){
+    const response=await handleApi(request('prompt-optimizer',{...base,mode,outputFormat},cookie),env);assert.equal(response.status,200);assert.equal((await response.json()).candidate,full);
+    assert.equal(body.model,'gpt-6.1-sol');assert.equal(body.reasoning.effort,'xhigh');assert.equal(body.store,false);assert.equal(body.truncation,'disabled');assert.deepEqual(JSON.parse(body.input),{...base,mode,outputFormat});
+  }
+  assert.equal((await env.BUCKET.list({prefix:'usage/'})).objects.length,4);
+});
+
+test('优化锁限制并发，失败释放；不可用默认模型不降级',async t=>{
+  const env=environment();let release,submitted;const called=new Promise(resolve=>submitted=resolve);
+  const mock=mockOpenAI(t,()=>{submitted();return new Promise(resolve=>release=resolve);});const cookie=await unlock(env),base={prompt:'粉色拱门建筑，午后阳光',mode:'generate',outputFormat:'jpeg'};
+  const first=handleApi(request('prompt-optimizer',base,cookie),env);await called;
+  assert.equal((await handleApi(request('prompt-optimizer',base,cookie),env)).status,429);
+  release(Response.json({status:'incomplete',output:[]}));assert.equal((await first).status,502);
+  mock.mock.mockImplementation(async()=>Response.json({data:[{id:'gpt-6-luna'}]}));
+  const unavailable=await handleApi(request('prompt-optimizer',base,cookie),env);assert.equal(unavailable.status,503);assert.match((await unavailable.json()).error.message,/不会自动切换/);
+});
