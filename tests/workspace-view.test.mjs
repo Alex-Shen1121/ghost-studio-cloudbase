@@ -152,7 +152,8 @@ for(const position of [0,1])test(`反推结果${position===0?'顶部':'底部'}�
     if(path==='/api/tasks'&&init.method==='POST'){const payload=JSON.parse(init.body);return Response.json({task:{id:payload.requestId,state:'running',kind:'image',workIds:[],count:1}},{status:202});}
   }});
   await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
-  assert.equal(w.document.querySelectorAll('.factory-analysis details').length,7);
+  assert.equal(w.document.querySelector('.factory-analysis, .factory-result-foot'),null);
+  assert.equal(w.document.querySelector('.factory-result').lastElementChild.className,'factory-generation-settings');
   const text=w.document.querySelector('#factory-prompt');text.value='\n  用户调整后的完整提示词\n\n'+record.analysis.prompt+'\n'+('保留发丝、皮肤和文案细节。'.repeat(200))+'\n  ';const editedPrompt=text.value;assert.ok(editedPrompt.length>2000);text.dispatchEvent(new w.Event('input',{bubbles:true}));
   w.testApp.render();assert.equal(w.document.querySelector('#factory-prompt').value,editedPrompt);
   const buttons=w.document.querySelectorAll('[data-action=factory-use]');assert.equal(buttons.length,2);
