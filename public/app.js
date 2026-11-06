@@ -127,7 +127,20 @@ function preview(){
   return `<section class="preview-column" aria-label="图片预览"><div class="preview-heading"><h2>图片预览</h2>${source?'':workNavigation(w)}<div class="preview-actions"><button class="icon-btn favorite-btn ${w.favorite?'saved':''}" data-action="favorite" data-id="${w.id}" aria-label="${w.favorite?'取消收藏':'收藏图片'}">${icon('heart')}</button><button class="icon-btn" data-action="expand" data-id="${w.id}" aria-label="放大查看">${icon('expand')}</button></div></div>
     ${edit&&references.length?`<div class="edit-toolbar"><button class="btn ${source?'selected':''}" data-action="preview-source">编辑主图</button>${current().live?`<button class="btn ${!source?'selected':''}" data-action="preview-result">生成结果</button>`:''}${source?`<button class="btn ${!drawing?'selected':''}" data-action="edit-whole">整图</button><button class="btn ${drawing?'selected':''}" data-action="edit-area" ${outputFormat==='gif'?'disabled':''}>${icon('brush')}涂选</button>${drawing?`<button class="icon-btn" data-action="clear-mask" aria-label="清除选区">${icon('refresh')}</button><label class="brush-size">画笔<input type="range" min="10" max="80" value="${brushSize}" id="brush-size" aria-label="画笔大小"></label>`:''}`:''}</div>`:''}
     <div class="preview-display"><div class="preview-stage ${source?'editing-stage':''}"><div class="preview-canvas" data-image-ratio="${esc(w.ratio)}"><img class="preview-image" src="${w.image}" alt="${esc(source?references[0].name:w.title)}">${source&&outputFormat!=='gif'?`<canvas id="mask" class="mask-canvas ${drawing?'drawing':''}" aria-label="局部编辑涂选区域"></canvas>`:''}</div><span class="image-tag">${source?'编辑主图':w.sample?'示例作品':w.live?'已保存':'上传原图'}</span><button class="icon-btn expand-btn" data-action="expand" data-id="${w.id}" aria-label="查看原图">${icon('expand')}</button></div>${source?'':batchRail(w)}</div>
+    <p class="error-inline" id="preview-error" role="alert" hidden></p>
     <div class="image-bottom"><div><h3>${esc(source&&!references[0].sourceWorkId?'上传的参考图':w.title)}</h3><p>${esc(w.size?prettySize(w.size)+' · '+w.ratio:w.ratio)} · ${esc(w.quality)}${Number.isFinite(w.fileBytes)?' · '+formatBytes(w.fileBytes):''}${w.sample?' · 示例':''}</p>${w.mime==='image/gif'?`<p class="animation-meta">${esc(animationSummary(w))}</p>`:''}${w.live?`<p class="preview-model" title="${esc(w.model||'未记录')}">${esc(w.model||'模型未记录')}</p>`:''}</div><div class="image-actions">${w.live?`<button class="btn" data-action="${w.shared?'square-unshare':'square-share'}" data-id="${w.id}">${w.shared?'已分享':'分享'}</button>`:''}<button class="btn" data-action="continue-edit">${icon('edit')}修改</button><button class="btn" data-action="download" data-id="${w.id}">${icon('download')}下载</button></div></div><div class="preview-footer"><span>${state.works.length?`已有 ${state.works.length} 张作品`:'从一句描述开始创作'}</span><a class="text-btn" href="#library">我的作品 ${icon('chevron')}</a></div></section>`;
+}
+function updatePreviewStatus(){
+  const stage=document.querySelector('.preview-stage');if(!stage)return;
+  const tasks=taskCenter.snapshot().tasks;
+  const task=latestSubmission?tasks.find(task=>task.id===latestSubmission.id):tasks.find(task=>task.kind!=='analysis'&&activeTask(task));
+  if(task&&!latestSubmission)latestSubmission={id:task.id,selection:selectedId,referenceRevision};
+  const generating=busy||activeTask(task||{}),overlay=stage.querySelector('.loading-overlay');
+  stage.setAttribute('aria-busy',String(generating));
+  if(generating&&!overlay)stage.insertAdjacentHTML('beforeend','<div class="loading-overlay" role="status"><div class="spinner" aria-hidden="true"></div><strong>正在生成中，请稍候</strong><p>完成后会自动保存，可继续编写下一组提示词。</p></div>');
+  else if(!generating)overlay?.remove();
+  const error=document.getElementById('preview-error'),message=!busy&&task?.state==='failed'?`生成失败：${task.error||'请在任务中心查看原因。'}`:'';
+  if(error){if(error.textContent!==message)error.textContent=message;error.hidden=!message;}
 }
 function setupPreviewFit(){
   const stage=document.querySelector('.preview-stage'),frame=document.querySelector('.preview-canvas'),img=frame?.querySelector('img');if(!stage||!frame||!img)return;
@@ -136,7 +149,7 @@ function setupPreviewFit(){
   previewObserver=new ResizeObserver(schedule);previewObserver.observe(stage);img.addEventListener('load',schedule,{once:true});schedule();
 }
 function renderWorkspace(){const promptNode=document.getElementById('prompt'),promptScroll=promptNode?.value===prompt?promptNode.scrollTop:0;const referenceScroll=document.querySelector('.reference-grid')?.scrollLeft||0;shell(`<div class="workspace-topline"><h1>创作工作台</h1><span>把脑海里的那一幕，留在这里。</span><a href="#budget">${community.budgetSummary()}</a></div><div class="workspace" data-editor-pane="${editorPane}"><nav class="editor-tabs" aria-label="创作区域"><button data-action="editor-pane" data-pane="prompt" aria-pressed="${editorPane==='prompt'}">提示词与参考图</button><button data-action="editor-pane" data-pane="parameters" aria-pressed="${editorPane==='parameters'}">参数设置</button></nav>${composer()}${settingsPanel()}${generateArea()}${preview()}</div>`);setupPreviewFit();setupCanvas();updateSizeSummary();keepSelectedVisible();const referenceStrip=document.querySelector('.reference-grid');if(referenceStrip)referenceStrip.scrollLeft=referenceScroll;document.getElementById('prompt').scrollTop=promptScroll;}
-function refreshPreview(){if(!apiSettings.authenticated||!['create','edit'].includes(route))return;const node=document.querySelector('.preview-column');if(!node)return;previewObserver?.disconnect();cancelAnimationFrame(previewFrame);node.outerHTML=preview();setupPreviewFit();setupCanvas();keepSelectedVisible();}
+function refreshPreview(){if(!apiSettings.authenticated||!['create','edit'].includes(route))return;const node=document.querySelector('.preview-column');if(!node)return;previewObserver?.disconnect();cancelAnimationFrame(previewFrame);node.outerHTML=preview();updatePreviewStatus();setupPreviewFit();setupCanvas();keepSelectedVisible();}
 
 function filteredWorks(){return state.works.filter(w=>(filter!=='favorites'||w.favorite)&&(!query||(w.title+' '+w.prompt).toLowerCase().includes(query.toLowerCase())));}
 function artwork(w){return `<article class="artwork ${selectionMode&&selectedWorks.has(w.id)?'is-selected':''}"><div class="artwork-media"><button class="artwork-open" data-action="${selectionMode?'select-work':'expand'}" data-id="${w.id}" aria-label="${selectionMode?'选择':'查看'}${esc(w.title)}"><img src="${w.image}" alt="${esc(w.title)}" loading="lazy"></button>${selectionMode?`<label class="work-checkbox"><input type="checkbox" data-select-work="${w.id}" ${selectedWorks.has(w.id)?'checked':''} ${bulkBusy?'disabled':''} aria-label="选择${esc(w.title)}"><span aria-hidden="true">${icon('check')}</span></label>`:`<button class="icon-btn favorite-btn ${w.favorite?'saved':''}" data-action="favorite" data-id="${w.id}" aria-label="${w.favorite?'取消收藏':'收藏'}${esc(w.title)}">${icon('heart')}</button>`}</div><div class="artwork-info"><div><h3>${esc(w.title)}</h3><p>${w.mime==='image/gif'?'GIF · ':''}${esc(w.ratio)} · ${w.sample?'示例作品':formatBytes(w.fileBytes)}${w.shared?' · 已分享':''}</p>${w.live?`<p class="work-model" title="${esc(w.model||'未记录')}">${esc(w.model||'模型未记录')}</p>`:''}</div>${selectionMode?'':`<button class="icon-btn" data-action="work-menu" data-id="${w.id}" aria-label="${esc(w.title)}的更多操作">${icon('more')}</button>`}</div></article>`;}
@@ -366,11 +379,11 @@ async function generate(){
   const input={requestId:crypto.randomUUID(),mode:sources.length?'edit':'generate',prompt:prompt.trim(),model:selectedModel,ratio:outputFormat==='gif'?'auto':ratio,size:requested,outputFormat,...(outputFormat==='gif'?{frameCount,frameDurationMs}:{}),quality:Object.keys(qualityLabels).find(q=>qualityLabels[q]===quality)||'low',count,...(selectedCapability()?.complexities?.length?{complexity}:{}),parentId:route==='edit'?references[0]?.sourceWorkId||null:null};
   if(taskCenter.snapshot().activeCount>=3){toast('已有 3 个任务执行中，完成一个后即可继续提交。');openTasks();return;}
   const epoch=authEpoch;
+  latestSubmission={id:input.requestId,selection:selectedId,referenceRevision};
   busy=true;updateTaskUI();
   try{
     if(sources.length)Object.assign(input,await prepareReferences(sources,selection,editInput));
     if(epoch!==authEpoch)return;
-    latestSubmission={id:input.requestId,selection:selectedId,referenceRevision};
     const data=await apiRequest('tasks',{method:'POST',body:JSON.stringify(input)});
     taskCenter.add(data.task);taskCenter.refresh();
     toast(`已提交 ${input.count} ${input.outputFormat==='gif'?'段 GIF':'张图片'}，可以继续创作。进度见右上角任务中心。`);
@@ -408,6 +421,7 @@ function taskRowsHTML(){
 function updateTaskUI(){
   if(!apiSettings.authenticated)return;
   factory.observe(taskCenter.snapshot().tasks);
+  updatePreviewStatus();
   const button=document.querySelector('.task-center-button');if(button){button.innerHTML=taskButtonHTML();button.setAttribute('aria-label',`打开任务中心，${taskCenter.snapshot().totalActiveCount} 个任务执行中`);}
   const generate=document.querySelector('.generate-btn');if(generate){generate.querySelector('span').textContent=generateLabel();updateSizeSummary();}
   if(modal.open&&modal.dataset.viewer==='tasks'){
