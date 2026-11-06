@@ -50,7 +50,7 @@
 
 提交任务后无需保持当前页面打开，可继续修改下一组提示词。图片生成任务通过 Vercel `waitUntil` 执行，函数上限为 300 秒；超时或部署中断会标记未完成，不自动重试付费请求。任务中心显示最近 50 项任务，过期状态在读取时核对；作品仍完整保留在作品库。批量下载采用 ZIP，单批原图总计最多 200 MB。
 
-存储支持 Neon PostgreSQL 保存账户、会话、邀请码、任务、配置、用量和作品信息，Vercel 私有 Blob 仅保存生成图片与反推原图。正式环境目前保留旧 Blob 记录，待超额暂停解除后按[数据库迁移说明](数据库迁移说明.md)完成导出、校验和切换；数据库未通过迁移校验时不会初始化空账户。图片采用不可变路径和缓存，结构化记录以数据库原子条件写入保护并发。
+存储支持 Neon PostgreSQL 保存账户、会话、邀请码、任务、配置、用量和作品信息，阿里云 OSS 私有 Bucket 保存生成图片与反推原图。正式服务不再访问 Vercel Blob；Blob SDK 仅作为开发依赖供旧数据迁移脚本使用。旧记录仍待暂停解除后按[数据库迁移说明](数据库迁移说明.md)导出，数据库未通过迁移校验时不会初始化空账户。图片采用不可变路径并禁止覆盖，结构化记录以数据库原子条件写入保护并发。
 
 密码使用随机盐和 scrypt 哈希，会话使用随机令牌与 HttpOnly Cookie。迁移保留账户 ID、密码哈希、登录令牌和邀请码绑定。作品属于账户，支持跨设备登录；升级时会验证旧版浏览器空间凭据，并将原有作品关联给首次认领的账户。其他普通账户无法访问未分享的作品；超级管理员可通过账户管理查看生成历史。已删除原图不恢复，仅展示系统已经保留的历史信息。
 
@@ -78,9 +78,12 @@ API Key 只在服务端读取。后台保存前验证模型访问，成功后使
 - `public/media-options.mjs`：GIF 参数、参考图限制、上传容量与文件格式。
 - `server/gif.mjs`：读取 GIF 实际尺寸、帧数和时长。
 - `public/select-menu.mjs`：自定义选择器、键盘操作及菜单位置计算。
-- `server/storage.mjs`：图片与结构化记录分流、迁移就绪保护及旧 Blob 适配。
+- `server/storage.mjs`：PostgreSQL 与 OSS 分流及迁移就绪保护。
+- `server/oss.mjs`：OSS V4 签名、私有 Bucket 校验、专用目录隔离与图片流式读写。
 - `server/database.mjs`：PostgreSQL JSONB 记录、原子条件写入及前缀分页。
-- `scripts/migrate-records.mjs`：受限备份、事务导入、逐条核验和旧记录清理。
+- `scripts/migrate-to-oss.mjs`：旧 Blob 的受限备份、图片逐字节复制核验及数据库事务导入。
+- `scripts/legacy-blob-storage.mjs`：仅供离线迁移读取旧 Blob。
+- `scripts/verify-oss.mjs`：在构建环境验证私有权限和图片读写，结束后清理临时图片。
 - `tests/`：授权、空间隔离、参数、幂等和存储测试。
 - `scripts/design-preview.mjs`：仅用于本地布局检查，不调用 OpenAI。
 
@@ -111,12 +114,14 @@ node scripts/design-preview.mjs
 | `ADMIN_USERNAME` | 可选的初始管理员用户名，默认 `admin` |
 | `ADMIN_INVITE_CODE` | 旧版本保留配置，不再作为登录入口或普通注册邀请码 |
 | `SESSION_SECRET` | 会话签名与后台 API Key 加密所用的服务端密钥 |
-| `BLOB_READ_WRITE_TOKEN` 或 `BLOB_STORE_ID` | 私有 Blob 存储连接，由平台配置 |
+| `OSS_BUCKET` | `codingshen-image` |
+| `OSS_REGION` | `oss-cn-shanghai` |
+| `OSS_ENDPOINT` | `https://oss-cn-shanghai.aliyuncs.com` |
+| `OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` | 专用 RAM 身份，仅服务端 Secret |
 | `DATABASE_URL` | Neon 数据库连接串，仅服务端使用，由免费集成配置 |
-| `RECORDS_BACKEND` | 默认 `postgres`；迁移完成前正式环境临时设为 `blob`，禁止提前切换 |
 | `STORAGE_MAINTENANCE` | 迁移期间设为 `1` 暂停 API，完成后移除并重新部署 |
 
-环境变量设置在生产与预览环境，源码包不含真实值。启用超级管理员后，首次访问会把原邀请码导入私有存储；之后以后台保存的列表为准。每个邀请码只能绑定一个账户，已绑定码不可修改或复用。停用、删除邀请码不影响已注册账户。
+生产密钥只配置在生产环境；预览环境需要独立测试资源，缺少配置时拒绝访问数据。源码包不含真实值。启用超级管理员后，首次访问会把原邀请码导入私有存储；之后以后台保存的列表为准。每个邀请码只能绑定一个账户，已绑定码不可修改或复用。停用、删除邀请码不影响已注册账户。
 
 后台尚未保存 API Key 时使用环境变量中的初始密钥；保存后优先使用后台配置。不要更改 `SESSION_SECRET`：它还用于旧空间凭据验证及 API Key 加密；更改后无法读取旧密钥配置，需要重新保存。
 
