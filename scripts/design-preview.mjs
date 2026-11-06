@@ -1,12 +1,14 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
+import { accountHistoryFixture } from './account-history-fixture.mjs';
 import { factoryFixture } from './factory-fixture.mjs';
 import { capabilities } from '../server/api.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
-const extraPreview=process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
+const historyPreview=process.argv.includes('--history')||process.argv.includes('--history-detail');
+const extraPreview=historyPreview||process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
 const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references')||process.argv.includes('--stress');
 const models=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'].map(capabilities);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.svg':'image/svg+xml','.ttf':'font/ttf'};
@@ -25,6 +27,7 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==='/api/session')return res.end(JSON.stringify({authenticated:!process.argv.includes('--locked'),user:demoUser,role:process.argv.includes('--admin')?'admin':'member'}));
     if(url.pathname==='/api/config')return res.end(JSON.stringify({enabled:true,role:process.argv.includes('--admin')?'admin':'member',models,defaultModel:'gpt-image-2.5-flare'}));
     if(url.pathname==='/api/admin/invites')return res.end(JSON.stringify({revision:'preview',invites:[{id:'preview-invite-0001',code:'YJ-PREVIEW-FRIEND',label:'布局示例 · 朋友',enabled:true,createdAt:Date.now(),boundAccounts:[{id:'preview-new-user-0001',username:'friend_one',displayName:'朋友示例一'}]},{id:'preview-invite-0002',code:'YJ-PREVIEW-AVAILABLE',label:'布局示例 · 尚未使用',enabled:true,createdAt:Date.now(),boundAccounts:[]},{id:'preview-invite-0003',code:'YJ-PREVIEW-DISABLED',label:'布局示例 · 暂不开放',enabled:false,createdAt:Date.now(),boundAccounts:[]}]}));
+    if(url.pathname==='/api/admin/accounts/'+accountHistoryFixture.account.id+'/history')return res.end(JSON.stringify(accountHistoryFixture));
     if(url.pathname==='/api/admin/accounts'){
       const accounts=[
         {...demoUser,imageCount:0,modelCounts:[],disabled:false,statusRevision:null},
@@ -46,9 +49,11 @@ const server=createServer(async(req,res)=>{
     if(process.argv.includes('--parameter-pane'))setup.push("editorPane='parameters';");
     if(process.argv.includes('--stress'))setup.push("prompt='光线从拱门落在石灰岩地面上，远处是平静的海面。'.repeat(100).slice(0,2000);references=Array.from({length:16},(_,i)=>({...references[i%2],id:'stress-reference-'+i,name:'参考图 '+(i+1)+'.jpg'}));");
     setup.push('render();');
+    if(historyPreview)setup.push("route='admin-accounts';location.hash='admin-accounts';renderAdmin();for(let i=0;i<100&&!document.querySelector('[data-action=admin-account-history]');i++)await new Promise(resolve=>setTimeout(resolve,20));await inviteAdmin.handleAction('admin-account-history',{dataset:{id:'preview-new-user-0001'}});");
+    if(process.argv.includes('--history-detail'))setup.push("await inviteAdmin.handleAction('admin-account-history-view',{dataset:{key:'layout-image-0'}});");
     if(process.argv.includes('--selection'))setup.push('selectionMode=true;selectedWorks=new Set(state.works.slice(0,2).map(w=>w.id));renderLibrary();');
     if(process.argv.includes('--tasks'))setup.push('openTasks();');
-    data=Buffer.from(data.toString().replace('\ninitialize();',`\ninitialize().then(()=>{${setup.join('')}});`));
+    data=Buffer.from(data.toString().replace('\ninitialize();',`\ninitialize().then(async()=>{${setup.join('')}});`));
   }res.setHeader('Content-Type',mime[extname(file)]||'application/octet-stream');res.end(data);}catch{res.statusCode=404;res.end('页面不存在');}
 });
 const port=Number(process.env.PREVIEW_PORT)|| (process.argv.includes('--gif')?4179:process.argv.includes('--references')?4180:process.argv.includes('--batch')?4178:process.argv.includes('--filled')?4177:process.argv.includes('--admin')?4176:process.argv.includes('--locked')?4175:4174);

@@ -52,3 +52,20 @@ test('后台反推配置保存模型和独立思考强度，模型不支持的 n
   await factory.refresh();factory.input({name:'model',value:'gpt-6-astra'});assert.doesNotMatch(factory.html(),/value="none"/);factory.input({name:'effort',value:'high'});await factory.submit();
   assert.equal(calls[1].path,'admin/prompt-factory');assert.deepEqual(JSON.parse(calls[1].options.body),{model:'gpt-6-astra',effort:'high',revision:null});
 });
+
+test('账户历史支持翻页、大图前后切换、已删除记录与返回，旧账户请求不能覆盖新选择',async()=>{
+  const {createAccountHistory}=await import('../public/account-history.js');let dialog,release,calls=[];
+  const first={key:'first',title:'第一张',prompt:'<script>不能执行</script>',model:'gpt-image-2.6-flare',image:'/api/admin/image/first',timestamp:1000,fileBytes:2048,size:'1024x1024'},second={key:'second',title:'已删除图片',prompt:'完整描述',deleted:true,image:null};
+  const viewer=createAccountHistory({request:async path=>{calls.push(path);if(path.includes('delayed'))return new Promise(resolve=>release=resolve);return {account:{id:'current',username:'current',displayName:'当前用户'},works:path.includes('cursor=')?[second]:[first],total:2,deletedCount:1,cursor:path.includes('cursor=')?null:'next'};},esc,icon:()=>'',toast:()=>{},rerender:()=>{},openDialog:(title,body)=>dialog=body,closeDialog:()=>{dialog='';}});
+  await viewer.open({id:'current',username:'current'});assert.match(viewer.html(),/加载更多/);await viewer.handleAction('admin-account-history-more',{});assert.match(calls[1],/cursor=next/);assert.match(viewer.html(),/原图已删除/);
+  await viewer.handleAction('admin-account-history-view',{dataset:{key:'first'}});assert.match(dialog,/gpt-image-2.6-flare/);assert.match(dialog,/&lt;script&gt;/);assert.doesNotMatch(dialog,/<script>/);
+  await viewer.handleAction('admin-account-history-next',{});assert.match(dialog,/原图已删除/);assert.doesNotMatch(dialog,/<img/);
+  const pending=viewer.open({id:'delayed',username:'旧用户'});await viewer.open({id:'current',username:'current'});release({account:{id:'delayed',displayName:'旧用户'},works:[second],total:1,cursor:null});await pending;assert.doesNotMatch(viewer.html(),/旧用户/);
+  await viewer.handleAction('admin-account-history-back',{});assert.equal(viewer.active(),false);assert.equal(dialog,'');
+});
+
+test('账户表中的查看记录进入所选账户，历史加载错误可重试且不会修改账户状态',async()=>{
+  let fail=true;const calls=[],user={id:'history-account-0001',username:'friend',displayName:'朋友',disabled:true,role:'member',imageCount:1,modelCounts:[]};
+  const admin=createAccountAdmin({request:async(path,options)=>{calls.push({path,options});if(path.endsWith('/history')){if(fail)throw new Error('读取暂时失败');return {account:user,works:[],total:0,deletedCount:0,cursor:null};}return {accounts:[user]};},esc,icon:()=>'',toast:()=>{},rerender:()=>{},getUser:()=>null,openDialog:()=>{},closeDialog:()=>{}});
+  await admin.ensureLoaded();assert.match(admin.html(),/查看记录/);await admin.handleAction('admin-account-history',{dataset:{id:user.id}});assert.match(admin.html(),/读取暂时失败/);fail=false;await admin.handleAction('admin-account-history-refresh',{});assert.match(admin.html(),/还没有图片生成记录/);assert.ok(calls.every(call=>!call.options));admin.reset();assert.doesNotMatch(admin.html(),/朋友的生成记录/);
+});

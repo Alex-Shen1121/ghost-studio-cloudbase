@@ -508,3 +508,44 @@ test('拒绝非法原图，分析拒绝与截断结果保留失败状态且不�
   for(const value of ['refusal','incomplete','malformed']){kind=value;const id=crypto.randomUUID();assert.equal((await handleApi(request('prompt-factory',{...body,requestId:id},cookie),env)).status,202);await Promise.all(background);const result=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(result.state,'failed');assert.equal(result.analysis,null);assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);assert.equal((await handleApi(request('prompt-factory',{...body,requestId:id},cookie),env)).status,200);}
   assert.equal(calls,3);assert.equal((await(await handleApi(request('budget',null,cookie),env)).json()).imageCount,0);
 });
+
+test('管理员按账户读取图片历史与私有原图，普通用户无法越权，删除原图后只保留记录',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env),other=await unlock(env);
+  mockOpenAI(t,(url,options)=>Response.json({data:Array.from({length:JSON.parse(options.body).n},()=>({b64_json:fixture.toString('base64')}))}));
+  const user=(await(await handleApi(request('session',null,member),env)).json()).user,otherUser=(await(await handleApi(request('session',null,other),env)).json()).user;
+  const generated=await(await handleApi(request('images',input({count:4,prompt:'这个账户的完整提示词',model:'gpt-image-2.6-flare',complexity:'high'}),member),env)).json();
+  const path='admin/accounts/'+user.id+'/history';
+  assert.equal((await handleApi(request(path),env)).status,401);
+  for(const cookie of [member,other])assert.equal((await handleApi(request(path,null,cookie),env)).status,403);
+  let history=await(await handleApi(request(path,null,admin),env)).json();assert.equal(history.total,4);assert.equal(history.deletedCount,0);assert.equal(history.works.length,4);
+  const row=history.works[0];assert.equal(row.prompt,'这个账户的完整提示词');assert.equal(row.model,'gpt-image-2.6-flare');assert.equal(row.fileBytes,fixture.length);assert.equal(row.batchCount,4);
+  const imagePath=row.image.replace('/api/','');const image=await handleApi(request(imagePath,null,admin),env);assert.equal(image.status,200);assert.equal(image.headers.get('cache-control'),'private, no-store');assert.equal((await image.arrayBuffer()).byteLength,fixture.length);
+  assert.equal((await handleApi(request(imagePath,null,member),env)).status,403);assert.equal((await handleApi(request(imagePath),env)).status,401);
+  assert.equal((await handleApi(request(imagePath.replace(user.id,otherUser.id),null,admin),env)).status,404);
+  assert.equal((await handleApi(request('assets/'+row.id,null,admin),env)).status,404);
+  const forged=Buffer.from(JSON.stringify(['../'+user.id,row.id])).toString('base64url');assert.equal((await handleApi(request('admin/accounts/'+user.id+'/images/'+forged,null,admin),env)).status,404);
+  await handleApi(request('works/'+generated.works[0].id,null,member,'DELETE'),env);
+  history=await(await handleApi(request(path,null,admin),env)).json();assert.equal(history.total,4);assert.equal(history.deletedCount,1);
+  const deleted=history.works.find(row=>row.id===generated.works[0].id);assert.equal(deleted.deleted,true);assert.equal(deleted.image,null);assert.equal(deleted.prompt,'这个账户的完整提示词');
+  assert.equal((await handleApi(request('admin/accounts/'+user.id+'/images/'+deleted.key,null,admin),env)).status,404);
+  assert.equal((await handleApi(request(path,{},admin,'DELETE'),env)).status,404);
+  assert.equal((await handleApi(request('admin/accounts/'+user.id,{enabled:false,expectedStatusRevision:null},admin,'PATCH'),env)).status,200);
+  assert.equal((await handleApi(request(path,null,admin),env)).status,200);
+  assert.equal((await handleApi(request('admin/accounts/missing-account-0001/history',null,admin),env)).status,404);
+});
+
+test('生成历史合并旧空间和任务快照，分页无重复且不包含反推、参考图或敏感账户字段',async()=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const file=await env.BUCKET.get('auth/accounts.json'),accounts=await file.json(),user=accounts.users.find(user=>user.role==='member');user.spaces=['legacy-history-space'];await env.BUCKET.put('auth/accounts.json',JSON.stringify(accounts));
+  for(let i=0;i<27;i++)await env.BUCKET.put(`works/${user.id}/history-image-${i}.json`,JSON.stringify({id:'history-image-'+i,timestamp:100+i,title:'画面 '+i,prompt:'完整描述 '+i,model:'gpt-image-2.6-sunburst',password:'不应出现在接口',image:'https://example.invalid/unsafe'}));
+  await env.BUCKET.put(`jobs/${user.id}/overlap.json`,JSON.stringify({state:'done',result:{works:[{id:'history-image-1',timestamp:1,prompt:'旧快照'}]}}));
+  await env.BUCKET.put('works/legacy-history-space/legacy-image-01.json',JSON.stringify({id:'legacy-image-01',timestamp:90,model:'gpt-image-1.5'}));
+  await env.BUCKET.put(`history/${user.id}/deleted-old-01.json`,JSON.stringify({id:'deleted-old-01',model:null}));
+  await env.BUCKET.put(`jobs/${user.id}/analysis.json`,JSON.stringify({kind:'analysis',state:'done',source:{image:'分析参考图'},result:{analysis:{prompt:'反推内容'}}}));
+  const path='admin/accounts/'+user.id+'/history';const first=await(await handleApi(request(path,null,admin),env)).json();assert.equal(first.total,29);assert.equal(first.works.length,24);assert.ok(first.cursor);
+  const second=await(await handleApi(request(path+'?cursor='+first.cursor,null,admin),env)).json();assert.equal(second.works.length,5);assert.equal(second.cursor,null);
+  const rows=[...first.works,...second.works];assert.equal(new Set(rows.map(row=>row.key)).size,29);assert.equal(rows.find(row=>row.id==='history-image-1').prompt,'完整描述 1');assert.equal(rows.find(row=>row.id==='legacy-image-01').deleted,false);assert.equal(rows.find(row=>row.id==='deleted-old-01').deleted,true);
+  for(const forbidden of ['password','salt','registrationInvite','不应出现在接口','example.invalid','分析参考图','反推内容'])assert.equal(JSON.stringify({first,second}).includes(forbidden),false);
+  assert.equal((await handleApi(request(path+'?cursor=invalid',null,admin),env)).status,400);
+  assert.equal((await(await handleApi(request('works',null,member),env)).json()).works.length,28);
+});

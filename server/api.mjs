@@ -6,6 +6,7 @@ import { readAccountSession, authenticate, logoutAccount, updateAccount, publicA
 import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
 import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
+import { accountHistory, accountImage } from './account-history.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
 import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset } from './prompt-factory.mjs';
@@ -274,6 +275,10 @@ export async function handleApi(request, env) {
       if (url.pathname === '/api/admin/prompt-factory' && ['GET', 'PUT'].includes(request.method)) return json(await factoryAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/budget' && request.method === 'GET') return json(await budgetInfo(env));
       if (url.pathname === '/api/admin/accounts' && request.method === 'GET') return json(await accountStatistics(env));
+      const history = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})\/history$/.exec(url.pathname);
+      if (history && request.method === 'GET') return json(await accountHistory(env, history[1], url.searchParams.get('cursor')));
+      const accountAsset = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})\/images\/([a-zA-Z0-9_-]{1,400})$/.exec(url.pathname);
+      if (accountAsset && request.method === 'GET') return await accountImage(env, accountAsset[1], accountAsset[2]);
       const account = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
       if (account && request.method === 'PATCH') return json(await setAccountEnabled(env, session, account[1], await bodyJSON(request)));
       if (account && request.method === 'DELETE') throw new ApiError(405, 'account_deletion_forbidden', '账户不能删除，只能启用或停用。');

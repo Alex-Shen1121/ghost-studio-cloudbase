@@ -1,9 +1,12 @@
-export function createAccountAdmin({ request, esc, icon, toast, rerender, getUser }) {
+import { createAccountHistory } from './account-history.js';
+export function createAccountAdmin({ request, esc, icon, toast, rerender, getUser, openDialog, closeDialog }) {
   const fresh = () => ({ accounts: [], loaded: false, loading: false, busyId: null, error: '' });
   let state = fresh();
+  const history = createAccountHistory({request,esc,icon,toast,rerender,openDialog,closeDialog});
   const number = value => new Intl.NumberFormat('zh-CN').format(value);
 
   function html() {
+    if (history.active()) return history.html();
     const active = state.accounts.filter(user => !user.disabled).length;
     const total = state.accounts.reduce((sum, user) => sum + user.imageCount, 0);
     return `<section class="admin-list account-admin" aria-label="账户管理"><div class="admin-list-heading"><div><h2>全部账户${state.loaded ? ` <span class="muted">${number(state.accounts.length)}</span>` : ''}</h2><p class="small muted">${state.loaded ? `${active} 个已启用 · 累计生成 ${number(total)} 张` : '查看账户状态与生成记录'}</p></div><button class="text-btn" data-action="admin-account-refresh" ${state.loading || state.busyId ? 'disabled' : ''}>${icon('refresh')}刷新</button></div>
@@ -13,7 +16,7 @@ export function createAccountAdmin({ request, esc, icon, toast, rerender, getUse
         <td class="account-total num">${number(user.imageCount)} <small>张</small></td>
         <td class="account-model-cell">${user.modelCounts.length ? `<ul class="account-models">${user.modelCounts.map(row => `<li><span>${esc(row.model || '未记录模型')}</span><span class="num">${number(row.imageCount)} <small>张</small></span></li>`).join('')}</ul>` : '<span class="muted">尚未生成图片</span>'}</td>
         <td class="account-state"><span class="${user.disabled ? 'muted' : 'account-enabled'}">${user.disabled ? '已停用' : '已启用'}</span></td>
-        <td class="account-action">${user.id === getUser()?.id ? '<span class="muted">当前账户</span>' : `<button class="text-btn ${user.disabled ? '' : 'danger'}" data-action="admin-account-toggle" data-id="${esc(user.id)}" aria-label="${user.disabled ? '启用' : '停用'}账户 ${esc(user.username)}" ${state.busyId ? 'disabled' : ''}>${state.busyId === user.id ? '保存中…' : user.disabled ? '启用' : '停用'}</button>`}</td>
+        <td class="account-action"><div><button class="text-btn" data-action="admin-account-history" data-id="${esc(user.id)}">查看记录</button>${user.id === getUser()?.id ? '<span class="muted">当前账户</span>' : `<button class="text-btn ${user.disabled ? '' : 'danger'}" data-action="admin-account-toggle" data-id="${esc(user.id)}" aria-label="${user.disabled ? '启用' : '停用'}账户 ${esc(user.username)}" ${state.busyId ? 'disabled' : ''}>${state.busyId === user.id ? '保存中…' : user.disabled ? '启用' : '停用'}</button>`}</div></td>
       </tr>`).join('')}</tbody></table></div>` : '<p class="admin-empty">暂无账户。</p>'}
       <p class="account-admin-note">按账户累计统计，包含已删除的图片。停用会终止登录权限，作品与生成记录保留；账户不能删除。</p></section>`;
   }
@@ -41,6 +44,6 @@ export function createAccountAdmin({ request, esc, icon, toast, rerender, getUse
     } finally { state.busyId = null; rerender(); }
   }
 
-  return { html, refresh, handleAction: (action, button) => action === 'admin-account-refresh' ? refresh() : action === 'admin-account-toggle' ? toggle(button.dataset.id) : undefined,
-    ensureLoaded: () => { if (!state.loaded && !state.loading && !state.error) return refresh(); }, reset: () => { state = fresh(); } };
+  return { html, refresh, handleAction: (action, button) => { if(action === 'admin-account-history'){ const user=state.accounts.find(row=>row.id===button.dataset.id); return user ? history.open(user) : undefined; } if(action.startsWith('admin-account-history-'))return history.handleAction(action,button); return action === 'admin-account-refresh' ? refresh() : action === 'admin-account-toggle' ? toggle(button.dataset.id) : undefined; },
+    ensureLoaded: () => { if (!state.loaded && !state.loading && !state.error) return refresh(); }, reset: () => { state = fresh(); history.reset(); } };
 }

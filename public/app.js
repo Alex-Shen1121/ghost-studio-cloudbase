@@ -24,6 +24,8 @@ const icons = {
   arrow:'<path d="M5 12h14m-5-5 5 5-5 5"/>',
   down:'<path d="m7 10 5 5 5-5"/>',
   chevron:'<path d="m9 5 7 7-7 7"/>',
+  'chevron-left':'<path d="m15 5-7 7 7 7"/>',
+  'chevron-right':'<path d="m9 5 7 7-7 7"/>',
   download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/>',
   heart:'<path d="M20.5 4.5a5 5 0 0 0-7 0L12 6l-1.5-1.5a5 5 0 0 0-7 7L12 20l8.5-8.5a5 5 0 0 0 0-7Z"/>',
   refresh:'<path d="M20 10a8 8 0 0 0-14-5L3 8m0-5v5h5m-4 6a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
@@ -81,7 +83,7 @@ function shell(content){
   app.innerHTML=`<div class="app-shell"><header class="topbar">${brand()}<nav class="top-navigation" aria-label="主要导航">${navigation.slice(0,5).map(([key,ico,label])=>`<a href="#${key}" ${route===key||(route==='edit'&&key==='create')?'aria-current="page"':''}>${label}</a>`).join('')}</nav><div class="topbar-actions"><button class="task-center-button" data-action="tasks" aria-label="打开任务中心">${taskButtonHTML()}</button><button class="account-menu-button" data-action="menu" aria-label="打开账户与更多导航"><span class="account-initial">${esc((apiSettings.user?.displayName||'我').slice(0,1))}</span><span class="account-menu-name">${esc(apiSettings.user?.displayName||'我的账户')}</span>${icon('down')}</button></div></header><div class="main-wrap"><main class="main" id="main">${content}</main></div><nav class="bottom-nav" style="--nav-count:5" aria-label="手机导航">${navigation.slice(0,5).map(([key,ico,label])=>`<a href="#${key}" ${route===key||(route==='edit'&&key==='create')?'aria-current="page"':''}>${icon(ico)}<span>${label}</span></a>`).join('')}</nav></div>`;
   enhanceSelects(app);updateTaskUI();
 }
-function header(title,subtitle,actions=''){return `<header class="page-header"><div><h1>${title}</h1><p class="page-sub">${subtitle}</p></div><div class="header-actions">${actions||`<span class="quiet-status">${icon('lock')}仅自己可见</span><button class="text-btn" data-action="refresh-models" aria-label="刷新模型列表">${icon('refresh')}模型列表</button>`}</div></header>`;}
+function header(title,subtitle,actions=''){return `<header class="page-header"><div><h1>${title}</h1><p class="page-sub">${subtitle}</p></div><div class="header-actions">${actions||`<span class="quiet-status">${icon('lock')}个人创作空间</span><button class="text-btn" data-action="refresh-models" aria-label="刷新模型列表">${icon('refresh')}模型列表</button>`}</div></header>`;}
 function selectedCapability(){return apiSettings.models.find(model=>model.id===selectedModel);}
 function requestedSize(){if(outputFormat==='gif')return 'auto';const model=selectedCapability();if(!model)return '';if(ratio==='custom')return `${customWidth}x${customHeight}`;return (sizePresets(model,ratio).find(item=>item.id===resolution)||sizePresets(model,ratio)[0])?.size||'';}
 function prettySize(size){return size==='auto'?'自动尺寸':size?.replace('x',' × ')||'—';}

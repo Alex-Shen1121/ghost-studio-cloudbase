@@ -5,7 +5,7 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
   const fresh=()=>({loaded:false,loading:false,busy:false,error:'',revision:'',invites:[],created:[],tab:'invites',provider:null,providerLoading:false,providerBusy:false,providerError:'',draft:{count:5,label:'',codes:''}});
   let state=fresh();
   const factory=createFactoryAdmin({request,esc,icon,toast,rerender});
-  const accounts=createAccountAdmin({request,esc,icon,toast,rerender,getUser});
+  const accounts=createAccountAdmin({request,esc,icon,toast,rerender,getUser,openDialog,closeDialog});
   function tabs(){return `<div class="admin-intro"><span class="admin-role">超级管理员</span><p>配置访问方式和图片服务，保存后直接生效。</p></div><nav class="admin-tabs" aria-label="后台设置"><button data-action="invite-tab-invites" aria-pressed="${state.tab==='invites'}">邀请码</button><button data-action="invite-tab-accounts" aria-pressed="${state.tab==='accounts'}">账户管理</button><button data-action="invite-tab-budget" aria-pressed="${state.tab==='budget'}">额度设置</button><button data-action="invite-tab-provider" aria-pressed="${state.tab==='provider'}">API 设置</button><button data-action="invite-tab-factory" aria-pressed="${state.tab==='factory'}">提示词工厂</button></nav>`;}
 
   function providerHTML(){
