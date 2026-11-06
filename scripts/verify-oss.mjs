@@ -7,7 +7,7 @@ const key = 'images/_connection/' + crypto.randomUUID(), storage = createOssStor
 let uploaded = false, stage = '读取配置';
 try {
   const config = ossConfig();
-  stage = '检查私有权限'; await storage.ready();
+  stage = '检查 Bucket 访问'; const bucketAcl = await storage.ready();
   try {
     stage = '上传'; await storage.put(key, pixel, { httpMetadata: { contentType: 'image/png' } }); uploaded = true;
     stage = '下载'; const file = await storage.get(key); assert.ok(file);
@@ -21,8 +21,8 @@ try {
   } finally { if (uploaded) { try { await storage.delete(key); } catch (error) { stage = '删除'; throw error; } } }
   stage = '确认删除';
   assert.equal(await storage.get(key), null, '验证图片应已删除');
-  console.log('OSS 验证通过：私有权限、上传、下载、列举和删除正常，匿名访问被拒绝，临时图片已清理。');
+  console.log(`OSS 验证通过：Bucket 原权限为 ${bucketAcl}，未修改；图片上传、下载、列举和删除正常，私有图片拒绝匿名访问，临时图片已清理。`);
 } catch (error) {
-  console.error('OSS 验证未通过：', stage, error.code || error.name, '请核对 RAM 权限、私有 Bucket 和区域配置。');
+  console.error('OSS 验证未通过：', stage, error.code || error.name, '请核对 RAM 权限、对象私有权限和区域配置。');
   process.exitCode = 1;
 }

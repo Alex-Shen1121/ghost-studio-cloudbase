@@ -12,19 +12,19 @@ test('OSS 仅使用 HTTPS 官方区域节点和 V4 签名，缺少凭据不发�
   assert.throws(() => ossConfig({ ...env, OSS_ACCESS_KEY_SECRET: '' }), error => error.code === 'oss_not_configured');
 });
 
-test('上传只允许私有 Bucket 内的图片字节，不能越出专用目录或覆盖对象', async () => {
+test('共用公开 Bucket 中的图片显式设置私有，只写入专用目录并携带禁止覆盖头', async () => {
   let aclCalls = 0, uploads = 0;
   const storage = createOssStorage({ env, client: {
-    getBucketACL: async name => { assert.equal(name, env.OSS_BUCKET); aclCalls++; return { acl: 'private' }; },
-    put: async (key, bytes, options) => { uploads++; assert.equal(key, 'ghost-studio/images/user/one'); assert.deepEqual([...bytes], [2, 3]); assert.equal(options.headers['x-oss-forbid-overwrite'], 'true'); return { res: { headers: { etag: 'image-version' } } }; },
+    getBucketACL: async name => { assert.equal(name, env.OSS_BUCKET); aclCalls++; return { acl: 'public-read' }; },
+    put: async (key, bytes, options) => { uploads++; assert.equal(key, 'ghost-studio/images/user/one'); assert.deepEqual([...bytes], [2, 3]); assert.equal(options.headers['x-oss-forbid-overwrite'], 'true'); assert.equal(options.headers['x-oss-object-acl'], 'private'); return { res: { headers: { etag: 'image-version' } } }; },
   } });
   const view = new Uint8Array([1, 2, 3, 4]).subarray(1, 3);
   assert.equal((await storage.put('images/user/one', view, { httpMetadata: { contentType: 'image/png' } })).etag, 'image-version');
   await storage.ready(); assert.equal(aclCalls, 1);
   for (const key of ['../images/user/one', 'images/../one', 'auth/accounts.json']) await assert.rejects(storage.put(key, view, { httpMetadata: { contentType: 'image/png' } }));
   await assert.rejects(storage.put('images/user/one', '/private/file', { httpMetadata: { contentType: 'image/png' } })); assert.equal(uploads, 1);
-  const publicStorage = createOssStorage({ env, client: { getBucketACL: async () => ({ acl: 'public-read' }) } });
-  await assert.rejects(publicStorage.ready(), error => error.code === 'oss_not_private');
+  const unavailable = createOssStorage({ env, client: { getBucketACL: async () => ({}) } });
+  await assert.rejects(unavailable.ready(), error => error.code === 'oss_acl_unavailable');
 });
 
 test('流式读取保留大小与类型，仅不存在的对象返回空，访问拒绝保持失败', async () => {

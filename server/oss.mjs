@@ -18,14 +18,15 @@ export function ossConfig(env = process.env) {
 }
 
 export function createOssStorage({ client, env = process.env } = {}) {
-  let privateCheck;
+  let accessCheck;
   const connection = () => client ||= new OSS(ossConfig(env));
   async function ready() {
-    if (!privateCheck) privateCheck = (async () => {
+    if (!accessCheck) accessCheck = (async () => {
       const sdk = connection(), result = await sdk.getBucketACL(env.OSS_BUCKET);
-      if (result.acl !== 'private') throw new ApiError(503, 'oss_not_private', '图片存储需要设置为私有访问。');
-    })().catch(error => { privateCheck = null; throw error; });
-    return privateCheck;
+      if (!['private', 'public-read', 'public-read-write'].includes(result.acl)) throw new ApiError(503, 'oss_acl_unavailable', '无法确认图片存储访问权限。');
+      return result.acl;
+    })().catch(error => { accessCheck = null; throw error; });
+    return accessCheck;
   }
   return {
     ready,
@@ -42,7 +43,8 @@ export function createOssStorage({ client, env = process.env } = {}) {
       const name = objectKey(key), mime = options.httpMetadata?.contentType;
       if (!(value instanceof Uint8Array) || !allowedTypes.has(mime)) throw new Error('图片存储仅接收受支持的图片字节');
       await ready();
-      const result = await connection().put(name, Buffer.from(value.buffer, value.byteOffset, value.byteLength), { mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-forbid-overwrite': 'true' } });
+      // 对象权限独立设为私有，不修改共用 Bucket 的公开资源权限。
+      const result = await connection().put(name, Buffer.from(value.buffer, value.byteOffset, value.byteLength), { mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } });
       return { etag: result.res.headers.etag };
     },
     async delete(keys) {
