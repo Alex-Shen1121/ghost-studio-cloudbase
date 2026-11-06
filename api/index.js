@@ -11,10 +11,6 @@ export default {
     catch (error) { return Response.json({ error: { code: error.code || 'storage_unavailable', message: error.message } }, { status: 503, headers: { 'Cache-Control': 'no-store' } }); }
     return handleApi(request, {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-      INVITE_CODE: process.env.INVITE_CODE,
-      ADMIN_INVITE_CODE: process.env.ADMIN_INVITE_CODE,
-      ADMIN_INITIAL_PASSWORD: process.env.ADMIN_INITIAL_PASSWORD,
-      ADMIN_USERNAME: process.env.ADMIN_USERNAME,
       SESSION_SECRET: process.env.SESSION_SECRET,
       BUCKET: bucket,
       waitUntil,

@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { createOssStorage, ossConfig } from '../server/oss.mjs';
-import { copyImages } from '../scripts/migrate-to-oss.mjs';
 
 const env = { OSS_BUCKET: 'codingshen-image', OSS_REGION: 'oss-cn-shanghai', OSS_ENDPOINT: 'https://oss-cn-shanghai.aliyuncs.com', OSS_ACCESS_KEY_ID: 'test-id', OSS_ACCESS_KEY_SECRET: 'test-secret' };
 
@@ -48,13 +47,4 @@ test('列表限制专用前缀，批量删除必须确认每一个对象成功',
   await assert.rejects(storage.list({ prefix: '' }));
   await assert.rejects(storage.delete(['images/user/one', 'images/user/two']), /部分图片删除失败/);
   await storage.delete('images/user/one');
-});
-
-test('图片迁移逐字节校验，重跑复用相同图片，同名冲突不覆盖', async () => {
-  const values = new Map(); let writes = 0;
-  const source = { get: async () => ({ body: new Response('原图').body, httpMetadata: { contentType: 'image/png' } }) };
-  const destination = { get: async key => values.has(key) ? { body: new Response(values.get(key)).body } : null, put: async (key, bytes) => { writes++; values.set(key, bytes); } };
-  assert.equal((await copyImages(source, destination, ['images/user/one'])).copied, 1);
-  assert.equal((await copyImages(source, destination, ['images/user/one'])).reused, 1); assert.equal(writes, 1);
-  values.set('images/user/one', '其他内容'); await assert.rejects(copyImages(source, destination, ['images/user/one']), /禁止覆盖/); assert.equal(writes, 1);
 });

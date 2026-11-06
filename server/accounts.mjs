@@ -37,14 +37,16 @@ async function passwordMatches(value, stored) {
   const derived = await passwordHash(value, stored.salt);
   return timingSafeEqual(Buffer.from(derived.hash, 'hex'), Buffer.from(stored.hash, 'hex'));
 }
+export async function createInitialAdministrator(name, value) {
+  return { id: crypto.randomUUID(), username: username(name), displayName: '超级管理员', role: 'admin', password: await passwordHash(password(value)), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: true };
+}
 async function registry(env) {
   if (!env.BUCKET || !env.SESSION_SECRET) throw new ApiError(503, 'accounts_unavailable', '账号服务尚未配置。');
   const file = await env.BUCKET.get(KEY);
   if (file) return { data: await file.json(), etag: file.etag };
   const users = [];
   if (env.ADMIN_INITIAL_PASSWORD) {
-    const name = username(env.ADMIN_USERNAME || 'admin');
-    users.push({ id: crypto.randomUUID(), username: name, displayName: '超级管理员', role: 'admin', password: await passwordHash(password(env.ADMIN_INITIAL_PASSWORD)), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: true });
+    users.push(await createInitialAdministrator(env.ADMIN_USERNAME || 'admin', env.ADMIN_INITIAL_PASSWORD));
   }
   const data = { schema: 1, revision: crypto.randomUUID(), users };
   const saved = await env.BUCKET.put(KEY, JSON.stringify(data), { onlyIf: { etagDoesNotMatch: '*' }, httpMetadata: { contentType: 'application/json' } });
