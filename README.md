@@ -102,6 +102,8 @@ node scripts/design-preview.mjs
 
 正式版本使用 Vercel 项目 `ghost-studio`，所属团队 `alex-shency`，已连接上述 GitHub 私有仓库。生产分支为 `main`；后续推送到 `main` 会自动触发 Vercel 构建并更新正式网站，其他分支和拉取请求用于预览部署。
 
+访问统计使用 [Vercel Web Analytics](https://vercel.com/docs/analytics/quickstart)。本站为原生 JavaScript 应用，构建时复制 `@vercel/analytics` 浏览器模块与许可证，由独立的 `public/analytics.mjs` 加载。首次访问及哈希页面切换映射为 `/create`、`/library`、`/factory` 等统计路径；仅上报预设路径，不添加提示词、图片或账户信息等自定义事件。连续相同页面不重复计数，本地预览不启用统计。需要在 Vercel 项目的 Analytics 中启用 Web Analytics，并在部署后查看数据；统计脚本被拦截时不影响创作功能。
+
 在本地完成修改后运行 `npm test` 和 `npm run build`，再提交并推送。可在 Vercel 项目的部署列表查看构建状态与日志；正式地址为 `https://image.codingshen.top`，原 Vercel 默认地址继续可用。
 
 服务端环境变量：
