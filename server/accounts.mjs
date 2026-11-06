@@ -1,7 +1,7 @@
 import { scrypt, randomBytes, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { ApiError } from './errors.mjs';
-import { memberEntries } from './invites.mjs';
+import { memberEntries, loadInvites } from './invites.mjs';
 
 const derive = promisify(scrypt);
 const KEY = 'auth/accounts.json';
@@ -115,8 +115,9 @@ export async function authenticate(request, env, input, mode, legacyId) {
     if (!code || code.length > 128) throw new ApiError(400, 'invite_required', '注册需要填写有效邀请码。');
     const supplied = Buffer.from(await hash(code), 'hex');
     const entries = await memberEntries(env);
-    if (!entries.some(entry => timingSafeEqual(supplied, Buffer.from(entry.hash)))) throw new ApiError(403, 'invalid_code', '邀请码无效或已停用。');
-    const user = { id: crypto.randomUUID(), username: name, displayName: displayName(input.displayName, name), role: 'member', password: await passwordHash(pass), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: false };
+    const invitation = entries.find(entry => timingSafeEqual(supplied, Buffer.from(entry.hash)));
+    if (!invitation) throw new ApiError(403, 'invalid_code', '邀请码无效或已停用。');
+    const user = { id: crypto.randomUUID(), username: name, displayName: displayName(input.displayName, name), role: 'member', registrationInvite: { id: invitation.id, code: invitation.code, source: 'registration' }, password: await passwordHash(pass), version: crypto.randomUUID(), spaces: [], createdAt: Date.now(), mustChangePassword: false };
     await changeRegistry(env, data => {
       if (data.users.some(row => row.username === name)) throw new ApiError(409, 'username_taken', '这个用户名已被使用。');
       claimSpace(data, user, legacyId); data.users.push(user);
@@ -150,4 +151,18 @@ export async function updateAccount(env, session, input) {
   });
   await env.BUCKET.delete(session.sessionKey);
   return newSession(env, user);
+}
+
+export async function linkAccountInvite(env, id, input) {
+  const { data } = await loadInvites(env);
+  const invitation = data.invites.find(row => row.id === input.inviteId);
+  if (!invitation) throw new ApiError(400, 'invalid_invite', '请选择一个现有邀请码。');
+  return changeRegistry(env, data => {
+    const user = data.users.find(row => row.id === id && row.role === 'member');
+    if (!user) throw new ApiError(404, 'not_found', '普通账户不存在。');
+    if (user.registrationInvite?.source === 'registration') throw new ApiError(409, 'invite_already_recorded', '这个账户的注册邀请码已有真实记录。');
+    if ((user.registrationInvite?.id || null) !== (input.expectedInviteId || null)) throw new ApiError(409, 'invite_association_conflict', '账户关联已更新，请刷新后重试。');
+    user.registrationInvite = { id: invitation.id, code: invitation.code, source: 'manual', assignedAt: Date.now() };
+    return { ok: true };
+  });
 }

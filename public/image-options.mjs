@@ -1,3 +1,6 @@
+export const MAX_IMAGE_COUNT = 10;
+export function countError(count) { return Number.isInteger(count) && count >= 1 && count <= MAX_IMAGE_COUNT ? '' : `每次可以生成 1–${MAX_IMAGE_COUNT} 张图片，请填写整数。`; }
+
 const BASIC_SIZES = { '1:1': '1024x1024', '3:2': '1536x1024', '2:3': '1024x1536' };
 const FLEXIBLE_SIZES = {
   ...BASIC_SIZES, '4:3': '1344x1008', '3:4': '1008x1344', '4:5': '1024x1280', '5:4': '1280x1024',

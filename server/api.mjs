@@ -1,10 +1,12 @@
 import { ApiError } from './errors.mjs';
-import { loadInvites, changeInvites } from './invites.mjs';
+import { changeInvites } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
-import { modelCapabilities, sizeError, ratioOf, dimensions } from '../public/image-options.mjs';
-import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount } from './accounts.mjs';
+import { modelCapabilities, sizeError, ratioOf, dimensions, countError } from '../public/image-options.mjs';
+import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount, linkAccountInvite } from './accounts.mjs';
 import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
+import { inviteStatistics } from './invite-stats.mjs';
+import { compareWorks } from '../public/work-selection.mjs';
 export { ApiError } from './errors.mjs';
 
 const API_ORIGIN = 'https://api.openai.com/v1';
@@ -103,7 +105,7 @@ function validateImage(data, mask = false) {
 
 export function imagePayload(input, model, owner) {
   if (typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 2000) throw new ApiError(400, 'invalid_prompt', '请填写 1 到 2000 字的图片描述。');
-  if (![1, 2, 4].includes(input.count)) throw new ApiError(400, 'invalid_count', '每次可以生成 1、2 或 4 张图片。');
+  if (countError(input.count)) throw new ApiError(400, 'invalid_count', countError(input.count));
   if (!model.ratios.includes(input.ratio) && !(model.customSize && input.ratio === 'custom')) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
   const size = input.size === undefined ? model.sizes[input.ratio] : input.size;
   const error = sizeError(size, model);
@@ -170,11 +172,12 @@ async function generate(request, env, owner) {
     if (!Array.isArray(data.data) || !data.data.length) throw new ApiError(502, 'empty_output', '模型没有返回图片，请调整描述后再试。');
     await recordUsage(env, owner, input.requestId, input.model, data.usage || null, data.data.length, startedAt);
     const works = [];
+    const batchTime = Date.now();
     for (const [index, result] of data.data.slice(0, input.count).entries()) {
       const { bytes, mime } = decodeImage(result.b64_json);
       const id = crypto.randomUUID();
-      const timestamp = Date.now();
-      const record = { id, title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: data.size || payload.size, parentId: input.parentId || null };
+      const timestamp = batchTime;
+      const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: input.style || '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: data.size || payload.size, parentId: input.parentId || null };
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);
@@ -228,6 +231,9 @@ export async function handleApi(request, env) {
     if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      if (url.pathname === '/api/admin/budget' && request.method === 'GET') return json(await budgetInfo(env));
+      const accountInvite = /^\/api\/admin\/accounts\/([a-zA-Z0-9_-]{12,80})\/invite$/.exec(url.pathname);
+      if (accountInvite && request.method === 'PATCH') { await linkAccountInvite(env, accountInvite[1], await bodyJSON(request)); return json(await inviteStatistics(env)); }
       if (url.pathname === '/api/admin/budget' && request.method === 'PUT') return json(await saveBudget(env, await bodyJSON(request)));
       if (url.pathname === '/api/admin/billing-probe' && request.method === 'POST') return json(await probeBilling(env));
       if (url.pathname === '/api/admin/provider' && request.method === 'GET') return json(await providerInfo(env));
@@ -240,10 +246,10 @@ export async function handleApi(request, env) {
           return models.length;
         }));
       }
-      if (url.pathname === '/api/admin/invites' && request.method === 'GET') return json((await loadInvites(env)).data);
-      if (url.pathname === '/api/admin/invites' && request.method === 'POST') return json(await changeInvites(env, await bodyJSON(request)));
+      if (url.pathname === '/api/admin/invites' && request.method === 'GET') return json(await inviteStatistics(env));
+      if (url.pathname === '/api/admin/invites' && request.method === 'POST') { const changed = await changeInvites(env, await bodyJSON(request)); return json({ ...await inviteStatistics(env), createdIds: changed.createdIds }); }
       const invitation = /^\/api\/admin\/invites\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
-      if (invitation && ['PATCH', 'DELETE'].includes(request.method)) return json(await changeInvites(env, await bodyJSON(request), invitation[1], request.method === 'DELETE'));
+      if (invitation && ['PATCH', 'DELETE'].includes(request.method)) { await changeInvites(env, await bodyJSON(request), invitation[1], request.method === 'DELETE'); return json(await inviteStatistics(env)); }
       throw new ApiError(404, 'not_found', '没有找到这个管理接口。');
     }
     configured(env);
@@ -274,7 +280,7 @@ export async function handleApi(request, env) {
         const record = await file.json();
         await enrichBytes(env, record, space, key, file.etag);
         return { ...record, shared: shared.has(record.id) };
-      }))).filter(Boolean).sort((a, b) => b.timestamp - a.timestamp);
+      }))).filter(Boolean).sort(compareWorks);
       return json({ works, cursor: null });
     }
     const asset = /^\/api\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);

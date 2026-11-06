@@ -247,3 +247,54 @@ test('思考强度仅发送给支持的模型，账单拒绝不会暴露密钥',
   const response=await handleApi(request('admin/billing-probe',{},admin),env);assert.equal(response.status,200);
   const data=await response.json();assert.equal(data.status,403);assert.equal(data.balanceAvailable,false);assert.equal(JSON.stringify(data).includes(env.OPENAI_API_KEY),false);
 });
+
+test('手动生成数量支持 1–10 的整数，多张结果保留模型与稳定批次顺序',async t=>{
+  const env=environment(),cookie=await unlock(env);let sent;
+  mockOpenAI(t,(url,options)=>{sent=JSON.parse(options.body);return Response.json({data:Array.from({length:sent.n},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{input_tokens:1,input_tokens_details:{text_tokens:1,image_tokens:0},output_tokens:100}});});
+  for(const value of [0,11,2.5,'3',null])assert.throws(()=>imagePayload(input({count:value}),capabilities('gpt-image-2.6-flare'),'owner'),/整数/);
+  for(const count of [3,4,10]){
+    const job=input({count,model:'gpt-image-2.6-flare'});
+    const response=await handleApi(request('images',job,cookie),env);assert.equal(response.status,200);const data=await response.json();
+    assert.equal(sent.n,count);assert.equal(data.works.length,count);
+    assert.ok(data.works.every(w=>w.model==='gpt-image-2.6-flare'&&w.batchId===job.requestId&&w.batchCount===count));
+    assert.deepEqual(data.works.map(w=>w.batchIndex),Array.from({length:count},(_,i)=>i));
+    const loaded=await(await handleApi(request('works',null,cookie),env)).json();
+    assert.deepEqual(loaded.works.filter(w=>w.batchId===job.requestId).map(w=>w.id),data.works.map(w=>w.id));
+  }
+});
+
+test('邀请码累计统计包含多图与已删除图片，同一请求不重复计数且不暴露作品内容',async t=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),cookie=await unlock(env);
+  const user=(await(await handleApi(request('session',null,cookie),env)).json()).user;
+  mockOpenAI(t,()=>Response.json({data:Array.from({length:4},()=>({['b64'+'_json']:fixture.toString('base64')})),usage:{total_tokens:100}}));
+  const job=input({count:4,prompt:'仅属于这个账户的私人提示词'});
+  const result=await(await handleApi(request('images',job,cookie),env)).json();
+  await handleApi(request('images',job,cookie),env);
+  await handleApi(request('works/'+result.works[0].id,null,cookie,'DELETE'),env);
+  assert.equal((await handleApi(request('admin/invites',null,cookie),env)).status,403);
+  assert.equal((await handleApi(request('admin/budget',null,cookie),env)).status,403);
+  assert.equal((await handleApi(request('admin/budget',null,admin),env)).status,200);
+  let stats=await(await handleApi(request('admin/invites',null,admin),env)).json();
+  const group=stats.invites.find(i=>i.code===env.INVITE_CODE);
+  assert.equal(group.users.length,1);assert.equal(group.users[0].id,user.id);assert.equal(group.imageCount,4);assert.equal(group.users[0].imageCount,4);
+  assert.equal(stats.totalImages,4);assert.equal(stats.unassigned.length,0);
+  for(const secret of [job.prompt,env.OPENAI_API_KEY,memberPassword,'password','salt'])assert.equal(JSON.stringify(stats).includes(secret),false);
+  await handleApi(request('admin/invites/'+group.id,{revision:stats.revision,code:'renamed-invite'},admin,'PATCH'),env);
+  stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.invites[0].imageCount,4);
+  await handleApi(request('admin/invites/'+group.id,{revision:stats.revision},admin,'DELETE'),env);
+  stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.archived[0].imageCount,4);assert.equal(stats.archived[0].users[0].id,user.id);
+});
+
+test('历史账号明确标记未关联，管理员补齐后统计归属生效并保留账号会话',async()=>{
+  const env={...environment(),ADMIN_INVITE_CODE:'reserved-admin-code'},admin=await loginCode(env,env.ADMIN_INVITE_CODE),member=await unlock(env);
+  const accountFile=await env.BUCKET.get('auth/accounts.json'),accounts=await accountFile.json(),user=accounts.users.find(u=>u.role==='member');delete user.registrationInvite;
+  await env.BUCKET.put('auth/accounts.json',JSON.stringify(accounts));
+  await env.BUCKET.put(`jobs/${user.id}/legacy-request.json`,JSON.stringify({state:'done',result:{works:[{id:'old-image-1'},{id:'old-image-2'}]}}));
+  const stats=await(await handleApi(request('admin/invites',null,admin),env)).json();assert.equal(stats.unassigned[0].imageCount,2);assert.equal(stats.invites[0].imageCount,0);
+  const path='admin/accounts/'+user.id+'/invite',body={inviteId:stats.invites[0].id,expectedInviteId:null};
+  assert.equal((await handleApi(request(path,body,member,'PATCH'),env)).status,403);
+  assert.equal((await handleApi(request(path,{...body,expectedInviteId:'stale-association'},admin,'PATCH'),env)).status,409);
+  const result=await handleApi(request(path,body,admin,'PATCH'),env);assert.equal(result.status,200);const linked=await result.json();
+  assert.equal(linked.unassigned.length,0);assert.equal(linked.invites[0].imageCount,2);assert.equal(linked.invites[0].users[0].invite.source,'manual');
+  assert.equal((await handleApi(request('works',null,member),env)).status,200);
+});

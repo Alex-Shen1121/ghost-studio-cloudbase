@@ -41,8 +41,8 @@ export async function loadInvites(env) {
 }
 
 export async function memberEntries(env) {
-  const codes = env.ADMIN_INVITE_CODE ? (await loadInvites(env)).data.invites.filter(invite => invite.enabled).map(invite => invite.code) : initialCodes(env);
-  return Promise.all(codes.map(async code => { const value = await hash(code); return { hash: value, version: hex(value).slice(0, 16), role: 'member' }; }));
+  const invites = (await loadInvites(env)).data.invites.filter(invite => invite.enabled);
+  return Promise.all(invites.map(async invite => { const value = await hash(invite.code); return { id: invite.id, code: invite.code, hash: value, version: hex(value).slice(0, 16), role: 'member' }; }));
 }
 
 export async function changeInvites(env, input, id, remove = false) {
