@@ -416,6 +416,7 @@ async function finishTasks(tasks){
   const epoch=authEpoch,selectionBefore=selectedId;
   try{
     if(tasks.some(task=>task.workIds.length))await loadWorks();
+    if(epoch!==authEpoch)return;
     if(tasks.some(task=>task.kind==='analysis'))await factory.finished(tasks);
     if(epoch!==authEpoch)return;
     const latest=tasks.find(task=>task.id===latestSubmission?.id);
