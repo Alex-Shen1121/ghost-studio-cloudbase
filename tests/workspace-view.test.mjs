@@ -72,10 +72,74 @@ test('第一张异步生成完成后自动显示结果，刷新作品列表不�
     if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
   }});
   await until(()=>w.document.querySelector('.workspace'));await tick();await w.testApp.generate();await tick();
+  for(const state of ['queued','running','saving']){
+    rows[0].state=state;await w.testApp.taskCenter.refresh();
+    assert.equal(w.document.querySelector('.preview-stage').getAttribute('aria-busy'),'true');
+    assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成中，请稍候/);
+  }
+  w.testApp.render();assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成中，请稍候/);
   const prompt=w.document.querySelector('#prompt');prompt.value='正在构思下一幅图片';prompt.dispatchEvent(new w.Event('input',{bubbles:true}));
   generated=works;rows[0]={...rows[0],state:'done',workIds:works.map(work=>work.id)};
   await w.testApp.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-stage').getAttribute('aria-busy'),'false');
+  assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
   assert.equal(w.document.querySelectorAll('.batch-thumbnail').length,4);assert.equal(w.testApp.getState().selectedId,works[0].id);assert.equal(w.document.querySelector('#prompt').value,'正在构思下一幅图片');
+});
+
+test('提交请求等待期间立即显示生成提示，拒绝提交后退出等待并保留错误',async t=>{
+  let release;
+  const {w,app}=setup(t,{handler:async(path,init)=>path==='/api/tasks'&&init.method==='POST'?new Promise(resolve=>release=resolve):null});
+  await until(()=>w.document.querySelector('.workspace'));await tick();
+  const pending=app.generate();
+  assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成中，请稍候/);
+  release(Response.json({error:{code:'provider_error',message:'图片服务暂时不可用'}},{status:503}));await pending;
+  assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
+  assert.equal(w.document.querySelector('.preview-stage').getAttribute('aria-busy'),'false');
+  assert.match(w.document.querySelector('#prompt-error').textContent,/图片服务暂时不可用/);
+  assert.equal(w.document.querySelector('.generate-btn').disabled,false);
+});
+
+test('预览跟随最新生图任务，其他任务完成不清除等待，失败显示原因且可再次生成',async t=>{
+  const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await tick();await app.generate();await tick();await app.generate();await tick();
+  rows[0]={...rows[0],state:'done',workIds:[works[0].id]};await app.taskCenter.refresh();
+  assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成中，请稍候/);
+  rows[1]={...rows[1],state:'failed',error:'服务返回 <失败>，请重试'};await app.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
+  assert.equal(w.document.querySelector('.preview-stage').getAttribute('aria-busy'),'false');
+  assert.equal(w.document.querySelector('#preview-error').textContent,'生成失败：服务返回 <失败>，请重试');
+  assert.equal(w.document.querySelector('#preview-error').children.length,0);
+  await app.generate();
+  assert.equal(w.document.querySelector('#preview-error').textContent,'');
+  assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成中，请稍候/);
+});
+
+test('重新打开页面恢复生图等待，反推任务不会占用图片预览',async t=>{
+  const rows=[{id:'analysis-task',kind:'analysis',state:'running',started:Date.now(),workIds:[]},{id:'restored-image-task',kind:'image',state:'saving',started:Date.now(),workIds:[]}];
+  const {w,app}=setup(t,{handler:async path=>path==='/api/tasks'?Response.json({tasks:structuredClone(rows)}):null});
+  await until(()=>w.document.querySelector('.preview-stage .loading-overlay'));
+  rows[1]={...rows[1],state:'done',workIds:[works[2].id]};await app.taskCenter.refresh();
+  assert.equal(app.getState().selectedId,works[2].id);
+  assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
+  app.render();assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
+  assert.equal(app.taskCenter.snapshot().analysisActiveCount,1);
+});
+
+test('最新任务完成时展示其结果，即使较早提交的任务仍在生成',async t=>{
+  const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await tick();await app.generate();await tick();await app.generate();await tick();
+  rows[1]={...rows[1],state:'done',workIds:[works[2].id]};await app.taskCenter.refresh();
+  assert.equal(app.getState().selectedId,works[2].id);
+  assert.equal(w.document.querySelector('.preview-stage .loading-overlay'),null);
+  assert.equal(app.taskCenter.snapshot().activeCount,1);
 });
 
 test('反推结果一键带入并生成，携带原图画幅与建议参数且不混入反推强度',async t=>{
