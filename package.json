@@ -9,8 +9,8 @@
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.0",
-    "@vercel/blob": "^2.8.2",
     "@vercel/functions": "^3.11.0",
+    "ali-oss": "^6.23.0",
     "fflate": "^0.8.3"
   },
   "engines": {
@@ -20,6 +20,7 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
+    "@vercel/blob": "^2.8.2",
     "jsdom": "^27.0.1"
   }
 }

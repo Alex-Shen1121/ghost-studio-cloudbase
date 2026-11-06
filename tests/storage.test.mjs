@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BlobPreconditionFailedError } from '@vercel/blob';
-import { createStorage, createApplicationStorage } from '../server/storage.mjs';
+import { createLegacyBlobStorage as createStorage } from '../scripts/legacy-blob-storage.mjs';
+import { createApplicationStorage } from '../server/storage.mjs';
 import { MIGRATION_KEY } from '../server/database.mjs';
 
 test('私有存储读取绕过缓存，保留内容类型和条件写入凭据', async () => {
@@ -62,11 +63,11 @@ test('作品列表保留分页游标，读取和写入故障不会伪装成成�
 });
 
 test('迁移未完成时拒绝切换，不能退回旧存储或初始化空账户', async () => {
-  const bucket = createApplicationStorage({ backend: 'postgres', records: { get: async () => null }, client: { get: async () => assert.fail('不得读取旧账户') } });
+  const bucket = createApplicationStorage({ records: { get: async () => null }, images: { get: async () => assert.fail('不得读取旧账户') } });
   await assert.rejects(bucket.get('auth/accounts.json'), error => error.code === 'storage_migration_pending');
 });
 
-test('数据库承担元数据和列表，Blob 只接收图片并使用缓存', async () => {
+test('数据库承担元数据和列表，图片写入与删除独立分流', async () => {
   const reads = [], writes = [], deletes = [];
   const records = {
     get: async key => { reads.push(key); return { json: async () => key === MIGRATION_KEY ? { state: 'ready' } : { users: [] } }; },
@@ -75,11 +76,11 @@ test('数据库承担元数据和列表，Blob 只接收图片并使用缓存', 
     delete: async keys => deletes.push(...keys),
   };
   let failDelete = true;
-  const bucket = createApplicationStorage({ backend: 'postgres', records, client: {
+  const bucket = createApplicationStorage({ records, images: createStorage({
     get: async (key, options) => { assert.equal(key, 'images/owner/one'); assert.equal(options.useCache, true); return { statusCode: 200, blob: { etag: 'image', size: 1, contentType: 'image/jpeg' }, stream: new Response('x').body }; },
     put: async key => { assert.equal(key, 'images/owner/two'); return { etag: 'image' }; },
     del: async keys => { assert.deepEqual(keys, ['images/owner/one']); if (failDelete) throw new Error('图片存储暂停'); },
-  } });
+  }) });
   await bucket.get('auth/accounts.json'); await bucket.list({ prefix: 'works/' });
   await bucket.put('jobs/owner/job.json', '{}'); assert.deepEqual(writes, ['jobs/owner/job.json']);
   await bucket.put('images/owner/two', new Uint8Array([1]), { httpMetadata: { contentType: 'image/jpeg' } });

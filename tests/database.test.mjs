@@ -43,7 +43,7 @@ test('真实 PostgreSQL 校验迁移、原账号登录、原子并发及旧数�
 
   await t.test('导入后逐条内容一致，旧登录态与密码继续有效', async () => {
     const result = await importSnapshot(sql, snapshot); assert.equal(result.records, snapshot.records.length);
-    const bucket = createApplicationStorage({ backend: 'postgres', records, client: { get: async () => assert.fail('账户或任务不应读取 Blob') } });
+    const bucket = createApplicationStorage({ records, images: { get: async () => assert.fail('账户或任务不应读取图片存储') } });
     const migrated = { ...env, BUCKET: bucket };
     const session = await handleApi(request('session', null, cookie), migrated); assert.equal(session.status, 200);
     assert.equal((await session.json()).user.id, account.user.id);

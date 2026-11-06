@@ -4,7 +4,8 @@ import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { neon } from '@neondatabase/serverless';
-import { createStorage, imageKey } from '../server/storage.mjs';
+import { createLegacyBlobStorage as createStorage } from './legacy-blob-storage.mjs';
+import { imageKey } from '../server/oss.mjs';
 import { createDatabaseStorage, DATABASE_SCHEMA, MIGRATION_KEY } from '../server/database.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -35,7 +36,8 @@ export async function captureSnapshot(source) {
     const file = await source.get(row.key); assert.equal(file?.etag, row.etag, '旧记录发生变化，请重新迁移');
     await file.body?.cancel();
   }
-  return { version: 1, id: crypto.randomUUID(), capturedAt: Date.now(), images: keys.filter(imageKey).length, records };
+  const imageKeys = keys.filter(imageKey);
+  return { version: 1, id: crypto.randomUUID(), capturedAt: Date.now(), images: imageKeys.length, imageKeys, records };
 }
 
 function validateSnapshot(snapshot) {
