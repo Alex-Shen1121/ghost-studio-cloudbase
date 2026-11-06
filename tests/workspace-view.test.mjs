@@ -32,7 +32,7 @@ test('刷新先显示启动状态，有效会话直接进入工作台，不挂�
   assert.match(w.document.body.textContent,/正在进入创作空间/);assert.equal(w.document.querySelector('#auth-form'),null);
   release({authenticated:true,user,role:'member'});await until(()=>w.document.querySelector('.workspace'));
   assert.equal(w.document.querySelector('#auth-form'),null);assert.equal(app.getState().apiSettings.authenticated,true);
-  assert.equal(w.document.querySelectorAll('.batch-thumbnail').length,4);assert.ok(w.document.querySelector('[href="#changelog"]'));assert.doesNotMatch(w.document.body.textContent,/使用帮助/);
+  assert.equal(w.document.querySelectorAll('.batch-thumbnail').length,4);assert.ok(w.document.querySelector('[href="#changelog"]'));assert.doesNotMatch(w.document.body.textContent,/使用帮助|画面风格|作品仅自己可见，可主动分享至广场/);
   w.document.querySelectorAll('.batch-thumbnail')[3].click();assert.equal(app.getState().selectedId,works[3].id);
   app.setWorks([works[0]]);app.render();assert.equal(w.document.querySelector('.batch-rail'),null);
 });

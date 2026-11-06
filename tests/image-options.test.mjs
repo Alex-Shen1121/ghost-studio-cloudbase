@@ -29,6 +29,8 @@ test('自定义宽高校验步长、边长、像素量与比例，旧模型保�
 test('服务端将用户的有效分辨率传给 OpenAI，并拒绝伪造或不匹配尺寸',()=>{
   const model=modelCapabilities('gpt-image-2.6-sunburst'),input={prompt:'测试图片',count:1,mode:'generate',quality:'low',ratio:'custom',size:'1600x1200'};
   assert.equal(imagePayload(input,model,'owner').size,'1600x1200');
+  // 缓存页面或历史作品带回旧风格字段时，也只发送用户填写的提示词。
+  assert.equal(imagePayload({...input,style:'摄影'},model,'owner').prompt,input.prompt);
   assert.equal(imagePayload({...input,ratio:'16:9',size:'3840x2160'},model,'owner').size,'3840x2160');
   assert.throws(()=>imagePayload({...input,ratio:'16:9',size:'1024x1024'},model,'owner'),/比例不一致/);
   assert.throws(()=>imagePayload({...input,size:'1000x1000'},model,'owner'),/16/);

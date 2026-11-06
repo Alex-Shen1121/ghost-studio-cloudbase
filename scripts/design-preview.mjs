@@ -6,7 +6,7 @@ import { capabilities } from '../server/api.mjs';
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
 const extraPreview=process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
-const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references');
+const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references')||process.argv.includes('--stress');
 const models=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'].map(capabilities);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.svg':'image/svg+xml','.ttf':'font/ttf'};
 const demoUser={id:'preview-account-0001',username:'demo',displayName:'映间体验',role:process.argv.includes('--admin')?'admin':'member',mustChangePassword:false};
@@ -38,6 +38,7 @@ const server=createServer(async(req,res)=>{
     const setup=[];
     if(mediaPreview)setup.push(`setModel('gpt-image-2.6-flare');outputFormat='${process.argv.includes('--gif')?'gif':'jpeg'}';references=[{id:'layout-reference-01',name:'建筑参考示例.jpg',url:'/assets/architecture.jpg',width:1536,height:1024,mime:'image/jpeg'},{id:'layout-reference-02',name:'色彩参考示例.jpg',url:'/assets/still-life.jpg',width:1024,height:1280,mime:'image/jpeg'}];previewSource=route==='edit';`);
     if(process.argv.includes('--parameter-pane'))setup.push("editorPane='parameters';");
+    if(process.argv.includes('--stress'))setup.push("prompt='光线从拱门落在石灰岩地面上，远处是平静的海面。'.repeat(100).slice(0,2000);references=Array.from({length:16},(_,i)=>({...references[i%2],id:'stress-reference-'+i,name:'参考图 '+(i+1)+'.jpg'}));");
     setup.push('render();');
     if(process.argv.includes('--selection'))setup.push('selectionMode=true;selectedWorks=new Set(state.works.slice(0,2).map(w=>w.id));renderLibrary();');
     if(process.argv.includes('--tasks'))setup.push('openTasks();');
