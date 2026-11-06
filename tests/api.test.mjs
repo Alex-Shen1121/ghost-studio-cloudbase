@@ -128,7 +128,7 @@ test('后台任务立即响应，刷新与退出不停止任务，结果只对�
   let release;const hold=new Promise(resolve=>release=resolve);let calls=0;
   mockOpenAI(t,async()=>{calls++;await hold;return Response.json({data:Array.from({length:4},()=>({['b64'+'_json']:fixture.toString('base64')}))});});
   const registration=await signup(env,env.INVITE_CODE,null,{username:'task_member'}),cookie=registration.headers.get('set-cookie').split(';')[0],other=await unlock(env);
-  const payload=input({count:4});const submission=await handleApi(request('tasks',payload,cookie),env);assert.equal(submission.status,202);
+  const payload=input({count:4,requestId:'job-b64-marker-0001'});const submission=await handleApi(request('tasks',payload,cookie),env);assert.equal(submission.status,202);
   const accepted=await submission.json();assert.equal(accepted.task.id,payload.requestId);assert.equal(background.length,1);
   const duplicate=await handleApi(request('tasks',payload,cookie),env);assert.equal(duplicate.status,200);assert.equal(background.length,1);
   const running=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(running.tasks.length,1);assert.equal(running.tasks[0].count,4);
@@ -138,7 +138,7 @@ test('后台任务立即响应，刷新与退出不停止任务，结果只对�
   release();await Promise.all(background);assert.equal(calls,1);
   const login=await handleApi(request('auth/login',{username:'task_member',password:memberPassword}),env),newCookie=login.headers.get('set-cookie').split(';')[0];
   const done=await(await handleApi(request('tasks',null,newCookie),env)).json();assert.equal(done.tasks[0].state,'done');assert.equal(done.tasks[0].workIds.length,4);
-  assert.equal(JSON.stringify(done).includes('b64'),false);assert.equal(JSON.stringify(done).includes(env.OPENAI_API_KEY),false);
+  assert.doesNotMatch(JSON.stringify(done), /"(?:b64_json|image_url)"\s*:|data:image\//);assert.equal(JSON.stringify(done).includes(env.OPENAI_API_KEY),false);
   const works=await(await handleApi(request('works',null,newCookie),env)).json();assert.equal(works.works.length,4);assert.ok(works.works.every(w=>w.batchId===payload.requestId));
   await handleApi(request('works/'+works.works[0].id,null,newCookie,'DELETE'),env);
   assert.equal((await(await handleApi(request('works',null,newCookie),env)).json()).works.length,3);
@@ -464,7 +464,7 @@ test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交�
   assert.equal((await handleApi(request('prompt-factory'),env)).status,401);
   const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024,goal:'建筑摄影',constraints:'保留拱门',model:'gpt-6-astra',effort:'low'};
   const submitted=await handleApi(request('prompt-factory',body,cookie),env);assert.equal(submitted.status,202);await Promise.all(background);
-  assert.equal(payload.model,'gpt-6-luna');assert.equal(payload.reasoning.effort,'max');assert.equal(payload.store,false);assert.equal(payload.input[0].content[1].type,'input_image');assert.equal(payload.input[0].content[1].image_url,imageData);assert.equal(payload.text.format.strict,true);assert.match(payload.instructions,/1—Subject/);assert.match(payload.instructions,/5—Scene lighting/);
+  assert.equal(payload.model,'gpt-6-luna');assert.equal(payload.reasoning.effort,'max');assert.equal(payload.store,true);assert.equal(payload.background,true);assert.equal(payload.input[0].content[1].type,'input_image');assert.equal(payload.input[0].content[1].image_url,imageData);assert.equal(payload.text.format.strict,true);assert.match(payload.instructions,/1—Subject/);assert.match(payload.instructions,/5—Scene lighting/);
   const result=await(await handleApi(request('prompt-factory/'+body.requestId,null,cookie),env)).json();assert.equal(result.state,'done');assert.equal(result.analysis.prompt,factoryFixture.analysis.prompt);assert.equal(result.model,'gpt-6-luna');assert.equal(result.effort,'max');assert.equal(result.notes.goal,'建筑摄影');
   assert.equal((await handleApi(request('prompt-factory/'+body.requestId,null,other),env)).status,404);
   assert.equal((await handleApi(request('prompt-factory/assets/'+body.requestId,null,other),env)).status,404);
@@ -566,4 +566,53 @@ test('长分章节提示词从生图请求到作品、分享与后台历史均�
   const works=await(await handleApi(request('works',null,member),env)).json();assert.equal(works.works[0].prompt,prompt);
   const user=(await(await handleApi(request('session',null,member),env)).json()).user;const history=await(await handleApi(request('admin/accounts/'+user.id+'/history',null,admin),env)).json();assert.equal(history.works[0].prompt,prompt);
   const shared=await handleApi(request('works/'+generated.works[0].id+'/share',{},member),env);assert.equal(shared.status,200);const square=await(await handleApi(request('square',null,member),env)).json();assert.equal(square.posts[0].prompt,prompt);
+});
+
+test('Astra max 超过四分钟仍可恢复同一个后台反推，跨过函数时限后完成而不重复计费',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const cookie=await unlock(env);await env.BUCKET.put('settings/prompt-factory.json',JSON.stringify({model:'gpt-6-astra',effort:'max',revision:'slow-analysis'}));
+  const originalTimeout=AbortSignal.timeout.bind(AbortSignal);t.mock.method(AbortSignal,'timeout',duration=>{if(duration!==240000)return originalTimeout(duration);const controller=new AbortController();setTimeout(()=>controller.abort(new DOMException('连接超时','TimeoutError')),15);return controller.signal;});
+  let advanced=false,created=0;
+  mockOpenAI(t,async(url,options)=>{
+    if(options.method==='DELETE')return Response.json({id:'resp_slow_analysis',deleted:true});
+    if(url.endsWith('/responses')){created++;const body=JSON.parse(options.body);assert.equal(body.model,'gpt-6-astra');assert.equal(body.reasoning.effort,'max');if(body.background)return Response.json({id:'resp_slow_analysis',status:'queued'});return new Promise((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}));}
+    assert.ok(url.endsWith('/responses/resp_slow_analysis'));return Response.json(advanced?{id:'resp_slow_analysis',status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}}:{id:'resp_slow_analysis',status:'in_progress'});
+  });
+  const id=crypto.randomUUID(),body={requestId:id,image:imageData,width:1536,height:1024};assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,202);await Promise.all(background);
+  const before=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.ok(['queued','running'].includes(before.state),before.error||before.state);
+  const later=Date.now()+7*60000;t.mock.method(Date,'now',()=>later);advanced=true;
+  const listing=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(listing.tasks.find(row=>row.id===id).state,'done');
+  const result=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.match(result.analysis.prompt,/1—Subject/);assert.equal(created,1);
+  assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,200);assert.equal(created,1);
+});
+
+test('后台查询网络错误和损坏响应只提示等待，恢复后取回同一任务并清理响应',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
+  let now=Date.now(),phase='network',created=0,deleted=0;t.mock.method(Date,'now',()=>now);
+  mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE'){deleted++;return Response.json({error:{}},{status:404});}if(url.endsWith('/responses')){created++;return Response.json({id:'resp_recover_network',status:'queued'});}if(phase==='network')throw new Error('测试连接中断');if(phase==='malformed')return new Response('not-json');return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}});});
+  const id=crypto.randomUUID(),body={requestId:id,image:imageData,width:1536,height:1024};await handleApi(request('prompt-factory',body,cookie),env);await Promise.all(background);
+  for(const current of ['network','malformed']){phase=current;now+=11000;const response=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.ok(['queued','running'].includes(response.state));assert.match(response.notice,/无需重新提交/);assert.equal(response.analysis,null);assert.equal(response.responseId,undefined);assert.equal(created,1);}
+  phase='done';now+=11000;const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(finished.cleanupPending,false);assert.equal(deleted,1);assert.equal(created,1);
+});
+
+test('可停止自己的后台反推，一小时后仍未完成时停止，释放名额且禁止跨账户停止',async t=>{
+  const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),other=await unlock(env);let now=Date.now(),created=0,cancelled=0;t.mock.method(Date,'now',()=>now);
+  mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE')return Response.json({deleted:true});if(url.endsWith('/cancel')){cancelled++;return Response.json({status:'cancelled',usage:{input_tokens:10,output_tokens:20}});}if(url.endsWith('/responses'))return Response.json({id:'resp_stop_'+(++created),status:'queued'});return Response.json({status:'in_progress'});});
+  const first=crypto.randomUUID(),input={requestId:first,image:imageData,width:1536,height:1024};await handleApi(request('prompt-factory',input,cookie),env);await Promise.all(background);
+  assert.equal((await handleApi(request('prompt-factory/'+first+'/cancel',{},other),env)).status,404);assert.equal(cancelled,0);
+  const stopped=await(await handleApi(request('prompt-factory/'+first+'/cancel',{},cookie),env)).json();assert.equal(stopped.state,'failed');assert.match(stopped.error,/已停止/);assert.equal(stopped.canCancel,false);assert.equal(cancelled,1);
+  const second=crypto.randomUUID();assert.equal((await handleApi(request('prompt-factory',{...input,requestId:second},cookie),env)).status,202);await Promise.all(background);
+  now+=61*60000;const listing=await(await handleApi(request('tasks',null,cookie),env)).json();assert.match(listing.tasks.find(row=>row.id===second).error,/一小时/);assert.equal(cancelled,2);assert.equal(created,2);
+  assert.equal((await handleApi(request('prompt-factory',input,cookie),env)).status,200);assert.equal(created,2);
+});
+
+test('后台结果入库失败时保留上游响应，并发查询恢复后用量只记一次',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const env=environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env),owner=(await(await handleApi(request('session',null,cookie),env)).json()).user.id;
+  let now=Date.now(),deleted=0,created=0,failSave=true;t.mock.method(Date,'now',()=>now);const put=env.BUCKET.put.bind(env.BUCKET);
+  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{if(failSave&&key.startsWith('jobs/')&&JSON.parse(value).state==='done'){failSave=false;throw new Error('测试存储故障');}return put(key,value,options);});
+  mockOpenAI(t,async(url,options)=>{if(options.method==='DELETE'){deleted++;return Response.json({deleted:true});}if(url.endsWith('/responses')){created++;return Response.json({id:'resp_storage_recovery',status:'queued'});}return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:100,output_tokens:200}});});
+  const id=crypto.randomUUID();await handleApi(request('prompt-factory',{requestId:id,image:imageData,width:1536,height:1024},cookie),env);await Promise.all(background);now+=6000;
+  const waiting=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.ok(['queued','running'].includes(waiting.state));assert.equal(deleted,0);
+  now+=11000;await Promise.all([handleApi(request('tasks',null,cookie),env),handleApi(request('prompt-factory/'+id,null,cookie),env)]);
+  const finished=await(await handleApi(request('prompt-factory/'+id,null,cookie),env)).json();assert.equal(finished.state,'done');assert.equal(deleted,1);assert.equal(created,1);assert.equal((await env.BUCKET.list({prefix:`usage/${owner}/`})).objects.length,1);
 });

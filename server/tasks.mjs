@@ -3,6 +3,7 @@ import { ApiError } from './errors.mjs';
 export const MAX_ACTIVE_TASKS = 3;
 // 比生产函数的 300 秒上限多留一段状态同步时间；超时任务不自动重新计费。
 export const TASK_LIFETIME = 330_000;
+const managedAnalysis = task => task.kind === 'analysis' && task.analysisMode === 'background';
 const activeStates = new Set(['queued', 'running', 'saving']);
 const interruptedMessage = task => task.kind === 'analysis' ? '反推任务执行超时或已中断，未能保存完整提示词，请重新提交。' : '任务执行超时或已中断。请先检查我的作品，确认结果后再重新提交。';
 
@@ -23,7 +24,7 @@ export async function writeTask(bucket, owner, task, options = {}) {
 export function publicTask(task) {
   const first = task.result?.works?.[0];
   return {
-    id: task.id, kind: task.kind || 'image', ...(task.kind === 'analysis' ? { effort: task.effort } : {}), analysisId: task.kind === 'analysis' && task.state === 'done' ? task.id : null, state: task.state, started: task.started || first?.timestamp || task.completed,
+    id: task.id, kind: task.kind || 'image', notice: task.syncMessage || null, canCancel: task.kind === 'analysis' && isActiveTask(task) && Boolean(task.responseId), cleanupPending: Boolean(task.cleanupPending), ...(task.kind === 'analysis' ? { effort: task.effort } : {}), analysisId: task.kind === 'analysis' && task.state === 'done' ? task.id : null, state: task.state, started: task.started || first?.timestamp || task.completed,
     completed: task.completed || null, prompt: task.prompt || first?.prompt || '',
     model: task.model || task.result?.model || first?.model || '',
     count: task.kind === 'analysis' ? 0 : task.count || task.result?.works?.length || 1,
@@ -73,7 +74,7 @@ async function changeSlots(bucket, owner, change, namespace = 'generation') {
   throw new ApiError(409, 'task_conflict', '任务状态正在更新，请稍后再试。');
 }
 
-export async function reserveTask(bucket, owner, requestId, { kind = 'image' } = {}) {
+export async function reserveTask(bucket, owner, requestId, { kind = 'image', lifetime = TASK_LIFETIME } = {}) {
   const analysis = kind === 'analysis', namespace = analysis ? 'analysis' : 'generation', limit = analysis ? 1 : MAX_ACTIVE_TASKS;
   const legacy = analysis ? null : await bucket.get(`locks/${owner}.json`);
   const legacyCount = legacy && (await legacy.json()).expires > Date.now() ? 1 : 0;
@@ -81,9 +82,15 @@ export async function reserveTask(bucket, owner, requestId, { kind = 'image' } =
   await changeSlots(bucket, owner, slots => {
     if (slots.some(slot => slot.requestId === requestId)) throw new ApiError(409, 'duplicate_request', '这个任务已经提交，请在任务中心查看进度。');
     if (slots.length + legacyCount >= limit) throw new ApiError(429, analysis ? 'analysis_busy' : 'task_limit', analysis ? '已有一个图片反推正在执行，请完成后再提交。' : '每个账户最多同时执行 3 个生图任务，请等其中一个完成后再提交。');
-    return [...slots, { requestId, token, expires: Date.now() + TASK_LIFETIME }];
+    return [...slots, { requestId, token, expires: Date.now() + lifetime }];
   }, namespace);
-  return () => changeSlots(bucket, owner, slots => slots.some(slot => slot.token === token) ? slots.filter(slot => slot.token !== token) : null, namespace);
+  const release = () => changeSlots(bucket, owner, slots => slots.some(slot => slot.token === token) ? slots.filter(slot => slot.token !== token) : null, namespace);
+  release.token = token;
+  return release;
+}
+
+export async function releaseAnalysisTask(bucket, owner, task) {
+  await changeSlots(bucket, owner, slots => slots.some(slot => slot.requestId === task.id && slot.token === task.leaseToken) ? slots.filter(slot => !(slot.requestId === task.id && slot.token === task.leaseToken)) : null, 'analysis');
 }
 
 export async function listTasks(bucket, owner) {
@@ -94,7 +101,7 @@ export async function listTasks(bucket, owner) {
     await Promise.all(tasks.filter(isActiveTask).map(async row => {
       const task = await readTask(bucket, owner, row.id);
       if (!task) return;
-      if (isActiveTask(task) && (task.expires || task.started + TASK_LIFETIME) <= Date.now()) {
+      if (isActiveTask(task) && !managedAnalysis(task) && (task.expires || task.started + TASK_LIFETIME) <= Date.now()) {
         const file = await bucket.get(`jobs/${owner}/${row.id}.json`);
         const latest = file && await file.json();
         if (latest && isActiveTask(latest)) {
@@ -122,7 +129,7 @@ export async function listTasks(bucket, owner) {
       const key = keys[index++], file = await bucket.get(key);
       if (!file) continue;
       const task = { ...(await file.json()), id: key.split('/').at(-1).replace(/\.json$/, '') };
-      if (isActiveTask(task) && (task.expires || task.started + TASK_LIFETIME) <= Date.now()) {
+      if (isActiveTask(task) && !managedAnalysis(task) && (task.expires || task.started + TASK_LIFETIME) <= Date.now()) {
         task.state = 'failed'; task.completed = Date.now(); task.code = 'task_interrupted';
         task.message = interruptedMessage(task);
         const updated = await writeTask(bucket, owner, task, { onlyIf: { etagMatches: file.etag } });

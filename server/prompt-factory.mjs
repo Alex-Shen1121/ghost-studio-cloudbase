@@ -2,9 +2,11 @@ import { MAX_PROMPT_LENGTH, MAX_ANALYSIS_SECTION_LENGTH, analysisPrompt } from '
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
 import { FACTORY_DEFAULTS, analysisEfforts, analysisCost, ANALYSIS_SECTIONS } from '../public/factory-options.mjs';
-import { readTask, writeTask, publicTask, reserveTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
+import { readTask, writeTask, publicTask, reserveTask, releaseAnalysisTask, isActiveTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 
 const SETTINGS='settings/prompt-factory.json',ID=/^[a-zA-Z0-9_-]{12,80}$/;
+export const ANALYSIS_LIFETIME = 60 * 60 * 1000;
+const RESPONSE_ID = /^[a-zA-Z0-9_-]{6,200}$/;
 export const FACTORY_INSTRUCTIONS=`你是一名视觉分析师与图片生成提示词编辑。依据用户上传的原图，用简体中文写出详细、分章节、可以直接用于重建画面的生图提示词。输出规定的 JSON；每个字段是对应章节的完整正文，服务端会原样拼接章节，不能另写一段压缩摘要。
 
 goal｜任务目标：简要说明图片用途和视觉重点。用户补充用途优先；没有指定时标明用途属于推测。这里是分析备注，最终六章正文仍须自足，尤其在风格章节明确作品类型与用途。
@@ -47,12 +49,15 @@ export function validateAnalysis(value){
 }
 async function settingsFile(env){const file=await env.BUCKET.get(SETTINGS);return {file,value:file?await file.json():{...FACTORY_DEFAULTS,revision:null}};}
 export async function factoryConfig(env){return (await settingsFile(env)).value;}
-async function openai(env,path,body){
+async function openai(env,path,body,method=body?'POST':'GET'){
   const key=await activeApiKey(env);if(!key)throw new ApiError(503,'not_configured','请先由管理员配置 OpenAI API Key。');
   let response;
-  try{response=await fetch('https://api.openai.com/v1'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(body?240000:20000)});}catch{throw new ApiError(504,'analysis_connection','分析服务连接超时，请在任务中心查看状态后再试。');}
-  const data=await response.json().catch(()=>({}));
+  const submitting=path==='/responses'&&method==='POST',timeout=submitting?60000:method==='DELETE'?8000:12000;
+  try{response=await fetch('https://api.openai.com/v1'+path,{method,headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(timeout)});}catch(error){throw new ApiError(504,error.name==='TimeoutError'?'analysis_request_timeout':'analysis_connection',submitting?'反推提交未能确认，尚未取得后台任务编号，请稍后检查任务记录。':'后台状态暂时无法同步，任务会继续执行，请稍后刷新。');}
+  if(method==='DELETE'&&response.status===404)return {deleted:true};
+  let data;try{data=await response.json();}catch{throw new ApiError(502,'analysis_response_unreadable','后台状态暂时无法读取，请稍后刷新。');}
   if(!response.ok){const code=data.error?.code;if(code==='insufficient_quota'||response.status===402)throw new ApiError(402,'insufficient_quota','OpenAI 账户额度不足，请联系管理员。');if(response.status===401)throw new ApiError(502,'invalid_api_key','OpenAI 密钥验证失败，请联系管理员更新。');if(response.status===429)throw new ApiError(429,'rate_limited','分析模型请求较多，请稍后再试。');if(response.status===403||response.status===404)throw new ApiError(400,'analysis_model_unavailable','当前密钥无法使用配置的反推模型，请管理员检查模型权限。');throw new ApiError(502,'analysis_rejected','分析模型未接受本次请求，请检查图片或由管理员调整反推配置。');}
+  if(path.startsWith('/responses')&&method!=='DELETE'&&!['queued','in_progress','completed','failed','cancelled','incomplete'].includes(data.status))throw new ApiError(502,'invalid_background_response','后台状态暂时无法确认，请稍后刷新。');
   return data;
 }
 export async function factoryAdmin(env,input){
@@ -85,9 +90,12 @@ export async function submitAnalysis(env,owner,input){
   if(previous){if(previous.kind!=='analysis')throw new ApiError(409,'duplicate_request','这个请求标识已被其他任务使用。');return {task:publicTask(previous),reused:true};}
   if(typeof env.waitUntil!=='function')throw new ApiError(503,'tasks_unavailable','后台任务服务尚未就绪。');
   const config=await factoryConfig(env);if(!analysisEfforts(config.model).includes(config.effort))throw new ApiError(503,'invalid_factory_config','反推配置不可用，请联系管理员。');
-  const release=await reserveTask(env.BUCKET,owner,input.requestId,{kind:'analysis'}),started=Date.now();
+  // 先同步原有任务，避免锁到期但模型仍在执行时创建第二次付费请求。
+  const listing=await analysisTasks(env,owner);
+  if(listing.tasks.some(task=>task.kind==='analysis'&&isActiveTask(task)))throw new ApiError(429,'analysis_busy','已有一个图片反推正在执行，请完成或取消后再提交。');
+  const release=await reserveTask(env.BUCKET,owner,input.requestId,{kind:'analysis',lifetime:ANALYSIS_LIFETIME}),started=Date.now();
   const {bytes,...metadata}=source;
-  const task={id:input.requestId,kind:'analysis',state:'queued',started,expires:started+TASK_LIFETIME,model:config.model,effort:config.effort,count:0,notes:{goal:input.goal?.trim()||'',constraints:input.constraints?.trim()||''},prompt:input.goal?.trim()||'从原图反推提示词',source:metadata};
+  const task={id:input.requestId,kind:'analysis',analysisMode:'background',leaseToken:release.token,state:'queued',started,expires:started+TASK_LIFETIME,model:config.model,effort:config.effort,count:0,notes:{goal:input.goal?.trim()||'',constraints:input.constraints?.trim()||''},prompt:input.goal?.trim()||'从原图反推提示词',source:metadata};
   try{
     await env.BUCKET.put(`analysis-images/${owner}/${task.id}`,bytes,{httpMetadata:{contentType:source.mime}});
     if(!await writeTask(env.BUCKET,owner,task,{onlyIf:{etagDoesNotMatch:'*'},requireFeed:true}))throw new ApiError(409,'duplicate_request','这个分析任务已提交。');
@@ -95,33 +103,114 @@ export async function submitAnalysis(env,owner,input){
     if(error.code!=='duplicate_request')await writeTask(env.BUCKET,owner,{...task,state:'failed',completed:Date.now(),message:'分析尚未开始，未调用模型。请稍后重试。'}).catch(()=>{});
     await release().catch(()=>{});throw error;
   }
-  env.waitUntil(executeAnalysis(env,owner,input,task,release).catch(()=>{}));
+  env.waitUntil(executeAnalysis(env,owner,input,task).catch(()=>{}));
   return {task:publicTask(task),reused:false};
 }
-async function executeAnalysis(env,owner,input,task,release){
+function terminalResult(task,data){
+  const base={...task,completed:Date.now(),syncMessage:'',responseStatus:data.status,nextPollAt:0,cleanupPending:Boolean(task.responseId)};
   try{
-    task.state='running';await writeTask(env.BUCKET,owner,task);
-    const data=await openai(env,'/responses',{model:task.model,reasoning:{effort:task.effort},instructions:FACTORY_INSTRUCTIONS,input:[{role:'user',content:[{type:'input_text',text:`原图尺寸：${task.source.width}×${task.source.height}。\n用户补充用途：${input.goal?.trim()||'未指定，请依据画面合理推测并标注'}\n用户补充约束：${input.constraints?.trim()||'未指定，请总结必须保留和应避免的内容'}`},{type:'input_image',image_url:input.image,detail:'high'}]}],text:{format:{type:'json_schema',name:'image_prompt_analysis',strict:true,schema:ANALYSIS_SCHEMA}},max_output_tokens:32768,store:false,safety_identifier:owner});
-    const costUsd=analysisCost(task.model,data.usage);
-    await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:'2026-11-06'}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
     const content=(data.output||[]).flatMap(item=>item.type==='message'?item.content||[]:[]);
+    if(data.status==='cancelled')throw new ApiError(400,'analysis_cancelled',task.cancelReason==='deadline'?'反推超过一小时，已停止后台任务。':'已停止这次反推。');
     if(content.some(item=>item.type==='refusal'))throw new ApiError(400,'analysis_refused','这张图片暂时无法分析，请更换图片或调整补充要求。');
-    if(data.status!=='completed')throw new ApiError(502,'analysis_incomplete','分析未输出完整结果，请调整图片或联系管理员降低反推思考强度。');
+    if(data.status==='incomplete')throw new ApiError(502,'analysis_incomplete','分析达到输出限制，未形成完整结果，请调整要求或降低反推思考强度。');
+    if(data.status!=='completed')throw new ApiError(502,'analysis_failed','OpenAI 后台分析未能完成，请稍后再试。');
     let parsed;try{parsed=JSON.parse(content.filter(item=>item.type==='output_text').map(item=>item.text).join(''));}catch{throw new ApiError(502,'invalid_analysis','未能读取图片分析结果，请重新分析。');}
     const analysis=validateAnalysis(parsed);
-    await writeTask(env.BUCKET,owner,{...task,prompt:analysis.title,state:'done',completed:Date.now(),result:{analysis,costUsd,analysisId:task.id}});
-  }catch(error){await writeTask(env.BUCKET,owner,{...task,state:'failed',completed:Date.now(),code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能完成，请稍后再试。'}).catch(()=>{});}
-  finally{await release().catch(()=>{});}
+    return {...base,prompt:analysis.title,state:'done',result:{analysis,costUsd:analysisCost(task.model,data.usage),analysisId:task.id}};
+  }catch(error){return {...base,state:'failed',code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能完成，请稍后再试。'};}
 }
-export async function factoryOverview(env,owner){const [config,listing]=await Promise.all([factoryConfig(env),listTasks(env.BUCKET,owner)]);return {config:{model:config.model,effort:config.effort},tasks:listing.tasks.filter(task=>task.kind==='analysis')};}
+async function cleanupResponse(env,owner,task){
+  await releaseAnalysisTask(env.BUCKET,owner,task).catch(()=>{});
+  if(!task.cleanupPending||!task.responseId)return task;
+  try{
+    await openai(env,'/responses/'+task.responseId,undefined,'DELETE');
+    const updated={...task,cleanupPending:false};await writeTask(env.BUCKET,owner,updated);return updated;
+  }catch{return task;}
+}
+async function saveTerminal(env,owner,task,data){
+  const costUsd=analysisCost(task.model,data.usage);
+  const saved=await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:'2026-11-06'}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
+  if(!saved&&!await env.BUCKET.get(`usage/${owner}/${task.id}.json`))throw new Error('分析用量尚未保存。');
+  const completed=terminalResult(task,data);await writeTask(env.BUCKET,owner,completed);
+  return cleanupResponse(env,owner,completed);
+}
+async function executeAnalysis(env,owner,input,task){
+  try{
+    task.state='running';await writeTask(env.BUCKET,owner,task);
+    const data=await openai(env,'/responses',{model:task.model,reasoning:{effort:task.effort},instructions:FACTORY_INSTRUCTIONS,input:[{role:'user',content:[{type:'input_text',text:`原图尺寸：${task.source.width}×${task.source.height}。\n用户补充用途：${input.goal?.trim()||'未指定，请依据画面合理推测并标注'}\n用户补充约束：${input.constraints?.trim()||'未指定，请总结必须保留和应避免的内容'}`},{type:'input_image',image_url:input.image,detail:'high'}]}],text:{format:{type:'json_schema',name:'image_prompt_analysis',strict:true,schema:ANALYSIS_SCHEMA}},max_output_tokens:32768,background:true,store:true,safety_identifier:owner});
+    if(data.id&&RESPONSE_ID.test(data.id))task.responseId=data.id;
+    task.expires=task.started+ANALYSIS_LIFETIME;
+    if(['queued','in_progress'].includes(data.status)){
+      if(!task.responseId)throw new ApiError(502,'invalid_background_response','分析服务没有返回后台任务编号，请联系管理员。');
+      task.state=data.status==='queued'?'queued':'running';task.responseStatus=data.status;task.nextPollAt=Date.now()+5000;
+      await writeTask(env.BUCKET,owner,task);return;
+    }
+    await saveTerminal(env,owner,task,data);
+  }catch(error){
+    // 已取得任务编号时只恢复查询，不再次创建请求，也不把同步异常当成模型失败。
+    if(task.responseId){await writeTask(env.BUCKET,owner,{...task,state:'running',syncMessage:'后台任务已提交，结果保存暂未完成，稍后将继续同步。',nextPollAt:Date.now()+10000}).catch(()=>{});return;}
+    await writeTask(env.BUCKET,owner,{...task,state:'failed',completed:Date.now(),code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能提交，请稍后再试。'}).catch(()=>{});
+    await releaseAnalysisTask(env.BUCKET,owner,task).catch(()=>{});
+  }
+}
+async function syncLease(bucket,owner,id){
+  const key=`locks/analysis-sync-${owner}-${id}.json`,file=await bucket.get(key),value=file&&await file.json();
+  if(value?.expires>Date.now())return null;
+  const token=crypto.randomUUID(),saved=await bucket.put(key,JSON.stringify({token,expires:Date.now()+60000}),{onlyIf:file?{etagMatches:file.etag}:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
+  if(!saved)return null;
+  return async()=>{const current=await bucket.get(key);if(current&&(await current.json()).token===token)await bucket.put(key,JSON.stringify({token,expires:0}),{onlyIf:{etagMatches:current.etag},httpMetadata:{contentType:'application/json'}});};
+}
+export async function synchronizeAnalysis(env,owner,id,{cancel=false}={}){
+  let task=await readTask(env.BUCKET,owner,id);
+  if(!task||task.kind!=='analysis')throw new ApiError(404,'not_found','分析结果不存在或你没有访问权限。');
+  if(task.analysisMode!=='background')return task;
+  if(!isActiveTask(task)&&!task.cleanupPending)return task;
+  if(!cancel&&isActiveTask(task)&&task.nextPollAt>Date.now())return task;
+  const release=await syncLease(env.BUCKET,owner,id);if(!release){if(cancel)throw new ApiError(409,'analysis_sync_busy','结果正在同步，请稍后再停止任务。');return task;}
+  try{
+    task=await readTask(env.BUCKET,owner,id);
+    if(!isActiveTask(task))return await cleanupResponse(env,owner,task);
+    if(!task.responseId){
+      if(task.expires>Date.now()){if(cancel)throw new ApiError(409,'analysis_submitting','任务正在提交，请取得后台任务编号后再停止。');return task;}
+      task={...task,state:'failed',completed:Date.now(),code:'analysis_submit_interrupted',message:'任务提交已中断，未取得可恢复的后台任务编号。请确认用量后再重新提交。'};
+      await writeTask(env.BUCKET,owner,task);await releaseAnalysisTask(env.BUCKET,owner,task);return task;
+    }
+    try{
+      let data=await openai(env,'/responses/'+task.responseId);
+      if(['queued','in_progress'].includes(data.status)&&(cancel||Date.now()>=task.expires)&&!task.cancelRequested){
+        task={...task,cancelRequested:true,cancelReason:cancel?'user':'deadline'};
+        data=await openai(env,'/responses/'+task.responseId+'/cancel',{},'POST');
+      }
+      if(['queued','in_progress'].includes(data.status)){
+        task={...task,state:data.status==='queued'?'queued':'running',responseStatus:data.status,syncMessage:task.cancelRequested?'正在停止后台任务…':'',nextPollAt:Date.now()+5000};
+        await writeTask(env.BUCKET,owner,task);return task;
+      }
+      return await saveTerminal(env,owner,task,data);
+    }catch(error){
+      task={...task,cancelRequested:false,syncCode:error.code||'analysis_sync_unavailable',syncMessage:cancel?'停止请求暂未确认，任务仍在后台执行，请稍后再试。':'后台任务仍在执行或等待同步，请稍后刷新；无需重新提交。',nextPollAt:Date.now()+10000};
+      await writeTask(env.BUCKET,owner,task);return task;
+    }
+  }finally{await release().catch(()=>{});}
+}
+export async function analysisTasks(env,owner){
+  const listing=await listTasks(env.BUCKET,owner);
+  const pending=listing.tasks.filter(task=>task.kind==='analysis'&&(isActiveTask(task)||task.cleanupPending));
+  if(!pending.length)return listing;
+  await Promise.all(pending.map(task=>synchronizeAnalysis(env,owner,task.id)));
+  return listTasks(env.BUCKET,owner);
+}
+export async function factoryOverview(env,owner){const [config,listing]=await Promise.all([factoryConfig(env),analysisTasks(env,owner)]);return {config:{model:config.model,effort:config.effort},tasks:listing.tasks.filter(task=>task.kind==='analysis')};}
 export async function getAnalysis(env,owner,id){
   if(!ID.test(id))throw new ApiError(404,'not_found','分析结果不存在。');
-  let task=await readTask(env.BUCKET,owner,id);if(!task||task.kind!=='analysis')throw new ApiError(404,'not_found','分析结果不存在或你没有访问权限。');
-  if(['queued','running'].includes(task.state)&&task.expires<=Date.now()){await listTasks(env.BUCKET,owner);task=await readTask(env.BUCKET,owner,id);}
+  let task=await synchronizeAnalysis(env,owner,id);
+  if(task.analysisMode!=='background'&&isActiveTask(task)&&task.expires<=Date.now()){await listTasks(env.BUCKET,owner);task=await readTask(env.BUCKET,owner,id);}
   return {...publicTask(task),source:{...task.source,image:`/api/prompt-factory/assets/${id}`},analysis:task.result?.analysis?{...task.result.analysis,prompt:analysisPrompt(task.result.analysis),promptFormat:'structured-v2'}:null,notes:task.notes||{},costUsd:task.result?.costUsd??null,effort:task.effort};
 }
+export async function cancelAnalysis(env,owner,id){await synchronizeAnalysis(env,owner,id,{cancel:true});return getAnalysis(env,owner,id);}
 export async function analysisAsset(env,owner,id){
-  const result=await getAnalysis(env,owner,id);const file=await env.BUCKET.get(`analysis-images/${owner}/${id}`);
+  if(!ID.test(id))throw new ApiError(404,'not_found','原图不存在。');
+  const task=await readTask(env.BUCKET,owner,id);if(!task||task.kind!=='analysis')throw new ApiError(404,'not_found','原图不存在。');
+  const file=await env.BUCKET.get(`analysis-images/${owner}/${id}`);
   if(!file)throw new ApiError(404,'not_found','原图不存在。');
-  return new Response(file.body,{headers:{'Content-Type':result.source.mime,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
+  return new Response(file.body,{headers:{'Content-Type':task.source.mime,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
 }

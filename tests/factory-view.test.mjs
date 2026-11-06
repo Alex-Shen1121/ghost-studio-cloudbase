@@ -28,3 +28,10 @@ test('复制与带入使用同一份完整分章内容，手动修改后仍保�
     const edited=copied+'\n\n- 用户补充：优先保留「雲」字形。';factory.input({dataset:{factoryField:'prompt'},value:edited});await factory.action('factory-copy',{});await factory.action('factory-use',{});assert.equal(copied,edited);assert.equal(handoff.prompt,edited);
   }finally{factory.reset();dom.window.close();}
 });
+
+test('反推页面显示后台同步状态，并可停止当前任务',async()=>{
+  const dom=new JSDOM('<div id="root"></div>'),calls=[];let notified;
+  const pending={...factoryFixture,state:'running',analysis:null,analysisId:null,canCancel:true,notice:'后台状态暂时无法同步'};
+  const factory=createPromptFactory({request:async(path,options)=>{calls.push({path,options});return options?{...pending,state:'failed',canCancel:false,error:'已停止这次反推。'}:pending;},esc:value=>String(value??''),icon:()=>'',toast:()=>{},document:dom.window.document,rerender:()=>{},prepareImage:async()=>{},sourceData:async()=>'',getModels:()=>[modelCapabilities('gpt-image-2.6-flare')],getSelectedModel:()=>'',getTasks:()=>({activeCount:0,analysisActiveCount:1}),onTask:task=>notified=task,onHandoff:()=>{}});
+  try{await factory.open(pending.id);assert.match(factory.html(),/停止反推/);assert.match(factory.html(),/后台状态暂时无法同步/);await factory.action('factory-cancel',{});assert.equal(calls[1].path,'prompt-factory/'+pending.id+'/cancel');assert.equal(calls[1].options.method,'POST');assert.equal(notified.state,'failed');assert.match(factory.html(),/已停止这次反推/);}finally{factory.reset();dom.window.close();}
+});

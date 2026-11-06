@@ -10,7 +10,7 @@ import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { accountHistory, accountImage } from './account-history.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
-import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset } from './prompt-factory.mjs';
+import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset, analysisTasks, cancelAnalysis } from './prompt-factory.mjs';
 import { gifInfo } from './gif.mjs';
 import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 export { ApiError } from './errors.mjs';
@@ -308,6 +308,8 @@ export async function handleApi(request, env) {
     if (url.pathname === '/api/prompt-factory' && request.method === 'POST') { const result = await submitAnalysis(env, owner, await bodyJSON(request)); return json({ task: result.task }, result.reused ? 200 : 202); }
     const factoryAsset = /^\/api\/prompt-factory\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (factoryAsset && request.method === 'GET') return await analysisAsset(env, owner, factoryAsset[1]);
+    const factoryCancel = /^\/api\/prompt-factory\/([a-zA-Z0-9_-]{12,80})\/cancel$/.exec(url.pathname);
+    if (factoryCancel && request.method === 'POST') return json(await cancelAnalysis(env, owner, factoryCancel[1]));
     const factoryResult = /^\/api\/prompt-factory\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (factoryResult && request.method === 'GET') return json(await getAnalysis(env, owner, factoryResult[1]));
     if (url.pathname === '/api/config' || url.pathname === '/api/images' || (url.pathname === '/api/tasks' && request.method === 'POST')) {
@@ -319,7 +321,7 @@ export async function handleApi(request, env) {
       const models = await availableModels(env, url.searchParams.get('refresh') === '1');
       return json({ enabled: true, role: session.role, user: publicAccount(session.user), models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
     }
-    if (url.pathname === '/api/tasks' && request.method === 'GET') return json(await listTasks(env.BUCKET, owner));
+    if (url.pathname === '/api/tasks' && request.method === 'GET') return json(await analysisTasks(env, owner));
     if (url.pathname === '/api/tasks' && request.method === 'POST') return await generate(request, env, owner, true);
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {

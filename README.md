@@ -37,13 +37,17 @@
 
 完整提示词在反推、工作台、保存与复用流程中最多支持 32000 字符，与官方 [生图](https://developers.openai.com/api/reference/resources/images/methods/generate) 和 [编辑](https://developers.openai.com/api/reference/resources/images/methods/edit) 接口一致；超长时明确拒绝，不截断内容。
 
+反推使用 OpenAI Responses 后台模式，创建一次任务后保存响应编号，状态查询采用短请求；Astra / max 等长推理不再受单次函数 300 秒时限影响。刷新或退出再登录后，网站查询同一个任务，不重新创建付费分析。临时连接错误保留执行状态，可在任务中心或反推页停止任务；同步时如果发现任务超过一小时仍在执行，会请求取消。只有后台明确完成、失败或取消才结算状态。
+
+后台响应使用 `store: true` 以支持关页后恢复，受 [OpenAI 数据保留规则](https://developers.openai.com/api/docs/guides/your-data) 约束；网站成功保存结果和用量后请求删除上游响应。网页关闭期间由 OpenAI 继续执行，结果在重新访问时同步至本站；长期未重新访问的响应可能随上游保留期限到期。旧版已超时且没有响应编号的任务不能自动恢复。参考 [OpenAI 后台模式](https://developers.openai.com/api/docs/guides/background)。
+
 反推是视觉重建建议，不能恢复不可见的原始提示词或原始生成参数。分析采用官方 Responses API 的图像输入和严格结构化输出，思考强度不会混入生图参数；分析用量计入共享预算，但生成图片张数保持为零。模型目录和思考强度以已核对的 GPT-6 Luna、GPT-6 Sol、GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra 及其日期版本为范围，再与当前密钥的可用模型取交集。参考 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)、[图像输入](https://developers.openai.com/api/docs/guides/images-vision)。
 
 打开网站，选择「注册账户」，填写用户名、密码和邀请码；以后使用用户名与密码登录。进入后选择模型并填写描述。图片编辑可以从作品进入，也可以上传图片。参考图支持 PNG、JPEG、WebP，最多 16 张、每张原文件不超过 8 MB；多图共用请求容量，大图自动缩放、压缩。第 1 张是编辑主图，其他图用于参考；涂选只作用于第 1 张，点击缩略图可更换首图。
 
 选择 GPT Image 2.6 后，可在模型下方切换「GIF 动图」，帧数和速度在参数中设置。GIF 以原始动图保存、预览、分享和下载，记录实际尺寸、帧数、总时长及文件大小；GIF 不使用涂选蒙版，上传参考图仍需静态图片。动图生成还取决于当前 API Key 的 GIF 预览权限；格式不被接受时会明确显示错误。GIF 费用以实际返回用量为准，静态图片价格估算不套用于动图。
 
-提交任务后无需保持当前页面打开，可继续修改下一组提示词。任务通过 Vercel `waitUntil` 执行，函数上限为 300 秒；超时或部署中断会标记未完成，不自动重试付费请求。任务中心显示最近 50 项任务，过期状态在读取时核对；作品仍完整保留在作品库。批量下载采用 ZIP，单批原图总计最多 200 MB。
+提交任务后无需保持当前页面打开，可继续修改下一组提示词。图片生成任务通过 Vercel `waitUntil` 执行，函数上限为 300 秒；超时或部署中断会标记未完成，不自动重试付费请求。任务中心显示最近 50 项任务，过期状态在读取时核对；作品仍完整保留在作品库。批量下载采用 ZIP，单批原图总计最多 200 MB。
 
 图片和元数据保存在 Vercel 私有 Blob 存储。密码使用随机盐和 scrypt 哈希，会话使用随机令牌与 HttpOnly Cookie。作品属于账户，支持跨设备登录；升级时会验证旧版浏览器空间凭据，并将原有作品关联给首次认领的账户。其他普通账户无法访问未分享的作品；超级管理员可通过账户管理查看生成历史。已删除原图不恢复，仅展示系统已经保留的历史信息。
 
