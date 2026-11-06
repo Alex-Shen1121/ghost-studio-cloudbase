@@ -164,7 +164,9 @@ test('仅带入工作台不会自动扣费，可选择同时带入原图作为�
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const record=structuredClone(factoryFixture);
   const {w,calls}=setup(t,{handler:async path=>path==='/api/prompt-factory'?Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[record]}):path==='/api/prompt-factory/'+record.id?Response.json(record):null});
   await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
+  const navigation=[];w.addEventListener('studio:navigate',()=>navigation.push(w.location.hash));
   w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();await until(()=>w.document.querySelector('.workspace'));
+  assert.deepEqual(navigation,['#create']);
   assert.equal(w.document.querySelector('#prompt').value,record.analysis.prompt);assert.equal(w.document.querySelectorAll('.reference-item').length,1);
   assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
 });

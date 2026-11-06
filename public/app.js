@@ -507,5 +507,6 @@ async function useFactoryPrompt(value){
   if(plan.ratio==='custom'){customWidth=plan.width;customHeight=plan.height;}else lastRatio=plan.ratio;
   if(value.useReference)setEditSource({title:value.source.name,image:value.source.image,mime:value.source.mime,fileBytes:value.source.fileBytes,size:`${value.source.width}x${value.source.height}`,ratio:value.source.width+':'+value.source.height,live:false});
   previewSource=false;route='create';history.replaceState(null,'','#create');renderWorkspace();window.scrollTo(0,0);
+  window.dispatchEvent(new Event('studio:navigate'));
   if(value.generateNow)await generate();else toast('提示词与生图参数已带入工作台。');
 }

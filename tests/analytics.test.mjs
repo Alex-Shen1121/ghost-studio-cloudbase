@@ -11,9 +11,9 @@ function setup(t, url) {
   w.pageview = view => views.push(JSON.parse(JSON.stringify(view)));
   w.eval(source);
   t.after(() => w.close());
-  return { injections, views, navigate(hash) {
+  return { injections, views, navigate(hash, event = 'hashchange') {
     w.history.replaceState(null, '', hash);
-    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    w.dispatchEvent(new w.Event(event));
   } };
 }
 
@@ -22,6 +22,13 @@ test('统计初次访问和哈希导航，同页不重复上报，返回页面�
   navigate('#create'); navigate('#library'); navigate('#library'); navigate('#create');
   assert.deepEqual(injections, [{ disableAutoTrack: true }]);
   assert.deepEqual(views, ['create', 'library', 'create'].map(route => ({ route: '/' + route, path: '/' + route })));
+});
+
+test('提示词工厂用 replaceState 返回工作台时也记录页面', t => {
+  const { views, navigate } = setup(t, 'https://studio.test/#factory');
+  navigate('#create', 'studio:navigate');
+  navigate('#create');
+  assert.deepEqual(views, ['factory', 'create'].map(route => ({ route: '/' + route, path: '/' + route })));
 });
 
 test('只上报白名单页面，不携带查询参数或未知哈希中的用户输入', t => {

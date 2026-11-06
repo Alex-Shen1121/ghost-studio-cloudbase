@@ -14,4 +14,6 @@ if (location.protocol === 'https:' && !['localhost', '127.0.0.1', '[::1]'].inclu
   }
   trackPage();
   window.addEventListener('hashchange', trackPage);
+  // replaceState does not emit hashchange when the factory returns to the workspace.
+  window.addEventListener('studio:navigate', trackPage);
 }
