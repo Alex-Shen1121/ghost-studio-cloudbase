@@ -13,7 +13,7 @@ test('上传原图后提交分析结构与补充要求，完成后可带入；�
   try{
     await factory.files([{name:'我的原图.jpg'}]);factory.input({dataset:{factoryField:'goal'},value:'产品封面'});await factory.action('factory-analyze',{});
     const input=JSON.parse(calls[0].options.body);assert.equal(input.goal,'产品封面');assert.equal(input.image,'data:image/jpeg;base64,TEST');assert.equal(input.model,undefined);assert.equal(input.effort,undefined);
-    active=0;await factory.finished([factoryFixture]);assert.match(factory.html(),/完整提示词/);assert.match(factory.html(),/画面拆解/);await factory.action('factory-use',{});assert.equal(handoff.generateNow,false);assert.equal(handoff.prompt,factoryFixture.analysis.prompt);
+    active=0;await factory.finished([factoryFixture]);assert.match(factory.html(),/完整提示词/);assert.match(factory.html(),/画面拆解/);await factory.action('factory-use',{});assert.equal(handoff.prompt,factoryFixture.analysis.prompt);
     factory.reset();assert.doesNotMatch(factory.html(),/建筑参考示例.jpg|布局示例 · 海风/);
   }finally{factory.reset();dom.window.close();}
 });
@@ -25,7 +25,7 @@ test('复制与带入使用同一份完整分章内容，手动修改后仍保�
   try{
     await factory.open(record.id);await factory.action('factory-copy',{});assert.equal(copied,analysisPrompt(record.analysis));assert.ok(copied.length>2000);
     await factory.action('factory-use',{});assert.equal(handoff.prompt,copied);assert.match(factory.html(),/maxlength="32000"/);
-    const edited=copied+'\n\n- 用户补充：优先保留「雲」字形。';factory.input({dataset:{factoryField:'prompt'},value:edited});await factory.action('factory-copy',{});await factory.action('factory-use',{});assert.equal(copied,edited);assert.equal(handoff.prompt,edited);
+    const edited='  \n'+copied+'\n\n- 用户补充：优先保留「雲」字形。\n  ';factory.input({dataset:{factoryField:'prompt'},value:edited});await factory.action('factory-copy',{});await factory.action('factory-use',{});assert.equal(copied,edited);assert.equal(handoff.prompt,edited);
   }finally{factory.reset();dom.window.close();}
 });
 

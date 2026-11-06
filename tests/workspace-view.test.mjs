@@ -143,7 +143,7 @@ test('最新任务完成时展示其结果，即使较早提交的任务仍在�
   assert.equal(app.taskCenter.snapshot().activeCount,1);
 });
 
-test('反推结果一键带入并生成，携带原图画幅与建议参数且不混入反推强度',async t=>{
+for(const position of [0,1])test(`反推结果${position===0?'顶部':'底部'}入口只带入，编辑后手动生成使用当前提示词与建议参数`,async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
   const record={...factoryFixture,source:{...factoryFixture.source,width:800,height:1000},analysis:{...factoryFixture.analysis,recommendations:{quality:'high',complexity:'medium',resolution:'high'}}};
   const {w,calls}=setup(t,{handler:async(path,init)=>{
@@ -153,22 +153,38 @@ test('反推结果一键带入并生成，携带原图画幅与建议参数且�
   }});
   await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
   assert.equal(w.document.querySelectorAll('.factory-analysis details').length,7);
-  const text=w.document.querySelector('#factory-prompt');text.value='用户调整后的完整提示词\n\n'+record.analysis.prompt+'\n'+('保留发丝、皮肤和文案细节。'.repeat(200));const editedPrompt=text.value;assert.ok(editedPrompt.length>2000);text.dispatchEvent(new w.Event('input',{bubbles:true}));
-  w.document.querySelector('[data-action=factory-generate]').click();await until(()=>calls.some(row=>row.path==='/api/tasks'&&row.init.method==='POST'));await until(()=>!w.document.querySelector('.generate-btn').textContent.includes('正在提交'));
+  const text=w.document.querySelector('#factory-prompt');text.value='\n  用户调整后的完整提示词\n\n'+record.analysis.prompt+'\n'+('保留发丝、皮肤和文案细节。'.repeat(200))+'\n  ';const editedPrompt=text.value;assert.ok(editedPrompt.length>2000);text.dispatchEvent(new w.Event('input',{bubbles:true}));
+  w.testApp.render();assert.equal(w.document.querySelector('#factory-prompt').value,editedPrompt);
+  const buttons=w.document.querySelectorAll('[data-action=factory-use]');assert.equal(buttons.length,2);
+  for(const button of buttons){assert.equal(button.textContent.trim(),'带入提示词');assert.equal(button.disabled,false);}
+  buttons[position].click();await until(()=>w.document.querySelector('.workspace'));await tick();
+  assert.equal(w.location.hash,'#create');assert.equal(w.document.querySelector('#prompt').maxLength,32000);assert.equal(w.document.querySelector('#prompt').value,editedPrompt);assert.equal(w.document.querySelector('#prompt').disabled,false);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);assert.equal(w.testApp.taskCenter.snapshot().activeCount,0);assert.equal(w.document.querySelector('.generate-btn').disabled,false);assert.doesNotMatch(w.document.querySelector('.generate-btn').textContent,/正在提交|生成中/);
+  const input=w.document.querySelector('#prompt'),finalPrompt='工作台修改后的提示词\n\n'+editedPrompt.trim();input.value=finalPrompt;input.dispatchEvent(new w.Event('input',{bubbles:true}));
+  w.document.querySelector('.generate-btn').click();await until(()=>calls.some(row=>row.path==='/api/tasks'&&row.init.method==='POST'));await until(()=>!w.document.querySelector('.generate-btn').textContent.includes('正在提交'));
   const payload=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
-  assert.equal(w.location.hash,'#create');assert.equal(payload.prompt,editedPrompt);assert.equal(w.document.querySelector('#prompt').maxLength,32000);assert.equal(w.document.querySelector('#prompt').value,editedPrompt);assert.equal(payload.model,'gpt-image-2.6-flare');assert.equal(payload.ratio,'4:5');assert.equal(payload.size,'1600x2000');
+  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,1);assert.equal(payload.prompt,finalPrompt);assert.equal(payload.model,'gpt-image-2.6-flare');assert.equal(payload.ratio,'4:5');assert.equal(payload.size,'1600x2000');
   assert.equal(payload.complexity,'medium');assert.equal(payload.quality,'high');assert.equal(payload.count,1);assert.equal(payload.outputFormat,'jpeg');assert.equal(payload.images,undefined);
 });
 
-test('仅带入工作台不会自动扣费，可选择同时带入原图作为参考',async t=>{
+test('生图任务满额仍可带入提示词与可选原图，前进后退及重新初始化不会自动提交',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');const record=structuredClone(factoryFixture);
-  const {w,calls}=setup(t,{handler:async path=>path==='/api/prompt-factory'?Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[record]}):path==='/api/prompt-factory/'+record.id?Response.json(record):null});
+  const rows=Array.from({length:3},(_,i)=>({id:'existing-task-'+i,kind:'image',state:'running',count:1,workIds:[],started:Date.now()}));
+  const {w,calls,app}=setup(t,{handler:async path=>path==='/api/prompt-factory'?Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[record]}):path==='/api/prompt-factory/'+record.id?Response.json(record):path==='/api/tasks'?Response.json({tasks:rows}):null});
   await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
   const navigation=[];w.addEventListener('studio:navigate',()=>navigation.push(w.location.hash));
+  await app.taskCenter.refresh();assert.equal(app.taskCenter.snapshot().activeCount,3);
+  assert.ok([...w.document.querySelectorAll('[data-action=factory-use]')].every(button=>!button.disabled));
   w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();await until(()=>w.document.querySelector('.workspace'));
   assert.deepEqual(navigation,['#create']);
   assert.equal(w.document.querySelector('#prompt').value,record.analysis.prompt);assert.equal(w.document.querySelectorAll('.reference-item').length,1);
-  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
+  assert.equal(w.document.querySelector('.generate-btn').disabled,true);assert.equal(w.document.querySelector('#prompt').disabled,false);
+  w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));
+  w.history.back();await until(()=>w.location.hash==='#create'&&w.document.querySelector('.workspace'));
+  w.history.forward();await until(()=>w.location.hash==='#library'&&w.document.querySelector('.gallery-grid'));
+  w.history.back();await until(()=>w.location.hash==='#create'&&w.document.querySelector('.workspace'));
+  await app.initialize();assert.equal(app.taskCenter.snapshot().activeCount,3);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
 });
 
 test('优化只替换文字，精确撤销；三个模式与全部参数、参考图保持不变',async t=>{
