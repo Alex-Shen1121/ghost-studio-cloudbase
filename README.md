@@ -160,3 +160,15 @@ npx vercel deploy --prod --scope alex-shency
 ## 验证与素材
 
 `验收记录.md` 记录上线验证范围；`功能调研.md` 记录产品取舍；`设计说明.md` 记录视觉与适配；`素材说明.md` 记录示例图片来源。两张公开示例图片明确标为示例，不会混入私人作品库。
+
+## AI 提示词优化
+
+创作页提示词右侧的「AI 优化」支持文字生图、图片编辑及 GIF：填写可选要求，点击开始后预览、编辑候选，再主动应用。应用仅更新文本，支持精确撤销；手动编辑后撤销失效。补充要求变更需重新优化；关闭、取消、失败和迟到响应不会覆盖原文。原文或模式改变后必须重新打开。
+
+超级管理员通过 `#admin-optimizer` 配置优化模型和思考强度；默认 `gpt-6.1-sol / xhigh`，独立保存于 `settings/prompt-optimizer.json`，复用 API 设置的密钥。模型取已有目录与当前密钥可用型号的交集，配置保存使用版本与原子条件写入校验。提示词工厂默认值保持 `gpt-6-luna / max`。
+
+接口：`POST /api/prompt-optimizer`（登录用户，prompt、requirements、mode、outputFormat）；`GET/PUT /api/admin/prompt-optimizer`（超级管理员，model、effort、revision）。原文和候选最多 32,000 字符，补充要求最多 2,000；不截断输入，拒绝不完整、空白、超限及异常输出。请求最长 240 秒，不自动重试；同一账户一次只允许一个在途优化。关闭和取消会中止浏览器等待并尽力中止上游连接，不能保证上游已经开始的计算不产生费用；暂未释放时会明确提示稍后重试。成功取得的用量记录计入共享预算，图像计数为零。
+
+本地布局（模拟候选）使用 `node scripts/design-preview.mjs --admin --references --optimizer`。真实模型验收独立于常规测试，需要在服务端安全注入 `OPENAI_API_KEY` 后运行 `OPTIMIZER_SMOKE=1 node scripts/optimizer-smoke.mjs`；该脚本调用实际服务验证有/无补充及分章长文，配置和用量仅写入内存，不修改生产数据。
+
+模型边界核对于 2026-11-07，依据 [OpenAI GPT-6.1 Sol 文档](https://developers.openai.com/api/docs/models/gpt-6.1-sol)及同目录其余模型页；后端使用保守字节上界预留完整输出空间，能力未知的型号不能使用。
