@@ -1,5 +1,5 @@
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
-import { ApiError } from './errors.mjs';
+import { ApiError, safeErrorDetails } from './errors.mjs';
 import { changeInvites, inviteOverview } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
 import { modelCapabilities, sizeError, ratioOf, dimensions, countError } from '../public/image-options.mjs';
@@ -206,6 +206,7 @@ async function generate(request, env, owner, background = false) {
 
 async function executeGeneration(env, owner, input, payload, task, release) {
   const startedAt = task.started, works = [];
+  let stage = 'generate';
   try {
     task.state = 'running';
     await writeTask(env.BUCKET, owner, task);
@@ -213,24 +214,29 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     if (!Array.isArray(data.data) || !data.data.length) throw new ApiError(502, 'empty_output', '模型没有返回图片，请调整描述后再试。');
     await recordUsage(env, owner, input.requestId, input.model, data.usage || null, data.data.length, startedAt);
     task.state = 'saving';
+    stage = 'save_task';
     await writeTask(env.BUCKET, owner, task);
     const batchTime = Date.now();
     for (const [index, result] of data.data.slice(0, input.count).entries()) {
+      stage = 'decode';
       const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
       const id = crypto.randomUUID();
       const timestamp = batchTime;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
       const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
+      stage = 'upload';
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+      stage = 'save_work';
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);
     }
     const result = { works, usage: data.usage || null, model: input.model };
+    stage = 'complete_task';
     await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed: Date.now() });
     return result;
   } catch (error) {
     const saving = task.state === 'saving';
-    if (saving) console.error('图片结果保存失败', { taskId: task.id, status: Number(error.status) || null, code: /^[A-Za-z0-9_]{1,64}$/.test(error.code || '') ? error.code : null });
+    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, elapsedMs: Date.now() - startedAt, ...safeErrorDetails(error) });
     await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || (saving ? 'image_save_failed' : 'internal_error'), message: error instanceof ApiError ? error.message : saving ? '模型已返回结果，但图片保存失败。请先检查我的作品，避免重复生成。' : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
   } finally { await release().catch(() => {}); }

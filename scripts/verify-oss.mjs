@@ -8,13 +8,20 @@ const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQ
 const key = 'images/_connection/' + crypto.randomUUID();
 const large = process.argv.includes('--large'), source = large ? await readFile(new URL('../public/assets/architecture.jpg', import.meta.url)) : pixel;
 const bytes = large ? Buffer.concat(Array.from({ length: Math.ceil(1024 * 1024 / source.length) }, () => source)) : source, mime = large ? 'image/jpeg' : 'image/png';
-let attempted = false, stage = '读取配置', storage;
+let attempted = false, interrupted = false, stage = '读取配置', storage;
 try {
   const config = ossConfig();
   const client = new OSS(config);
-  for (const method of ['getBucketACL', 'put', 'head', 'getStream', 'deleteMulti']) {
+  for (const method of ['getBucketACL', 'put', 'multipartUpload', 'initMultipartUpload', 'completeMultipartUpload', 'abortMultipartUpload', 'head', 'getStream', 'deleteMulti']) {
     const original = client[method].bind(client);
     client[method] = async (...args) => {
+      if (method === 'multipartUpload' && process.argv.includes('--interrupt')) {
+        const options = args[2], progress = options.progress;
+        options.progress = async (...values) => {
+          await progress?.(...values);
+          if (!interrupted && values[1]?.doneParts.length) { interrupted = true; console.log('OSS 验证：首块完成后注入一次中断，检查后续续传。'); throw Object.assign(new Error('验证中断'), { name: 'ResponseTimeoutError' }); }
+        };
+      }
       const started = Date.now();
       try { const result = await original(...args); console.log('OSS 诊断', { method, elapsedMs: Date.now() - started, result: '成功' }); return result; }
       catch (error) { console.error('OSS 诊断', { method, elapsedMs: Date.now() - started, name: error.name, code: error.code, status: error.status }); throw error; }
@@ -29,6 +36,7 @@ try {
     assert.equal(file.httpMetadata.contentType, mime);
     assert.equal(file.size, bytes.length);
     assert.deepEqual(Buffer.from(await new Response(file.body).arrayBuffer()), bytes);
+    if (process.argv.includes('--interrupt')) assert.ok(interrupted, '必须实际覆盖分块中断与续传');
     stage = '列举'; const listing = await storage.list({ prefix: key, limit: 1 }); assert.equal(listing.objects[0]?.key, key);
     stage = '拒绝匿名访问';
     const anonymous = await fetch(`https://${config.bucket}.${config.region}.aliyuncs.com/${OSS_PREFIX}${key}`, { redirect: 'error', signal: AbortSignal.timeout(15000) });
