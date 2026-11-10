@@ -65,6 +65,43 @@ test('作品多选只修改选中项，支持全选与部分失败保留选择',
   w.document.querySelector('[data-action=select-all]').click();assert.equal(w.document.querySelectorAll('[data-select-work]:checked').length,4);
 });
 
+test('GIF 提交响应丢失后按请求编号确认任务，恢复进度且不重复生成',async t=>{
+  const rows=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){
+      const input=JSON.parse(init.body);assert.equal(input.outputFormat,'gif');
+      rows.push({...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]});
+      throw new TypeError('Failed to fetch');
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  await app.generate();
+  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,1);
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');
+  assert.equal(app.taskCenter.snapshot().activeCount,1);
+  assert.match(w.document.querySelector('#toast').textContent,/已确认/);
+  assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成/);
+});
+
+test('参考图准备失败显示真实原因且不提交，后续成功提交清除旧错误',async t=>{
+  const rows=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  app.getState().references.push({id:'test-reference',url:'data:image/png;base64,broken'});
+  w.prepareReferences=async()=>{throw new Error('参考图无法读取');};
+  await app.generate();
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'参考图无法读取');
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  app.getState().references.length=0;await app.generate();
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,1);
+});
+
 test('第一张异步生成完成后自动显示结果，刷新作品列表不覆盖正在输入的提示词',async t=>{
   const rows=[];let generated=[];
   const {w}=setup(t,{handler:async(path,init)=>{

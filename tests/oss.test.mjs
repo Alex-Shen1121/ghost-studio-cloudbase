@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
+import { createHash } from 'node:crypto';
 import { createOssStorage, ossConfig } from '../server/oss.mjs';
 
 const env = { OSS_BUCKET: 'codingshen-image', OSS_REGION: 'oss-cn-shanghai', OSS_ENDPOINT: 'https://oss-cn-shanghai.aliyuncs.com', OSS_ACCESS_KEY_ID: 'test-id', OSS_ACCESS_KEY_SECRET: 'test-secret' };
@@ -35,6 +36,53 @@ test('流式读取保留大小与类型，仅不存在的对象返回空，访�
   const image = await storage.get('analysis-images/user/one'); assert.equal(image.size, 3); assert.equal(image.httpMetadata.contentType, 'image/gif'); assert.equal(await new Response(image.body).text(), 'gif');
   error = { code: 'NoSuchKey' }; assert.equal(await storage.get('images/user/missing'), null);
   error = { code: 'AccessDenied' }; await assert.rejects(storage.get('images/user/denied'), value => value.code === 'AccessDenied');
+});
+
+test('图片上传临时断线只重传同一对象一次，权限错误不重试', async () => {
+  const bytes = Buffer.from('GIF89a'), options = { httpMetadata: { contentType: 'image/gif' } };
+  const timeout = Object.assign(new Error('连接中断'), { status: -2, name: 'ConnectionTimeoutError' });
+  const uploads = []; let failure = timeout;
+  const storage = createOssStorage({ env, client: {
+    getBucketACL: async () => ({ acl: 'public-read' }),
+    put: async (key, body, config) => { uploads.push({ key, body, config }); if (failure) { const error = failure; failure = null; throw error; } return { res: { headers: { etag: 'saved' } } }; },
+    head: async () => { throw { code: 'NoSuchKey' }; },
+  } });
+  assert.equal((await storage.put('images/user/retry', bytes, options)).etag, 'saved');
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0].key, uploads[1].key); assert.deepEqual(uploads[0].body, uploads[1].body);
+  for (const upload of uploads) { assert.equal(upload.config.headers['x-oss-forbid-overwrite'], 'true'); assert.equal(upload.config.headers['x-oss-object-acl'], 'private'); }
+  failure = { code: 'AccessDenied', status: 403 };
+  await assert.rejects(storage.put('images/user/denied', bytes, options)); assert.equal(uploads.length, 3);
+});
+
+test('上传响应丢失时核对已保存对象的摘要、大小与格式，不重复写入或覆盖', async () => {
+  const bytes = Buffer.from('GIF89a'), digest = createHash('md5').update(bytes).digest('hex').toUpperCase();
+  let uploads = 0, headers = { etag: `"${digest}"`, 'content-length': String(bytes.length), 'content-type': 'image/gif' };
+  const storage = createOssStorage({ env, client: {
+    getBucketACL: async () => ({ acl: 'private' }),
+    put: async () => { uploads++; throw { status: -2 }; },
+    head: async () => ({ res: { headers } }),
+  } });
+  assert.equal((await storage.put('images/user/saved', bytes, { httpMetadata: { contentType: 'image/gif' } })).etag, headers.etag);
+  assert.equal(uploads, 1);
+  for (const change of [{ etag: 'different' }, { 'content-length': '100' }, { 'content-type': 'image/jpeg' }]) {
+    const original = headers; headers = { ...headers, ...change };
+    await assert.rejects(storage.put('images/user/mismatch', bytes, { httpMetadata: { contentType: 'image/gif' } }));
+    headers = original;
+  }
+  assert.equal(uploads, 4);
+});
+
+test('存储访问检查临时失败可以恢复，超过保存截止时间不再上传', async () => {
+  let checks = 0, uploads = 0;
+  const storage = createOssStorage({ env, client: {
+    getBucketACL: async () => { if (++checks === 1) throw { status: -2 }; return { acl: 'private' }; },
+    put: async () => { uploads++; return { res: { headers: { etag: 'saved' } } }; },
+  } });
+  const options = { httpMetadata: { contentType: 'image/gif' } };
+  await storage.put('images/user/retry', new Uint8Array([1]), options); assert.equal(checks, 2); assert.equal(uploads, 1);
+  await assert.rejects(storage.put('images/user/expired', new Uint8Array([1]), { ...options, deadline: Date.now() - 1 }));
+  assert.equal(uploads, 1);
 });
 
 test('列表限制专用前缀，批量删除必须确认每一个对象成功', async () => {
