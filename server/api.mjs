@@ -221,7 +221,7 @@ async function executeGeneration(env, owner, input, payload, task, release) {
       const timestamp = batchTime;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
       const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
-      await env.BUCKET.put(`images/${owner}/${id}`, bytes, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+      await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
       works.push(record);
     }
@@ -229,7 +229,9 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed: Date.now() });
     return result;
   } catch (error) {
-    await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || 'internal_error', message: error instanceof ApiError ? error.message : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
+    const saving = task.state === 'saving';
+    if (saving) console.error('图片结果保存失败', { taskId: task.id, status: Number(error.status) || null, code: /^[A-Za-z0-9_]{1,64}$/.test(error.code || '') ? error.code : null });
+    await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || (saving ? 'image_save_failed' : 'internal_error'), message: error instanceof ApiError ? error.message : saving ? '模型已返回结果，但图片保存失败。请先检查我的作品，避免重复生成。' : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
   } finally { await release().catch(() => {}); }
 }

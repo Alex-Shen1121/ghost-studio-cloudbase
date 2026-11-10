@@ -1,10 +1,12 @@
 import OSS from 'ali-oss';
 import { Readable } from 'node:stream';
+import { createHash } from 'node:crypto';
 import { ApiError } from './errors.mjs';
 
 export const OSS_PREFIX = 'ghost-studio/';
 export const imageKey = key => typeof key === 'string' && (key.startsWith('images/') || key.startsWith('analysis-images/'));
 const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const transientError = error => [-1, -2, 408, 429, 500, 502, 503, 504].includes(error.status) || ['ResponseTimeoutError', 'ConnectionTimeoutError'].includes(error.name);
 const objectKey = key => {
   if (typeof key !== 'string' || !/^(images|analysis-images)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(key)) throw new Error('图片存储路径不正确');
   return OSS_PREFIX + key;
@@ -20,9 +22,9 @@ export function ossConfig(env = process.env) {
 export function createOssStorage({ client, env = process.env } = {}) {
   let accessCheck;
   const connection = () => client ||= new OSS(ossConfig(env));
-  async function ready() {
+  async function ready(timeout = 60000) {
     if (!accessCheck) accessCheck = (async () => {
-      const sdk = connection(), result = await sdk.getBucketACL(env.OSS_BUCKET);
+      const sdk = connection(), result = await sdk.getBucketACL(env.OSS_BUCKET, { timeout });
       if (!['private', 'public-read', 'public-read-write'].includes(result.acl)) throw new ApiError(503, 'oss_acl_unavailable', '无法确认图片存储访问权限。');
       return result.acl;
     })().catch(error => { accessCheck = null; throw error; });
@@ -42,10 +44,33 @@ export function createOssStorage({ client, env = process.env } = {}) {
     async put(key, value, options = {}) {
       const name = objectKey(key), mime = options.httpMetadata?.contentType;
       if (!(value instanceof Uint8Array) || !allowedTypes.has(mime)) throw new Error('图片存储仅接收受支持的图片字节');
-      await ready();
-      // 对象权限独立设为私有，不修改共用 Bucket 的公开资源权限。
-      const result = await connection().put(name, Buffer.from(value.buffer, value.byteOffset, value.byteLength), { mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } });
-      return { etag: result.res.headers.etag };
+      const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength), deadline = options.deadline ?? Date.now() + 180000;
+      const timeout = maximum => { const remaining = deadline - Date.now(); if (remaining <= 0) throw new ApiError(504, 'image_save_timeout', '图片保存超时，请先检查我的作品，避免重复生成。'); return Math.min(maximum, remaining); };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let uploading = false;
+        try {
+          await ready(timeout(60000));
+          // 重传沿用相同对象和原始字节，保持私有与禁止覆盖，不重新调用模型。
+          const config = { timeout: timeout(60000), mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } };
+          uploading = true;
+          const result = await connection().put(name, bytes, config);
+          return { etag: result.res.headers.etag };
+        } catch (error) {
+          const transient = transientError(error);
+          if (!transient && !(attempt && error.code === 'FileAlreadyExists')) throw error;
+          if (uploading) {
+            let saved;
+            try { saved = await connection().head(name, { timeout: timeout(10000) }); }
+            catch (checkError) { if (checkError.code !== 'NoSuchKey' && !transientError(checkError)) throw error; }
+            if (saved) {
+              const headers = saved.res.headers, digest = createHash('md5').update(bytes).digest('hex');
+              if (headers.etag?.replaceAll('"', '').toLowerCase() === digest && Number(headers['content-length']) === bytes.length && headers['content-type'] === mime) return { etag: headers.etag };
+              throw error;
+            }
+          }
+          if (attempt) throw error;
+        }
+      }
     },
     async delete(keys) {
       const names = [...new Set((Array.isArray(keys) ? keys : [keys]).map(objectKey))];

@@ -388,14 +388,27 @@ async function generate(){
   if(taskCenter.snapshot().activeCount>=3){toast('已有 3 个任务执行中，完成一个后即可继续提交。');openTasks();return;}
   const epoch=authEpoch;
   latestSubmission={id:input.requestId,selection:selectedId,referenceRevision};
+  let submitted=false;
+  const errorNode=document.getElementById('prompt-error');if(errorNode)errorNode.textContent='';
   busy=true;updateTaskUI();
   try{
     if(sources.length)Object.assign(input,await prepareReferences(sources,selection,editInput));
     if(epoch!==authEpoch)return;
+    submitted=true;
     const data=await apiRequest('tasks',{method:'POST',body:JSON.stringify(input)});
     taskCenter.add(data.task);taskCenter.refresh();
     toast(`已提交 ${input.count} ${input.outputFormat==='gif'?'段 GIF':'张图片'}，可以继续创作。进度见右上角任务中心。`);
-  }catch(error){if(epoch===authEpoch){const message=error.code?error.message:'暂时未收到提交结果，请先查看任务中心，避免重复生成。';const el=document.getElementById('prompt-error');if(el)el.textContent=message;toast(message);taskCenter.refresh();}}
+  }catch(error){if(epoch===authEpoch){
+    if(submitted&&!error.code){
+      await taskCenter.refresh();
+      if(epoch!==authEpoch)return;
+      const accepted=taskCenter.snapshot().tasks.find(task=>task.id===input.requestId);
+      if(accepted){toast(accepted.state==='failed'?'已确认任务未完成，请在任务中心查看原因。':'已确认任务提交，请在任务中心查看进度与结果。');return;}
+    }
+    const message=!submitted||error.code?error.message:'暂时未收到提交结果，请先查看任务中心，避免重复生成。';
+    const el=document.getElementById('prompt-error');if(el)el.textContent=message;toast(message);
+    if(submitted&&error.code)taskCenter.refresh();
+  }}
   finally{if(epoch===authEpoch){busy=false;updateTaskUI();}}
 
 }
