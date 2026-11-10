@@ -455,6 +455,7 @@ test('GIF 保存超时仅重传图片，持续失败区分保存错误并且不�
     assert.equal((await handleApi(request('tasks',body,cookie),env)).status,200);
   }
   assert.equal(calls,2);assert.equal(uploads,4);assert.equal(logs.length,1);assert.equal(JSON.stringify(logs).includes('不可公开'),false);
+  assert.equal(logs[0][1].name,'ResponseTimeoutError');assert.equal(logs[0][1].stage,'upload');
 });
 
 test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒绝损坏或静态伪装输出',async t=>{

@@ -1,7 +1,7 @@
 import OSS from 'ali-oss';
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
-import { ApiError } from './errors.mjs';
+import { ApiError, safeErrorDetails } from './errors.mjs';
 
 export const OSS_PREFIX = 'ghost-studio/';
 export const imageKey = key => typeof key === 'string' && (key.startsWith('images/') || key.startsWith('analysis-images/'));
@@ -20,6 +20,7 @@ export function ossConfig(env = process.env) {
 }
 
 export function createOssStorage({ client, env = process.env } = {}) {
+  const providedClient = client;
   let accessCheck;
   const connection = () => client ||= new OSS(ossConfig(env));
   async function ready(timeout = 60000) {
@@ -46,29 +47,52 @@ export function createOssStorage({ client, env = process.env } = {}) {
       if (!(value instanceof Uint8Array) || !allowedTypes.has(mime)) throw new Error('图片存储仅接收受支持的图片字节');
       const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength), deadline = options.deadline ?? Date.now() + 180000;
       const timeout = maximum => { const remaining = deadline - Date.now(); if (remaining <= 0) throw new ApiError(504, 'image_save_timeout', '图片保存超时，请先检查我的作品，避免重复生成。'); return Math.min(maximum, remaining); };
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let uploading = false;
+      const multipart = bytes.length > 512 * 1024;
+      // SDK 的取消状态属于客户端实例，分块上传单独建实例，避免影响其他生成任务。
+      const uploader = multipart ? providedClient || new OSS(ossConfig(env)) : connection();
+      const digest = multipart ? createHash('sha256').update(bytes).digest('hex') : null;
+      let checkpoint, completed = false;
+      try { for (let attempt = 0; attempt < 2; attempt++) {
+        let uploading = false, stage = 'access';
+        const started = Date.now();
         try {
           await ready(timeout(60000));
           // 重传沿用相同对象和原始字节，保持私有与禁止覆盖，不重新调用模型。
           const config = { timeout: timeout(60000), mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } };
+          if (multipart) {
+            config.headers['x-oss-meta-sha256'] = digest;
+            Object.assign(config, { checkpoint, partSize: 256 * 1024, parallel: 1, progress: async (_, saved) => { if (saved) checkpoint = saved; config.timeout = timeout(60000); } });
+          }
           uploading = true;
-          const result = await connection().put(name, bytes, config);
+          stage = 'upload';
+          const result = await uploader[multipart ? 'multipartUpload' : 'put'](name, bytes, config);
+          completed = true;
           return { etag: result.res.headers.etag };
         } catch (error) {
+          console.warn('图片存储请求失败', { stage, attempt: attempt + 1, elapsedMs: Date.now() - started, bytes: bytes.length, multipart, completedParts: checkpoint?.doneParts.length || 0, ...safeErrorDetails(error) });
           const transient = transientError(error);
-          if (!transient && !(attempt && error.code === 'FileAlreadyExists')) throw error;
+          if (!transient && !(attempt && ['FileAlreadyExists', 'NoSuchUpload'].includes(error.code))) throw error;
           if (uploading) {
             let saved;
-            try { saved = await connection().head(name, { timeout: timeout(10000) }); }
-            catch (checkError) { if (checkError.code !== 'NoSuchKey' && !transientError(checkError)) throw error; }
+            try { saved = await uploader.head(name, { timeout: timeout(10000) }); }
+            catch (checkError) {
+              if (checkError.code !== 'NoSuchKey') console.warn('图片存储确认失败', { stage: 'confirm', attempt: attempt + 1, ...safeErrorDetails(checkError) });
+              if (checkError.code !== 'NoSuchKey' && !transientError(checkError)) throw error;
+            }
             if (saved) {
-              const headers = saved.res.headers, digest = createHash('md5').update(bytes).digest('hex');
-              if (headers.etag?.replaceAll('"', '').toLowerCase() === digest && Number(headers['content-length']) === bytes.length && headers['content-type'] === mime) return { etag: headers.etag };
+              const headers = saved.res.headers;
+              // 分块 ETag 不是文件 MD5，使用上传时写入的完整内容摘要确认。
+              const matches = multipart ? headers['x-oss-meta-sha256'] === digest : headers.etag?.replaceAll('"', '').toLowerCase() === createHash('md5').update(bytes).digest('hex');
+              if (matches && Number(headers['content-length']) === bytes.length && headers['content-type'] === mime) { completed = true; return { etag: headers.etag }; }
               throw error;
             }
           }
           if (attempt) throw error;
+        }
+      } } finally {
+        if (checkpoint?.uploadId && !completed) {
+          try { await uploader.abortMultipartUpload(name, checkpoint.uploadId, { timeout: 5000 }); }
+          catch (error) { if (error.code !== 'NoSuchUpload') console.error('图片分块清理失败', { key: name, uploadId: checkpoint.uploadId, ...safeErrorDetails(error) }); }
         }
       }
     },
