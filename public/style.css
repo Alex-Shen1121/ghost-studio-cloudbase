@@ -133,3 +133,5 @@ input:focus,select:focus,textarea:focus{box-shadow:none}
 .version-list{gap:10px}.version-thumb{width:clamp(68px,calc((100% - 30px)/4),108px)}.version-thumb span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:700px){.work-navigation .icon-btn{width:40px;height:40px}.preview-heading{height:auto;min-height:40px}}
 @media(max-width:700px){.estimate-scroll-hint{display:block;font-size:12px;color:var(--muted);margin-bottom:12px}.budget-admin .estimate-controls{grid-template-columns:1fr}}
+
+.dimension-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px}.dimension-lock{display:flex;align-items:center;gap:7px;font-size:12px;cursor:pointer}.dimension-lock input{accent-color:var(--accent-ink);width:16px;height:16px;margin:0}.dimension-lock small{color:var(--muted);font-size:11px}.dimension-tools .text-btn{font-size:12px;min-height:28px}.reference-size-note{overflow-wrap:anywhere}.reference-size-note[hidden]{display:none}
