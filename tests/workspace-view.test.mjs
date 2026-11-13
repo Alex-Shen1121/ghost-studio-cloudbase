@@ -1,3 +1,4 @@
+import * as drafts from '../public/workspace-draft.mjs';
 import * as imageFeedback from '../public/image-feedback.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,14 +22,16 @@ const user={id:'view-test-user',displayName:'测试账户',role:'member'};
 const works=Array.from({length:4},(_,i)=>({id:'work-000000000'+i,batchId:'batch-00000001',batchIndex:i,batchCount:4,title:'测试画面 '+i,prompt:'测试描述',image:'/sample.jpg',ratio:'3:2',quality:'快速',model:models[0].id,mime:'image/jpeg',fileBytes:100,live:true}));
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 async function until(check){for(let i=0;i<50;i++){if(check())return;await tick();}throw new Error('等待界面状态超时');}
-function setup(t,{session,handler,withCommunity=false}={}){
+function setup(t,{session,handler,withCommunity=false,storage={},storageError=false}={}){
   const dom=new JSDOM('<div id="app"></div><dialog id="modal"></dialog><div id="toast"></div>',{url:'https://workspace.test/#create',runScripts:'outside-only',pretendToBeVisual:true}),w=dom.window;
+  for(const [key,value] of Object.entries(storage))w.localStorage.setItem(key,value);
+  if(storageError)Object.defineProperty(w,'localStorage',{get(){throw new Error('storage denied');}});
   const calls=[];
-  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},imageFeedback,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
+  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},drafts,imageFeedback,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
   if(withCommunity)w.createCommunity=createCommunity;
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
-  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
+  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,resolution,lastRatio,customWidth,customHeight,pendingDraft,missingReferences,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
   return {w,calls,app:w.testApp};
 }
@@ -438,4 +441,116 @@ test('预览中复用上传图描述会清理参考图并保留当前生成参�
   w.document.querySelector('.expand-btn').click();w.document.querySelector('[data-action=use-work]').click();
   assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('#modal').open,false);
   assert.match(w.document.querySelector('#toast').textContent,/描述已填入/);
+});
+
+const draftKey=drafts.DRAFT_PREFIX+user.id;
+const inputValue=(w,selector,value,event='input')=>{const el=w.document.querySelector(selector);assert.ok(el,selector);el.value=value;el.dispatchEvent(new w.Event(event,{bubbles:true}));};
+const storageSnapshot=w=>Object.fromEntries(Array.from({length:w.localStorage.length},(_,i)=>{const key=w.localStorage.key(i);return [key,w.localStorage.getItem(key)];}));
+
+test('草稿刷新后显式恢复完整提示词、自定义尺寸、数量、质量和思考强度',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();
+  assert.equal(w.localStorage.getItem(draftKey),null,'未改动初始页面不创建草稿');
+  inputValue(w,'#prompt','\n第一行 <script>不可执行</script>\n第二行');
+  inputValue(w,'#resolution-main','custom','change');
+  inputValue(w,'#width-main','1600');inputValue(w,'#height-main','1280');
+  inputValue(w,'#count-main','4');inputValue(w,'#quality-main','极精细','change');inputValue(w,'#complexity-main','medium','change');
+  w.dispatchEvent(new w.Event('pagehide'));
+  const restored=setup(t,{storage:storageSnapshot(w)});await until(()=>restored.w.document.querySelector('[data-action=restore-draft]'));
+  assert.notEqual(restored.w.document.querySelector('#prompt').value,'\n第一行 <script>不可执行</script>\n第二行');
+  assert.ok(restored.w.document.querySelector('.workspace').hasAttribute('inert'));
+  restored.w.document.querySelector('[data-action=restore-draft]').click();await tick();
+  const state=restored.app.getState();assert.equal(state.prompt,'\n第一行 <script>不可执行</script>\n第二行');
+  assert.equal(state.ratio,'custom');assert.equal(state.resolution,'custom');assert.equal(state.customWidth,1600);assert.equal(state.customHeight,1280);assert.equal(state.count,4);assert.equal(state.quality,'极精细');assert.equal(state.complexity,'medium');assert.equal(state.selectedModel,models[0].id);
+  assert.equal(restored.w.document.querySelector('.workspace').hasAttribute('inert'),false);
+  assert.equal(restored.w.document.querySelector('script'),null);
+});
+
+test('GIF 草稿恢复帧数和时长，跨页面浏览不会丢失编辑模式',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();
+  inputValue(w,'#prompt','循环的波浪');w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  inputValue(w,'#gif-frames-main','12');inputValue(w,'#gif-delay-main','340');
+  w.location.hash='edit';await until(()=>w.document.querySelector('[href="#edit"].active'));
+  w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));w.dispatchEvent(new w.Event('pagehide'));
+  const restored=setup(t,{storage:storageSnapshot(w)});await until(()=>restored.w.document.querySelector('[data-action=restore-draft]'));
+  restored.w.document.querySelector('[data-action=restore-draft]').click();await tick();
+  const state=restored.app.getState();assert.equal(state.outputFormat,'gif');assert.equal(state.frameCount,12);assert.equal(state.frameDurationMs,340);assert.equal(restored.w.location.hash,'#edit');
+  assert.equal(state.references.length,0);assert.ok(state.missingReferences>0);assert.match(restored.w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  await restored.app.generate();assert.equal(restored.calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
+  const stored=restored.w.localStorage.getItem(draftKey);assert.doesNotMatch(stored,/sample.jpg|sourceWorkId|data:image/);
+});
+
+test('放弃草稿和编辑模式清空重置后，后台刷新与再次进入不会重新保存旧稿',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();inputValue(w,'#prompt','应该删除的旧稿');await tick();
+  const storage=storageSnapshot(w),restored=setup(t,{storage});await until(()=>restored.w.document.querySelector('[data-action=discard-draft]'));
+  restored.w.document.querySelector('[data-action=discard-draft]').click();await tick();restored.app.render();restored.w.dispatchEvent(new restored.w.Event('pagehide'));
+  assert.equal(restored.w.localStorage.getItem(draftKey),null);
+  const discarded=setup(t,{storage:storageSnapshot(restored.w)});await until(()=>discarded.w.document.querySelector('.workspace'));assert.equal(discarded.app.getState().pendingDraft,null);
+  w.location.hash='edit';await until(()=>w.document.querySelector('[href="#edit"].active'));
+  w.document.querySelector('[data-action=new]').click();await tick();app.render();w.dispatchEvent(new w.Event('pagehide'));
+  assert.equal(w.localStorage.getItem(draftKey),null);assert.equal(app.getState().prompt,'');
+  inputValue(w,'#prompt','重置后的新稿');await tick();assert.match(w.localStorage.getItem(draftKey),/重置后的新稿/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/应该删除/);
+});
+
+test('账户退出、切换及重新登录隔离内存与本地草稿，不使用另一账户的参数',async t=>{
+  let sessionUser=user;
+  const {w,app}=setup(t,{handler:async path=>path==='/api/session'?Response.json({authenticated:true,role:'member',user:sessionUser}):null});
+  await until(()=>w.document.querySelector('.workspace'));inputValue(w,'#prompt','账户 A 私有描述');inputValue(w,'#count-main','7');inputValue(w,'#image-model',models[1].id,'change');await tick();
+  sessionUser={...user,id:'another-user',displayName:'账户 B'};await app.initialize();
+  assert.notEqual(app.getState().prompt,'账户 A 私有描述');assert.equal(app.getState().count,1);assert.equal(app.getState().selectedModel,models[0].id);assert.equal(app.getState().pendingDraft,null);
+  inputValue(w,'#prompt','账户 B 私有描述');await tick();app.resetSession();
+  assert.notEqual(app.getState().prompt,'账户 B 私有描述');assert.equal(app.getState().selectedModel,'');
+  sessionUser=user;await app.initialize();assert.ok(w.document.querySelector('[data-action=restore-draft]'));w.document.querySelector('[data-action=restore-draft]').click();
+  assert.equal(app.getState().prompt,'账户 A 私有描述');assert.equal(app.getState().count,7);assert.equal(app.getState().selectedModel,models[1].id);
+  assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/账户 B 私有描述/);
+  assert.match(w.localStorage.getItem(drafts.DRAFT_PREFIX+'another-user'),/账户 B 私有描述/);
+});
+
+test('损坏模型与参数恢复为当前能力的有效值，并显示回退说明',async t=>{
+  const raw={prompt:'继续这幅图',selectedModel:'removed-model',mode:'create',ratio:'custom',customWidth:17,customHeight:2,resolution:'bad',count:99,quality:'不存在',complexity:'invalid',outputFormat:'gif',frameCount:50,frameDurationMs:0,referenceCount:2};
+  const {w,app,calls}=setup(t,{storage:{[draftKey]:JSON.stringify({version:1,values:raw})}});await until(()=>w.document.querySelector('[data-action=restore-draft]'));w.document.querySelector('[data-action=restore-draft]').click();
+  const state=app.getState();assert.equal(state.prompt,raw.prompt);assert.equal(state.selectedModel,models[0].id);assert.equal(state.ratio,'3:2');assert.equal(state.count,1);assert.equal(state.quality,'快速');assert.equal(state.complexity,'high');assert.equal(state.frameCount,9);
+  assert.match(w.document.querySelector('#draft-notice').textContent,/原模型已不可用/);assert.match(w.document.querySelector('#draft-notice').textContent,/自定义尺寸无效/);assert.match(w.document.querySelector('#draft-notice').textContent,/GIF 参数无效/);
+  await app.generate();assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  w.document.querySelector('[data-action=forget-references]').click();await tick();assert.equal(app.getState().missingReferences,0);assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+});
+
+test('本地存储被禁用或内容损坏不阻断进入、编辑与提交',async t=>{
+  for(const config of [{storageError:true},{storage:{[draftKey]:'{broken'}},{storage:{[draftKey]:'{"version":99,"values":{}}'}}]){
+    const {w,app,calls}=setup(t,{...config,handler:async(path,init)=>path==='/api/tasks'&&init.method==='POST'?Response.json({task:{id:'storage-failure-task',state:'running',workIds:[]}}):null});
+    await until(()=>w.document.querySelector('.workspace'));assert.match(w.document.querySelector('#draft-notice').textContent,/本地草稿无法读取/);
+    inputValue(w,'#prompt','存储故障仍可创作');await tick();await app.generate();assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,1);
+  }
+});
+
+test('待恢复期间从作品库主动编辑图片，使用新输入而非旧草稿',async t=>{
+  const {w,app}=setup(t,{storage:{[draftKey]:JSON.stringify({version:1,values:{prompt:'待处理的旧稿'}})}});
+  await until(()=>w.document.querySelector('[data-action=restore-draft]'));w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));
+  w.document.querySelector('.artwork-open').click();w.document.querySelector('[data-action=edit-work]').click();await until(()=>w.location.hash==='#edit');await tick();
+  assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().references.length,1);assert.match(app.getState().prompt,/保留主体和构图/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/待处理的旧稿/);
+});
+
+for(const entry of ['作品库','广场'])for(const recovered of [false,true])test(`${entry}复用替换${recovered?'已恢复':'待恢复'}草稿，刷新后不再要求旧参考图`,async t=>{
+  const values={prompt:'旧草稿描述',selectedModel:models[0].id,mode:'edit',ratio:'3:2',lastRatio:'3:2',resolution:'standard',customWidth:1536,customHeight:1024,quality:'快速',complexity:'high',count:1,outputFormat:'jpeg',frameCount:9,frameDurationMs:200,referenceCount:2};
+  const {w,app,calls}=setup(t,{withCommunity:true,storage:{[draftKey]:JSON.stringify({version:1,values})},handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[{...works[1],author:'作者'}],cursor:null});
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body);return Response.json({task:{...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]}});}
+  }});
+  await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  if(recovered){w.document.querySelector('[data-action=restore-draft]').click();assert.equal(app.getState().missingReferences,2);}
+  w.location.hash=entry==='作品库'?'library':'square';
+  if(entry==='作品库'){
+    await until(()=>w.document.querySelector('.artwork-open'));w.document.querySelector('.artwork-open').click();w.document.querySelector('[data-action=use-work]').click();
+  }else{
+    await until(()=>w.document.querySelector('[data-action=square-reuse]'));w.document.querySelector('[data-action=square-reuse]').click();
+  }
+  w.dispatchEvent(new w.Event('pagehide'));
+  assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().missingReferences,0);assert.equal(app.getState().references.length,0);
+  assert.equal(w.document.querySelector('.workspace').hasAttribute('inert'),false);assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  const saved=JSON.parse(w.localStorage.getItem(draftKey)).values;
+  assert.equal(saved.prompt,works[1].prompt);assert.equal(saved.mode,'create');assert.equal(saved.referenceCount,0);
+  await app.generate();const sent=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
+  assert.equal(sent.mode,'generate');assert.equal(sent.images,undefined);
+  const reload=setup(t,{storage:storageSnapshot(w)});await until(()=>reload.w.document.querySelector('[data-action=restore-draft]'));
+  reload.w.document.querySelector('[data-action=restore-draft]').click();
+  assert.equal(reload.app.getState().prompt,works[1].prompt);assert.equal(reload.app.getState().missingReferences,0);assert.equal(reload.w.location.hash,'#create');
 });
