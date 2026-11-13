@@ -28,6 +28,7 @@ function setup(t,{session,handler,storage={},storageError=false}={}){
   const calls=[];
   Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},drafts,imageFeedback,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
+  w.HTMLElement.prototype.scrollIntoView=function(){};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
   w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,useFactoryPrompt,undoFactoryHandoff,getState:()=>({apiSettings,bootState,...workspaceSnapshot()}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
@@ -48,6 +49,43 @@ test('检查会话失败显示重连，只有确认未登录才显示登录页',
   let fail=true;const {w,app}=setup(t,{handler:async path=>path==='/api/session'?(fail?Response.json({error:{message:'网络中断'}},{status:503}):Response.json({authenticated:false})):null});
   await until(()=>app.getState().bootState==='unavailable');assert.equal(w.document.querySelector('#auth-form'),null);assert.match(w.document.body.textContent,/重新连接/);
   fail=false;await app.initialize();assert.ok(w.document.querySelector('#auth-form'));
+});
+
+for(const scenario of [
+  {name:'空提示词',field:'#prompt',value:'  \n',pane:'prompt',error:/先描述/},
+  {name:'空数量',field:'#count-main',value:'',pane:'parameters',error:/填写整数/},
+  {name:'数量越界',field:'#count-main',value:'11',pane:'parameters',error:/填写整数/},
+  {name:'小数数量',field:'#count-main',value:'1.5',pane:'parameters',error:/填写整数/},
+  {name:'宽度无效',custom:true,field:'#width-main',value:'1001',pane:'parameters',error:/16 的倍数/},
+  {name:'高度为空',custom:true,field:'#height-main',value:'',pane:'parameters',error:/有效的图片宽度和高度/},
+  {name:'高度越界',custom:true,field:'#height-main',value:'4000',pane:'parameters',error:/不能超过/},
+  {name:'总像素不足',custom:true,width:'512',field:'#height-main',value:'512',target:'#width-main',pane:'parameters',error:/总像素不能少于/},
+  {name:'GIF 帧数无效',gif:true,field:'#gif-frames-main',value:'1',pane:'parameters',error:/GIF 帧数/},
+  {name:'GIF 时长为空',gif:true,field:'#gif-delay-main',value:'',pane:'parameters',error:/每帧时长/},
+])test(`生成校验定位：${scenario.name}切换标签后聚焦，保留草稿与预览且不提交`,async t=>{
+  const {w,app,calls}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  const doc=w.document,input=(selector,value)=>{const field=doc.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('input',{bubbles:true}));};
+  if(scenario.custom){const resolution=doc.querySelector('[data-option=resolution]');resolution.value='custom';resolution.dispatchEvent(new w.Event('change',{bubbles:true}));}
+  if(scenario.gif)doc.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  if(scenario.width)input('#width-main',scenario.width);
+  input(scenario.field,scenario.value);
+  const originalPrompt=doc.querySelector('#prompt'),preview=doc.querySelector('.preview-column');
+  const otherPane=scenario.pane==='prompt'?'parameters':'prompt';
+  doc.querySelector(`[data-pane=${otherPane}]`).click();
+  const target=doc.querySelector(scenario.target||scenario.field);let focusedPane,scrolled=false;
+  target.addEventListener('focus',()=>{focusedPane=doc.querySelector('.workspace').dataset.editorPane;});
+  target.scrollIntoView=()=>{scrolled=true;};
+  assert.equal(doc.querySelector('.generate-btn').disabled,false);
+  doc.querySelector('.generate-btn').click();
+  assert.equal(focusedPane,scenario.pane);assert.equal(doc.activeElement,target);assert.equal(scrolled,true);
+  assert.equal(doc.querySelector('.workspace').dataset.editorPane,scenario.pane);
+  assert.equal(doc.querySelector(`[data-pane=${scenario.pane}]`).getAttribute('aria-pressed'),'true');
+  assert.equal(doc.querySelector(`[data-pane=${otherPane}]`).getAttribute('aria-pressed'),'false');
+  assert.match(doc.getElementById('toast').textContent,scenario.error);
+  if(scenario.pane==='prompt')assert.match(doc.getElementById('prompt-error').textContent,scenario.error);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  assert.equal(doc.querySelector('#prompt'),originalPrompt);assert.equal(doc.querySelector('.preview-column'),preview);
+  app.render();assert.equal(doc.querySelector('.workspace').dataset.editorPane,scenario.pane);
 });
 
 test('任务提交后可以继续提交，三任务上限禁用生成且保留提示词与模型切换',async t=>{
