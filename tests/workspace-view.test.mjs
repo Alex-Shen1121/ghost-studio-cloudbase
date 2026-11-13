@@ -12,6 +12,7 @@ import * as tasks from '../public/tasks.mjs';
 import * as bulk from '../public/bulk-actions.mjs';
 import { createPromptOptimizer } from '../public/prompt-optimizer.mjs';
 import { createPromptFactory } from '../public/prompt-factory.js';
+import { createCommunity } from '../public/community.js';
 import { changelogHTML } from '../public/changelog.mjs';
 
 const source=(await readFile(new URL('../public/app.js',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'');
@@ -20,11 +21,12 @@ const user={id:'view-test-user',displayName:'测试账户',role:'member'};
 const works=Array.from({length:4},(_,i)=>({id:'work-000000000'+i,batchId:'batch-00000001',batchIndex:i,batchCount:4,title:'测试画面 '+i,prompt:'测试描述',image:'/sample.jpg',ratio:'3:2',quality:'快速',model:models[0].id,mime:'image/jpeg',fileBytes:100,live:true}));
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 async function until(check){for(let i=0;i<50;i++){if(check())return;await tick();}throw new Error('等待界面状态超时');}
-function setup(t,{session,handler}={}){
+function setup(t,{session,handler,withCommunity=false}={}){
   const dom=new JSDOM('<div id="app"></div><dialog id="modal"></dialog><div id="toast"></div>',{url:'https://workspace.test/#create',runScripts:'outside-only',pretendToBeVisual:true}),w=dom.window;
   const calls=[];
   Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},imageFeedback,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
+  if(withCommunity)w.createCommunity=createCommunity;
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
   w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
@@ -357,4 +359,83 @@ test('失败缩略图不影响正常主图，作品库仍可打开详情且不�
   const card=w.document.querySelector('.artwork-open');card.querySelector('img').dispatchEvent(new w.Event('error'));
   assert.equal(card.querySelector('.image-failure').hidden,false);assert.equal(card.querySelector('button'),null);card.click();
   const image=w.document.querySelector('.viewer-image img');image.dispatchEvent(new w.Event('error'));assert.equal(w.document.querySelector('.viewer-image .image-failure').hidden,false);
+});
+
+for(const entry of ['作品库','广场'])for(const format of ['jpeg','gif'])test(`${entry}复用${format}描述清理旧参考图、涂选与撤销，重新添加的参考图才会提交`,async t=>{
+  const reused={...works[1],prompt:'  复用描述\n\n保留换行  ',size:'1536x1024',complexity:'medium',mime:'image/'+format,frameCount:6,frameDurationMs:160,author:'测试作者'};
+  const rows=[],revoked=[],prepared=[];
+  const {w,app,calls}=setup(t,{withCommunity:true,handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[reused],cursor:null});
+    if(path==='/api/prompt-optimizer')return Response.json({candidate:reused.prompt,changes:['调整描述。']});
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  const doc=w.document,click=action=>doc.querySelector(`[data-action=${action}]`).click();
+  app.setWorks([works[0],reused]);
+  w.HTMLCanvasElement.prototype.getContext=()=>null;
+  w.URL.createObjectURL=file=>'blob:'+file.name;w.URL.revokeObjectURL=url=>revoked.push(url);
+  w.loadImage=async()=>({naturalWidth:100,naturalHeight:100});
+  w.prepareReferences=async(sources,mask)=>{prepared.push({sources:[...sources],mask});return {images:sources.map(()=> 'data:image/png;base64,new-reference')};};
+  await w.handleFiles([new w.File(['a'],'旧参考图 A.png',{type:'image/png'}),new w.File(['b'],'旧参考图 B.png',{type:'image/png'})]);
+  w.location.hash='edit';await until(()=>doc.querySelector('[data-action=edit-area]'));click('edit-area');assert.equal(app.getState().drawing,true);
+  click('opt-open');click('opt-start');await until(()=>!doc.getElementById('opt-apply').disabled);click('opt-apply');assert.ok(doc.querySelector('[data-action=opt-undo]'));
+  if(entry==='作品库'){
+    w.location.hash='library';await until(()=>doc.querySelector('.gallery-grid'));
+    doc.querySelector(`[data-action=work-menu][data-id="${reused.id}"]`).click();click('use-work');
+  }else{
+    w.location.hash='square';await until(()=>doc.querySelector('[data-action=square-reuse]'));click('square-reuse');
+  }
+  await until(()=>doc.querySelector('#prompt')&&w.location.hash==='#create');
+  assert.equal(doc.querySelector('#prompt').value,reused.prompt);assert.equal(app.getState().references.length,0);assert.equal(app.getState().drawing,false);
+  assert.equal(doc.querySelector('.reference-list'),null);assert.equal(doc.querySelector('#mask'),null);assert.equal(doc.querySelector('[data-action=opt-undo]'),null);
+  assert.match(doc.querySelector('#toast').textContent,/已清除 2 张旧参考图/);assert.deepEqual(revoked,['blob:旧参考图 A.png','blob:旧参考图 B.png']);
+  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
+  await app.generate();
+  let input=JSON.parse(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').at(-1).init.body);
+  assert.equal(input.mode,'generate');assert.equal(input.prompt,reused.prompt.trim());assert.equal(input.images,undefined);assert.equal(input.mask,undefined);assert.equal(input.parentId,null);assert.equal(input.outputFormat,format);assert.equal(input.complexity,'medium');assert.equal(prepared.length,0);
+  if(format==='gif'){assert.equal(input.frameCount,6);assert.equal(input.frameDurationMs,160);}else assert.equal(input.size,'1536x1024');
+  await w.handleFiles([new w.File(['new'],'新参考图.png',{type:'image/png'})]);
+  assert.match(doc.querySelector('.reference-list').textContent,/新参考图.png/);
+  await app.generate();input=JSON.parse(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').at(-1).init.body);
+  assert.equal(input.mode,'edit');assert.deepEqual(input.images,['data:image/png;base64,new-reference']);assert.equal(input.mask,undefined);assert.equal(input.parentId,null);
+  assert.deepEqual(prepared,[{sources:['blob:新参考图.png'],mask:null}]);
+});
+
+for(const pending of ['读取参考图','提交任务'])test(`广场在${pending}期间不复用，完成后可以复用`,async t=>{
+  let release;
+  const {w,app}=setup(t,{withCommunity:true,handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[{...works[1],author:'作者'}],cursor:null});
+    if(path==='/api/tasks'&&init.method==='POST')return new Promise(resolve=>{release=()=>{const input=JSON.parse(init.body);resolve(Response.json({task:{...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]}}));};});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.location.hash='square';await until(()=>w.document.querySelector('[data-action=square-reuse]'));
+  w.location.hash='create';await until(()=>w.document.querySelector('#prompt'));
+  const original=app.getState().prompt;
+  w.URL.createObjectURL=()=> 'blob:pending-reference';w.URL.revokeObjectURL=()=>{};
+  w.loadImage=()=>new Promise(resolve=>{release=()=>resolve({naturalWidth:100,naturalHeight:100});});
+  const operation=pending==='读取参考图'?w.handleFiles([new w.File(['a'],'原参考图.png',{type:'image/png'})]):app.generate();
+  await until(()=>release);
+  w.location.hash='square';await until(()=>w.document.querySelector('[data-action=square-reuse]'));
+  w.document.querySelector('[data-action=square-reuse]').click();await tick();
+  assert.equal(app.getState().prompt,original);assert.equal(w.location.hash,'#square');
+  release();await operation;
+  if(pending==='读取参考图')assert.equal(app.getState().references.length,1);
+  w.document.querySelector('[data-action=square-reuse]').click();await until(()=>w.document.querySelector('#prompt'));
+  assert.equal(app.getState().prompt,works[1].prompt);assert.equal(app.getState().references.length,0);
+});
+
+test('预览中复用上传图描述会清理参考图并保留当前生成参数；无参考图时也可复用',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  w.URL.createObjectURL=()=> 'blob:uploaded';w.URL.revokeObjectURL=()=>{};
+  w.loadImage=async()=>({naturalWidth:100,naturalHeight:100});
+  await w.handleFiles([new w.File(['a'],'上传图.png',{type:'image/png'})]);
+  w.location.hash='edit';await until(()=>w.document.querySelector('[data-action=preview-source]'));
+  const before=app.getState();w.document.querySelector('.expand-btn').click();w.document.querySelector('[data-action=use-work]').click();
+  await until(()=>w.document.querySelector('[href="#create"].active'));
+  const after=app.getState();assert.equal(after.prompt,before.prompt);assert.equal(after.references.length,0);
+  for(const key of ['ratio','quality','complexity','count','selectedModel','outputFormat'])assert.equal(after[key],before[key]);
+  w.document.querySelector('.expand-btn').click();w.document.querySelector('[data-action=use-work]').click();
+  assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('#modal').open,false);
+  assert.match(w.document.querySelector('#toast').textContent,/描述已填入/);
 });
