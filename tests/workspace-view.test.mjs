@@ -730,3 +730,24 @@ test('工厂撤销恢复主图蒙版后，提交被拒仍保留原选区',async 
   assert.equal(app.getState().editMask.sourceId,primary);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
   await app.generate();assert.ok(submitted.mask);assert.equal(app.getState().drawing,true);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
 });
+
+test('提示词编辑稿在栏目切换后保留，退出再登录其他账户后清空',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');let account=user;
+  const record=()=>({...structuredClone(factoryFixture),analysis:{title:'账户反推记录',prompt:account.id+' 原始结果',recommendations:factoryFixture.analysis.recommendations}});
+  const {w}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/session'&&init.method==='DELETE'){account=null;return Response.json({});}
+    if(path==='/api/auth/login'){account={...user,id:'another-user',displayName:'另一账户'};return Response.json({authenticated:true,user:account,role:'member'});}
+    if(path==='/api/prompt-factory')return Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[record()]});
+    if(path==='/api/prompt-factory/'+factoryFixture.id)return Response.json(record());
+  }});
+  await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
+  const el=w.document.querySelector('#factory-prompt');el.value='仅属于旧账户的编辑';el.dispatchEvent(new w.Event('input',{bubbles:true}));
+  w.location.hash='create';await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
+  assert.equal(w.document.querySelector('#factory-prompt').value,'仅属于旧账户的编辑');
+  w.document.querySelector('[data-action=menu]').click();w.document.querySelector('[data-action=logout]').click();await until(()=>w.document.querySelector('#auth-form'));
+  const form=w.document.querySelector('#auth-form');form.querySelector('[name=username]').value='another';form.querySelector('[name=password]').value='test-only-password';
+  form.dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await until(()=>w.document.querySelector('#factory-prompt'));
+  assert.equal(w.document.querySelector('#factory-prompt').value,'another-user 原始结果');
+  assert.equal(w.document.querySelector('[data-action=factory-restore]').disabled,true);
+  assert.doesNotMatch(w.document.body.textContent,/仅属于旧账户的编辑/);
+});
