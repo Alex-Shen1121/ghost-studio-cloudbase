@@ -1,3 +1,4 @@
+import * as imageFeedback from '../public/image-feedback.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -22,7 +23,7 @@ async function until(check){for(let i=0;i<50;i++){if(check())return;await tick()
 function setup(t,{session,handler}={}){
   const dom=new JSDOM('<div id="app"></div><dialog id="modal"></dialog><div id="toast"></div>',{url:'https://workspace.test/#create',runScripts:'outside-only',pretendToBeVisual:true}),w=dom.window;
   const calls=[];
-  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
+  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},imageFeedback,promptFormat,media,selection,options,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
   w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
@@ -270,7 +271,7 @@ test('重新加载图片可再次失败或成功，不重复生成也不修改�
   image.dispatchEvent(new w.Event('error'));assert.equal(retry.disabled,false);assert.equal(w.document.querySelector('.image-failure').hidden,false);
   retry.click();image.dispatchEvent(new w.Event('load'));
   assert.equal(w.document.querySelector('.image-failure').hidden,true);assert.equal(w.document.querySelector('.image-unavailable'),null);assert.equal(w.document.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('[data-image-status]').textContent,'已保存');
-  assert.equal(w.document.querySelectorAll('.image-failure').length,1);assert.equal(calls.filter(row=>row.init?.method==='POST').length,0);
+  assert.equal(w.document.querySelectorAll('.preview-stage .image-failure').length,1);assert.equal(calls.filter(row=>row.init?.method==='POST').length,0);
   w.document.querySelector('[data-action=next-work]').click();w.document.querySelector('[data-action=previous-work]').click();assert.equal(w.document.querySelector('.preview-image').getAttribute('src'),works[0].image);
 });
 
@@ -346,4 +347,14 @@ test('图片编辑重置回文字生图，再切编辑模式不会自动带回�
   assert.equal(app.getState().references.length,1);w.document.querySelector('[data-action=new]').click();
   assert.equal(w.location.hash,'#create');assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);assert.equal(w.document.activeElement.id,'prompt');
   w.location.hash='edit';await tick();assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);
+});
+
+test('失败缩略图不影响正常主图，作品库仍可打开详情且不嵌套操作按钮',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const thumb=w.document.querySelectorAll('.batch-thumbnail')[1];thumb.querySelector('img').dispatchEvent(new w.Event('error'));
+  assert.equal(thumb.querySelector('.image-failure').hidden,false);assert.equal(w.document.querySelector('.preview-stage .image-failure').hidden,true);assert.equal(w.document.querySelector('.preview-column [data-action=download]').disabled,false);assert.equal(w.document.querySelector('.image-tag').textContent,'已保存');
+  w.location.hash='library';await until(()=>w.document.querySelector('.artwork'));
+  const card=w.document.querySelector('.artwork-open');card.querySelector('img').dispatchEvent(new w.Event('error'));
+  assert.equal(card.querySelector('.image-failure').hidden,false);assert.equal(card.querySelector('button'),null);card.click();
+  const image=w.document.querySelector('.viewer-image img');image.dispatchEvent(new w.Event('error'));assert.equal(w.document.querySelector('.viewer-image .image-failure').hidden,false);
 });
