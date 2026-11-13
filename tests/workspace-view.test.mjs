@@ -32,7 +32,7 @@ function setup(t,{session,handler,withCommunity=false,storage={},storageError=fa
   if(withCommunity)w.createCommunity=createCommunity;
   w.HTMLElement.prototype.scrollIntoView=function(){};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
-  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,resolution,lastRatio,customWidth,customHeight,pendingDraft,missingReferences,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
+  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,useFactoryPrompt,undoFactoryHandoff,getState:()=>({apiSettings,bootState,...workspaceSnapshot()}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
   return {w,calls,app:w.testApp};
 }
@@ -239,7 +239,7 @@ for(const position of [0,1])test(`反推结果${position===0?'顶部':'底部'}�
   w.testApp.render();assert.equal(w.document.querySelector('#factory-prompt').value,editedPrompt);
   const buttons=w.document.querySelectorAll('[data-action=factory-use]');assert.equal(buttons.length,2);
   for(const button of buttons){assert.equal(button.textContent.trim(),'带入提示词');assert.equal(button.disabled,false);}
-  buttons[position].click();await until(()=>w.document.querySelector('.workspace'));await tick();
+  buttons[position].click();w.document.querySelector('[data-action=handoff-confirm]').click();await until(()=>w.document.querySelector('.workspace'));await tick();
   assert.equal(w.location.hash,'#create');assert.equal(w.document.querySelector('#prompt').maxLength,32000);assert.equal(w.document.querySelector('#prompt').value,editedPrompt);assert.equal(w.document.querySelector('#prompt').disabled,false);
   assert.equal(calls.filter(row=>row.init.method==='POST').length,0);assert.equal(w.testApp.taskCenter.snapshot().activeCount,0);assert.equal(w.document.querySelector('.generate-btn').disabled,false);assert.doesNotMatch(w.document.querySelector('.generate-btn').textContent,/正在提交|生成中/);
   const input=w.document.querySelector('#prompt'),finalPrompt='工作台修改后的提示词\n\n'+editedPrompt.trim();input.value=finalPrompt;input.dispatchEvent(new w.Event('input',{bubbles:true}));
@@ -257,7 +257,7 @@ test('生图任务满额仍可带入提示词与可选原图，前进后退及�
   const navigation=[];w.addEventListener('studio:navigate',()=>navigation.push(w.location.hash));
   await app.taskCenter.refresh();assert.equal(app.taskCenter.snapshot().activeCount,3);
   assert.ok([...w.document.querySelectorAll('[data-action=factory-use]')].every(button=>!button.disabled));
-  w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();await until(()=>w.document.querySelector('.workspace'));
+  w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();w.document.querySelector('[data-action=handoff-confirm]').click();await until(()=>w.document.querySelector('.workspace'));
   assert.deepEqual(navigation,['#create']);
   assert.equal(w.document.querySelector('#prompt').value,record.analysis.prompt);assert.equal(w.document.querySelectorAll('.reference-item').length,1);
   assert.equal(w.document.querySelector('.generate-btn').disabled,true);assert.equal(w.document.querySelector('#prompt').disabled,false);
@@ -400,6 +400,96 @@ test('失败缩略图不影响正常主图，作品库仍可打开详情且不�
   const card=w.document.querySelector('.artwork-open');card.querySelector('img').dispatchEvent(new w.Event('error'));
   assert.equal(card.querySelector('.image-failure').hidden,false);assert.equal(card.querySelector('button'),null);card.click();
   const image=w.document.querySelector('.viewer-image img');image.dispatchEvent(new w.Event('error'));assert.equal(w.document.querySelector('.viewer-image .image-failure').hidden,false);
+});
+
+const handoffValue=(prompt='工厂提示词',extra={})=>({prompt,settings:{model:models[0].id,ratio:'4:5',resolution:'standard',quality:'high',complexity:'medium'},useReference:false,...extra});
+function confirmHandoff(w,app,value=handoffValue()){
+  app.useFactoryPrompt(value);w.document.querySelector('[data-action=handoff-confirm]').click();
+}
+
+test('带入先说明替换范围，取消保留草稿；撤销精确恢复文本、参数、参考图并可再次提交',async t=>{
+  const {w,app,calls}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  inputValue(w,'#prompt','  手写草稿\n\n第二段  ');
+  inputValue(w,'[data-option=resolution]','custom','change');
+  inputValue(w,'[data-dimension=width]','1600');inputValue(w,'[data-dimension=height]','1200');
+  inputValue(w,'[data-option=count]','3');inputValue(w,'[data-option=quality]','标准','change');
+  app.getState().references.push({id:'local-image',url:'blob:original',ownedURL:true,name:'本地图片',mime:'image/png',width:1600,height:1200});
+  const before=app.getState();app.useFactoryPrompt(handoffValue());
+  assert.match(w.document.querySelector('#modal').textContent,/提示词、模型、画幅、分辨率、质量和思考强度/);
+  assert.match(w.document.querySelector('#modal').textContent,/已有参考图将清空，涂选将清除/);
+  w.document.querySelector('[data-action=close-modal]').click();assert.equal(app.getState().prompt,before.prompt);assert.deepEqual(revoked,[]);
+  confirmHandoff(w,app);assert.equal(app.getState().count,1);assert.equal(app.getState().references.length,0);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);assert.deepEqual(revoked,[]);
+  w.document.querySelector('[data-action=handoff-undo]').click();
+  for(const key of ['prompt','selectedModel','ratio','lastRatio','resolution','customWidth','customHeight','quality','complexity','count','outputFormat','frameCount','frameDurationMs','selectedId'])assert.equal(app.getState()[key],before[key],key);
+  assert.equal(app.getState().references,before.references);assert.deepEqual(revoked,[]);
+  assert.equal(w.document.querySelector('[data-action=handoff-undo]'),null);
+  let submittedSources;w.prepareReferences=async sources=>{submittedSources=sources;return {images:['原参考图内容']};};
+  await app.generate();assert.deepEqual(Array.from(submittedSources),['blob:original']);
+  const payload=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
+  assert.equal(payload.count,3);assert.equal(payload.size,'1600x1200');assert.equal(payload.prompt,before.prompt.trim());
+});
+
+test('连续带入只撤销最近一次，旧快照资源释放；本地工厂原图不依赖工厂对象 URL',async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:old',ownedURL:true});
+  confirmHandoff(w,app,handoffValue('第一次',{useReference:true,source:{name:'工厂原图',image:'blob:factory-owned',dataURL:'data:image/png;base64,AAAA',ownedURL:true,width:800,height:1000,mime:'image/png'}}));
+  assert.equal(app.getState().references[0].url,'data:image/png;base64,AAAA');
+  confirmHandoff(w,app,handoffValue('第二次'));assert.deepEqual(revoked,['blob:old']);
+  w.document.querySelector('[data-action=handoff-undo]').click();
+  assert.equal(app.getState().prompt,'第一次');assert.equal(app.getState().references[0].url,'data:image/png;base64,AAAA');
+  app.undoFactoryHandoff();assert.equal(app.getState().prompt,'第一次');assert.deepEqual(revoked,['blob:old']);
+});
+
+for(const [label,change] of [
+  ['提示词',w=>inputValue(w,'#prompt','新的创作')],
+  ['数量',w=>inputValue(w,'[data-option=count]','2')],
+  ['画幅',w=>w.document.querySelector('[data-option=ratio][data-value="1:1"]').click()],
+  ['质量',w=>inputValue(w,'[data-option=quality]','快速','change')],
+  ['模型',w=>inputValue(w,'#image-model',models[1].id,'change')],
+  ['参考图',w=>w.document.querySelector('[data-action=remove-upload]').click()],
+  ['生成',async(w,app)=>{w.prepareReferences=async()=>({images:['模拟参考图']});await app.generate();}],
+  ['重置',w=>w.document.querySelector('[data-action=new]').click()]
+])test(`带入后修改${label}使撤销失效且释放快照，旧入口不能覆盖新创作`,async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:old',ownedURL:true});
+  confirmHandoff(w,app,handoffValue('工厂',{useReference:true,source:{name:'原图',image:'/source.png',width:800,height:1000,mime:'image/png'}}));
+  await change(w,app);const after=app.getState();
+  assert.equal(w.document.querySelector('[data-action=handoff-undo]'),null);assert.deepEqual(revoked,['blob:old']);
+  app.undoFactoryHandoff();assert.equal(app.getState().prompt,after.prompt);assert.equal(app.getState().count,after.count);assert.equal(app.getState().references,after.references);
+});
+
+test('退出及账户变化后不能恢复前账户快照或确认旧带入',async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:private',ownedURL:true});
+  confirmHandoff(w,app);app.getState().apiSettings.user={id:'other-account'};
+  app.undoFactoryHandoff();assert.deepEqual(revoked,['blob:private']);assert.equal(app.getState().prompt,'工厂提示词');
+  app.useFactoryPrompt(handoffValue('禁止跨账户带入'));app.getState().apiSettings.user={id:'third-account'};
+  w.document.querySelector('[data-action=handoff-confirm]').click();assert.equal(app.getState().prompt,'工厂提示词');
+  app.getState().references.push({id:'next',url:'blob:next',ownedURL:true});confirmHandoff(w,app);app.resetSession();
+  assert.deepEqual(revoked,['blob:private','blob:next']);app.undoFactoryHandoff();assert.equal(app.getState().references.length,0);
+});
+
+test('撤销恢复 GIF 参数；局部编辑画布经过工厂和撤销后仍可提交',async t=>{
+  const {w,app,calls}=setup(t,{handler:async path=>path==='/api/prompt-factory'?Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[]}):null});await until(()=>w.document.querySelector('.workspace'));
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  inputValue(w,'[data-gif=frames]','12');inputValue(w,'[data-gif=duration]','450');
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(app.getState().outputFormat,'gif');assert.equal(app.getState().frameCount,12);assert.equal(app.getState().frameDurationMs,450);
+  w.document.querySelector('[data-option=outputFormat][data-value=jpeg]').click();
+  w.HTMLCanvasElement.prototype.getContext=()=>({});w.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,paint';
+  w.location.hash='edit';await until(()=>w.document.querySelector('[data-action=edit-area]'));
+  w.document.querySelector('[data-action=edit-area]').click();const canvas=w.document.querySelector('#mask');
+  inputValue(w,'#brush-size','65');const before=app.getState();
+  w.location.hash='factory';await until(()=>w.document.querySelector('.factory-layout'));
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(w.location.hash,'#edit');assert.equal(w.document.querySelector('#mask'),canvas);assert.equal(app.getState().drawing,true);assert.equal(app.getState().brushSize,65);assert.equal(app.getState().references,before.references);
+  let sentMask;w.prepareReferences=async(sources,mask)=>{sentMask=mask;return {images:['模拟参考图'],mask};};
+  await app.generate();assert.equal(sentMask,'data:image/png;base64,paint');assert.equal(app.getState().editMask.canvas,canvas);assert.ok(calls.some(row=>row.path==='/api/tasks'&&row.init.method==='POST'));
 });
 
 for(const entry of ['作品库','广场'])for(const format of ['jpeg','gif'])test(`${entry}复用${format}描述清理旧参考图、涂选与撤销，重新添加的参考图才会提交`,async t=>{
@@ -567,6 +657,30 @@ test('待恢复期间从作品库主动编辑图片，使用新输入而非旧�
   assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().references.length,1);assert.match(app.getState().prompt,/保留主体和构图/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/待处理的旧稿/);
 });
 
+test('待恢复的本地草稿被带入替换后，撤销还原待恢复状态和存储原稿',async t=>{
+  const first=setup(t);await until(()=>first.w.document.querySelector('.workspace'));await tick();
+  inputValue(first.w,'#prompt','尚未恢复的原始草稿');inputValue(first.w,'#count-main','4');await tick();
+  const {w,app}=setup(t,{storage:storageSnapshot(first.w)});await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  const original=w.localStorage.getItem(draftKey);app.useFactoryPrompt(handoffValue());
+  assert.match(w.document.querySelector('#modal').textContent,/待恢复的本地草稿也将替换/);
+  w.document.querySelector('[data-action=close-modal]').click();assert.equal(w.localStorage.getItem(draftKey),original);
+  confirmHandoff(w,app);await tick();assert.equal(app.getState().pendingDraft,null);assert.equal(JSON.parse(w.localStorage.getItem(draftKey)).values.prompt,'工厂提示词');
+  app.undoFactoryHandoff();await tick();assert.equal(w.localStorage.getItem(draftKey),original);assert.ok(w.document.querySelector('[data-action=restore-draft]'));
+  const reloaded=setup(t,{storage:storageSnapshot(w)});await until(()=>reloaded.w.document.querySelector('[data-action=restore-draft]'));
+  reloaded.w.document.querySelector('[data-action=restore-draft]').click();assert.equal(reloaded.app.getState().prompt,'尚未恢复的原始草稿');assert.equal(reloaded.app.getState().count,4);
+});
+
+test('已恢复草稿的缺图提示随撤销恢复，撤销后的文本与参数继续保存',async t=>{
+  const first=setup(t);await until(()=>first.w.document.querySelector('.workspace'));await tick();
+  inputValue(first.w,'#prompt','需要重新选择参考图的草稿');inputValue(first.w,'#count-main','2');
+  first.app.getState().references.push({id:'reference-to-reselect',url:'/old.png'});first.w.dispatchEvent(new first.w.Event('pagehide'));
+  const {w,app}=setup(t,{storage:storageSnapshot(first.w)});await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  w.document.querySelector('[data-action=restore-draft]').click();assert.equal(app.getState().missingReferences,1);
+  confirmHandoff(w,app);await tick();assert.equal(app.getState().missingReferences,0);
+  app.undoFactoryHandoff();await tick();assert.equal(app.getState().missingReferences,1);assert.match(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  const saved=JSON.parse(w.localStorage.getItem(draftKey)).values;assert.equal(saved.prompt,'需要重新选择参考图的草稿');assert.equal(saved.count,2);assert.equal(saved.referenceCount,1);
+});
+
 for(const entry of ['作品库','广场'])for(const recovered of [false,true])test(`${entry}复用替换${recovered?'已恢复':'待恢复'}草稿，刷新后不再要求旧参考图`,async t=>{
   const values={prompt:'旧草稿描述',selectedModel:models[0].id,mode:'edit',ratio:'3:2',lastRatio:'3:2',resolution:'standard',customWidth:1536,customHeight:1024,quality:'快速',complexity:'high',count:1,outputFormat:'jpeg',frameCount:9,frameDurationMs:200,referenceCount:2};
   const {w,app,calls}=setup(t,{withCommunity:true,storage:{[draftKey]:JSON.stringify({version:1,values})},handler:async(path,init)=>{
@@ -709,6 +823,19 @@ test('原图延迟加载或重试加载时初始化画布，旧预览回调不�
   stale.dispatchEvent(new w.Event('load'));image.dispatchEvent(new w.Event('load'));app.render();
   assert.equal(w.document.querySelector('#mask').width,4);assert.equal(w.document.querySelector('#mask').height,3);
   assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
+
+test('工厂撤销恢复主图蒙版后，提交被拒仍保留原选区',async t=>{
+  let submitted;
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){submitted=JSON.parse(init.body);return Response.json({error:{code:'task_limit',message:'模拟提交拒绝'}},{status:409});}
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint(),primary=app.getState().references[0].id;
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(app.getState().editMask.sourceId,primary);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  await app.generate();assert.ok(submitted.mask);assert.equal(app.getState().drawing,true);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
 });
 
 test('提示词编辑稿在栏目切换后保留，退出再登录其他账户后清空',async t=>{
