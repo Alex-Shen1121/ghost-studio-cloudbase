@@ -1,3 +1,4 @@
+import { createDraftStorage, restoreDraft } from './workspace-draft.mjs';
 import { imageFailureHTML, updateImageFeedback, retryImage } from './image-feedback.mjs';
 import { createPromptOptimizer } from './prompt-optimizer.mjs';
 import { MAX_PROMPT_LENGTH } from './prompt-format.mjs';
@@ -47,7 +48,7 @@ const icons = {
 };
 const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${icons[name] || icons.image}</svg>`;
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-// 沿用既有存储键，保留更名前的模型与画质偏好。
+// 保留偏好键前缀，按已验证的账户 ID 隔离。
 const STORAGE = 'yingjian-live-v1';
 const qualityLabels={low:'快速',medium:'标准',high:'精细',xhigh:'极精细',max:'最高'};
 let apiSettings={authenticated:false,role:null,enabled:false,models:[],loading:true,error:''};
@@ -59,12 +60,10 @@ const samples = [
   {id:'still-life',title:'一束午后的光',prompt:stillLifePrompt,image:'assets/still-life.jpg',ratio:'4:5',quality:'精细',style:'摄影',created:'2026-11-05 14:18',favorite:true,sample:true}
 ];
 const initial = {works:[],defaultQuality:'快速',selectedModel:''};
-let saved;
-try { saved=JSON.parse(localStorage.getItem(STORAGE)); } catch { saved=null; }
-let state={...structuredClone(initial),defaultQuality:saved?.defaultQuality||'快速',selectedModel:saved?.selectedModel||''};
+let state=structuredClone(initial);
 let route='create', prompt=architecturePrompt, ratio='3:2', quality=state.defaultQuality, count=1;
 let promptRevision=0;
-function setPrompt(value){invalidateHandoff();prompt=value;promptRevision++;optimizer.invalidateUndo();}
+function setPrompt(value){invalidateHandoff();prompt=value;promptRevision++;optimizer.invalidateUndo();scheduleDraftSave();}
 function syncPrompt(){const input=document.getElementById('prompt');if(input)input.value=prompt;const button=document.querySelector('[data-action=opt-open]');if(button){button.disabled=!prompt.trim();button.title=prompt.trim()?'优化已有提示词':'请先输入描述';}const hint=document.getElementById('opt-prompt-hint');if(hint)hint.hidden=Boolean(prompt.trim());const undo=document.getElementById('opt-undo');if(undo)undo.innerHTML=optimizer.undoHTML();}
 let resolution='standard',lastRatio='3:2',customWidth=1536,customHeight=1024;
 let previewObserver=null,previewFrame=0;
@@ -74,13 +73,44 @@ let selectedId='architecture', filter='all', query='', busy=false, drawing=false
 let bootState='checking', authEpoch=0, previewSource=false, editorPane='prompt', latestSubmission=null;
 let workspaceRoute='create',maskCanvas=null,handoffUndo=null,pendingHandoff=null;
 let selectionMode=false, selectedWorks=new Set(), bulkBusy=false, worksRevision=0;
+let draftMode='create',draftOwner=null,pendingDraft=null,draftBaseline='',draftSaveQueued=false,draftNotice='',missingReferences=0;
+const draftStorage=createDraftStorage(()=>localStorage,message=>{draftNotice=message;updateDraftNotice();});
+function draftValues(){return {prompt,selectedModel,mode:['create','edit'].includes(route)?route:draftMode,ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs,referenceCount:references.length||missingReferences};}
+function saveDraft(){
+  if(!draftOwner||draftOwner!==apiSettings.user?.id||!apiSettings.authenticated||pendingDraft)return;
+  const values=draftValues(),serialized=JSON.stringify(values);draftMode=values.mode;
+  if(serialized===draftBaseline)return;
+  draftBaseline=serialized;draftStorage.write(draftOwner,values);
+}
+function scheduleDraftSave(){if(draftSaveQueued)return;draftSaveQueued=true;queueMicrotask(()=>{draftSaveQueued=false;saveDraft();});}
+function draftNoticeHTML(){return `${pendingDraft?'<strong>找到本账户的本地草稿</strong><span>恢复或放弃后继续创作。参考图和涂选需重新选择。</span><div class="draft-actions"><button class="btn primary" data-action="restore-draft">恢复草稿</button><button class="btn" data-action="discard-draft">放弃草稿</button></div>':''}${draftNotice?`<p>${esc(draftNotice)}</p>`:''}${missingReferences?`<p>草稿原有 ${missingReferences} 张参考图，文件与涂选未恢复，请重新选择参考图。<button class="text-btn" data-action="forget-references">不再使用参考图</button></p>`:''}`;}
+function updateDraftNotice(){const node=document.getElementById('draft-notice');if(node){node.innerHTML=draftNoticeHTML();node.hidden=!node.innerHTML;}}
+function forgetDraft(){invalidateHandoff();pendingDraft=null;missingReferences=0;draftNotice='';draftStorage.remove(draftOwner);draftBaseline=JSON.stringify(draftValues());}
+function recoverDraft(){
+  if(!pendingDraft)return;
+  const {values,notices}=restoreDraft(pendingDraft,apiSettings.models,apiSettings.defaultModel,qualityLabels);
+  pendingDraft=null;clearReferences();setPrompt(values.prompt);
+  ({ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs}=values);
+  selectedModel=values.selectedModel;missingReferences=values.referenceCount;draftNotice=notices.join(' ');
+  route=values.mode;history.replaceState(null,'','#'+route);window.dispatchEvent(new Event('studio:navigate'));
+  selectedId=null;latestSubmission=null;persist();draftBaseline='';saveDraft();renderWorkspace();
+}
+function prepareAccountDraft(){
+  if(draftOwner===apiSettings.user?.id)return;
+  draftOwner=apiSettings.user?.id||null;pendingDraft=null;draftNotice='';missingReferences=0;
+  let saved;try{saved=JSON.parse(localStorage.getItem(STORAGE+':'+draftOwner));}catch{}
+  state.defaultQuality=saved?.defaultQuality||'快速';quality=state.defaultQuality;
+  setModel(apiSettings.models.some(m=>m.id===saved?.selectedModel)?saved.selectedModel:apiSettings.defaultModel||apiSettings.models[0]?.id);
+  pendingDraft=draftStorage.read(draftOwner);draftBaseline=JSON.stringify(draftValues());
+}
+
 const taskCenter=createTaskCenter({request:apiRequest,onChange:updateTaskUI,onFinished:finishTasks});
 const app=document.getElementById('app'), modal=document.getElementById('modal');
 const inviteAdmin=createInviteAdmin({request:apiRequest,esc,icon,toast,openDialog,closeDialog,onProviderChanged:refreshModels,budgetHTML:()=>community.budgetAdminHTML(),getUser:()=>apiSettings.user,rerender:()=>{if(apiSettings.authenticated&&route.startsWith('admin'))render();}});
-const community=createCommunity({request:apiRequest,esc,icon,toast,openDialog,closeDialog,rerender:(reason)=>{if(apiSettings.authenticated&&!busy){if(reason==='budget'&&['create','edit'].includes(route))updateSizeSummary();else render();}},getUser:()=>apiSettings.user,getModels:()=>apiSettings.models,getWorks:()=>state.works,onAccount:session=>{invalidateHandoff();pendingHandoff=null;authEpoch++;apiSettings={...apiSettings,...session};render();},onReuse:w=>{setPrompt(w.prompt);ratio=w.ratio;quality=w.quality;complexity=w.complexity||'high';clearReferences();drawing=false;setModel(w.model);reuseMedia(w);const size=dimensions(w.size);if(size&&selectedCapability()?.customSize&&w.mime!=='image/gif'){ratio='custom';resolution='custom';customWidth=size.width;customHeight=size.height;}location.hash='create';render();toast('提示词已填入，可以继续调整。');}});
+const community=createCommunity({request:apiRequest,esc,icon,toast,openDialog,closeDialog,rerender:(reason)=>{if(apiSettings.authenticated&&!busy){if(reason==='budget'&&['create','edit'].includes(route))updateSizeSummary();else render();}},getUser:()=>apiSettings.user,getModels:()=>apiSettings.models,getWorks:()=>state.works,onAccount:session=>{invalidateHandoff();pendingHandoff=null;authEpoch++;apiSettings={...apiSettings,...session};render();},onReuse:w=>{pendingDraft=null;setPrompt(w.prompt);ratio=w.ratio;quality=w.quality;complexity=w.complexity||'high';clearReferences();drawing=false;setModel(w.model);reuseMedia(w);const size=dimensions(w.size);if(size&&selectedCapability()?.customSize&&w.mime!=='image/gif'){ratio='custom';resolution='custom';customWidth=size.width;customHeight=size.height;}location.hash='create';render();toast('提示词已填入，可以继续调整。');}});
 const factory=createPromptFactory({request:apiRequest,esc,icon,toast,rerender:()=>{if(apiSettings.authenticated&&route==='factory')renderFactory();},prepareImage:prepareFactoryImage,sourceData:async source=>(await editInput(source,null,3.6*1024*1024)).image,getModels:()=>apiSettings.models,getSelectedModel:()=>selectedModel,getTasks:()=>taskCenter.snapshot(),onTask:task=>{taskCenter.add(task);taskCenter.refresh();},onHandoff:useFactoryPrompt});
 const optimizer=createPromptOptimizer({request:apiRequest,esc,icon,toast,openDialog,closeDialog,getPrompt:()=>prompt,getVersion:()=>promptRevision,getContext:()=>({mode:route==='edit'?'edit':'generate',outputFormat}),setPrompt,onChange:syncPrompt});
-function persist(){try{localStorage.setItem(STORAGE,JSON.stringify({defaultQuality:state.defaultQuality,selectedModel}));}catch{}}
+function persist(){if(!apiSettings.user?.id)return;try{localStorage.setItem(STORAGE+':'+apiSettings.user.id,JSON.stringify({defaultQuality:state.defaultQuality,selectedModel}));}catch{}}
 function current(){return state.works.find(w=>w.id===selectedId)||samples.find(w=>w.id===selectedId)||state.works[0]||samples[0];}
 function brand(){return '<a class="brand" href="#create" aria-label="Ghost Studio 创作工作台"><img src="assets/mark.svg" alt=""><strong>Ghost Studio</strong></a>';}
 const navigation=[['create','create','工作台'],['factory','edit','提示词工厂'],['library','grid','我的作品'],['square','image','分享广场'],['changelog','clock','更新日志'],['templates','layers','灵感模板'],['budget','clock','图片额度']];
@@ -159,7 +189,7 @@ function setupPreviewFit(){
   const schedule=()=>{if(!stage.isConnected)return;cancelAnimationFrame(previewFrame);previewFrame=requestAnimationFrame(fit);};
   previewObserver=new ResizeObserver(schedule);previewObserver.observe(stage);img.addEventListener('load',schedule,{once:true});schedule();
 }
-function renderWorkspace(){workspaceRoute=route;const promptNode=document.getElementById('prompt'),promptScroll=promptNode?.value===prompt?promptNode.scrollTop:0;const referenceScroll=document.querySelector('.reference-grid')?.scrollLeft||0;shell(`<div class="workspace-topline"><h1>创作工作台</h1><span>把脑海里的那一幕，留在这里。</span><div class="workspace-tools"><button class="text-btn reset-workspace" data-action="new" title="清空提示词、参考图和预览，恢复默认生成参数" ${busy||referenceLoading?'disabled':''}>${icon('refresh')}清空重置</button><a href="#budget">${community.budgetSummary()}</a></div></div><div class="workspace" data-editor-pane="${editorPane}"><nav class="editor-tabs" aria-label="创作区域"><button data-action="editor-pane" data-pane="prompt" aria-pressed="${editorPane==='prompt'}">提示词与参考图</button><button data-action="editor-pane" data-pane="parameters" aria-pressed="${editorPane==='parameters'}">参数设置</button></nav>${composer()}${settingsPanel()}${generateArea()}${preview()}</div>`);setupPreviewFit();setupCanvas();updateSizeSummary();keepSelectedVisible();const referenceStrip=document.querySelector('.reference-grid');if(referenceStrip)referenceStrip.scrollLeft=referenceScroll;document.getElementById('prompt').scrollTop=promptScroll;}
+function renderWorkspace(){workspaceRoute=route;scheduleDraftSave();const promptNode=document.getElementById('prompt'),promptScroll=promptNode?.value===prompt?promptNode.scrollTop:0;const referenceScroll=document.querySelector('.reference-grid')?.scrollLeft||0;shell(`<div class="workspace-topline"><h1>创作工作台</h1><span>把脑海里的那一幕，留在这里。</span><div class="workspace-tools"><button class="text-btn reset-workspace" data-action="new" title="清空提示词、参考图和预览，恢复默认生成参数" ${busy||referenceLoading?'disabled':''}>${icon('refresh')}清空重置</button><a href="#budget">${community.budgetSummary()}</a></div></div><section class="draft-notice" id="draft-notice" aria-label="本地草稿" aria-live="polite" ${!pendingDraft&&!draftNotice&&!missingReferences?'hidden':''}>${draftNoticeHTML()}</section><div class="workspace" data-editor-pane="${editorPane}" ${pendingDraft?'inert':''}><nav class="editor-tabs" aria-label="创作区域"><button data-action="editor-pane" data-pane="prompt" aria-pressed="${editorPane==='prompt'}">提示词与参考图</button><button data-action="editor-pane" data-pane="parameters" aria-pressed="${editorPane==='parameters'}">参数设置</button></nav>${composer()}${settingsPanel()}${generateArea()}${preview()}</div>`);setupPreviewFit();setupCanvas();updateSizeSummary();keepSelectedVisible();const referenceStrip=document.querySelector('.reference-grid');if(referenceStrip)referenceStrip.scrollLeft=referenceScroll;document.getElementById('prompt').scrollTop=promptScroll;}
 function refreshPreview(){if(!apiSettings.authenticated||!['create','edit'].includes(route))return;const node=document.querySelector('.preview-column');if(!node)return;previewObserver?.disconnect();cancelAnimationFrame(previewFrame);node.outerHTML=preview();updatePreviewStatus();setupPreviewFit();setupCanvas();keepSelectedVisible();}
 
 function filteredWorks(){return state.works.filter(w=>(filter!=='favorites'||w.favorite)&&(!query||(w.title+' '+w.prompt).toLowerCase().includes(query.toLowerCase())));}
@@ -172,7 +202,7 @@ function renderLibrary(){shell(header('我的作品','每一次灵感，都有�
 const templates=[['头像写真','一张自然、松弛、有温度的个人头像。','自然光下的人像写真，干净的浅灰背景，柔和侧光，胶片摄影，真实皮肤质感，安静放松。','4:5'],['文章封面','为一个主题找到合适的视觉表达。','一本打开的书，纸张化为轻盈的白鸟飞向天空，极简编辑插画，柔和蓝色，留出标题空间。','3:2'],['产品摄影','让产品成为画面的中心。','一瓶琥珀色香水放在天然石材上，柔和阳光透过玻璃，米白背景，精致商业产品摄影。','4:5'],['手机壁纸','留一片风景在日常里。','层叠的蓝绿色山峰，晨雾，辽阔的天空，静谧胶片摄影，无人物，无文字。','9:16']];
 function renderTemplates(){shell(header('灵感模板','从一个好想法开始。')+`<section class="template-feature" aria-label="精选灵感">${samples.map((w,i)=>`<article class="template-card"><img src="${w.image}" alt="${esc(w.title)}"><div class="template-info"><div class="inline"><h2>${i?'艺术静物':'建筑与空间'}</h2><span class="spacer"></span><span class="small muted">${w.ratio}</span></div><p>${i?'让光线、色彩与材质，讲述一个小故事。':'在真实与想象之间，建一处属于你的地方。'}</p><button class="btn" data-action="use-template" data-template="${w.id}">使用这个灵感 ${icon('arrow')}</button></div></article>`).join('')}</section><div class="section-heading"><h2>你也可以从这里开始</h2></div><section class="template-list" aria-label="用途模板">${templates.map(([name,desc],i)=>`<div class="template-row"><div><h3>${name}</h3><p>${desc}</p></div><button class="btn ghost" data-action="use-template" data-template="${i}" aria-label="使用${name}模板">${icon('arrow')}</button></div>`).join('')}</section>`);}
 function render(){if(bootState==='checking'||bootState==='unavailable'){renderBoot();return;}if(!apiSettings.authenticated){renderGate();return;}if(['create','edit'].includes(route))renderWorkspace();else if(route==='factory')renderFactory();else if(route==='library')renderLibrary();else if(route.startsWith('admin'))renderAdmin();else if(['square','budget','account'].includes(route))renderCommunity();else if(route==='changelog')shell(header('更新日志','Ghost Studio 的每一步变化。',`<a class="btn" href="#create">返回工作台</a>`)+changelogHTML(esc));else renderTemplates();}
-function navigate(){const previousRoute=route;closeSelectMenu();const next=location.hash.slice(1).split('?')[0]||'create';if(next==='register')authMode='register';route=['create','edit','library','templates','admin','admin-api','admin-budget','admin-accounts','square','budget','account','changelog','factory','admin-factory','admin-optimizer'].includes(next)?next:'create';if(['create','edit'].includes(route)&&route!==workspaceRoute)invalidateHandoff();if(route==='edit'&&apiSettings.authenticated&&previousRoute!=='edit'&&!references.length&&selectedId!==null&&current().mime!=='image/gif')setEditSource(current());if(route==='edit'&&previousRoute!=='edit'&&references.length)previewSource=true;if(route==='edit'&&prompt===architecturePrompt)setPrompt('保留建筑的结构，把午后光线改成柔和的日落氛围。');if(modal.open)closeDialog();delete modal.dataset.viewer;render();window.scrollTo(0,0);}
+function navigate(){const previousRoute=route;closeSelectMenu();const next=location.hash.slice(1).split('?')[0]||'create';if(next==='register')authMode='register';route=['create','edit','library','templates','admin','admin-api','admin-budget','admin-accounts','square','budget','account','changelog','factory','admin-factory','admin-optimizer'].includes(next)?next:'create';if(['create','edit'].includes(route)&&route!==workspaceRoute)invalidateHandoff();if(route==='edit'&&!pendingDraft&&!missingReferences&&apiSettings.authenticated&&previousRoute!=='edit'&&!references.length&&selectedId!==null&&current().mime!=='image/gif')setEditSource(current());if(route==='edit'&&previousRoute!=='edit'&&references.length)previewSource=true;if(route==='edit'&&!pendingDraft&&prompt===architecturePrompt)setPrompt('保留建筑的结构，把午后光线改成柔和的日落氛围。');if(modal.open)closeDialog();delete modal.dataset.viewer;render();window.scrollTo(0,0);}
 function renderFactory(){shell(header('提示词工厂','从一张画面，提炼下一次创作的提示词。',`<a class="btn" href="#create">返回工作台</a>`)+factory.html());factory.ensureLoaded();}
 function renderCommunity(){const meta={square:['分享广场','灵感，在彼此之间流动。'],budget:['图片额度','查看共享预算，估算下一幅画面的成本。'],account:['账户设置','管理你的登录信息与对外昵称。']}[route];shell(header(meta[0],meta[1],`<a class="btn" href="#create">${icon('create')}开始创作</a>`)+(route==='square'?community.squareHTML():route==='budget'?community.budgetHTML():community.accountHTML()));if(route==='square')community.ensureSquare();}
 function renderAdmin(){inviteAdmin.selectTab(route==='admin-optimizer'?'optimizer':route==='admin-factory'?'factory':route==='admin-api'?'provider':route==='admin-budget'?'budget':route==='admin-accounts'?'accounts':'invites');if(apiSettings.role!=='admin'){shell(header('无法访问','此页面仅对超级管理员开放。',`<a class="btn" href="#create">返回创作</a>`));return;}shell(header('后台设置','管理访问方式与图片服务。',`<a class="btn" href="#create">${icon('create')}返回创作</a>`)+inviteAdmin.html());inviteAdmin.ensureLoaded();}
@@ -186,10 +216,10 @@ function resetWorkspace(){
   ratio=lastRatio='3:2';resolution='standard';customWidth=1536;customHeight=1024;quality='快速';complexity='high';count=1;
   outputFormat='jpeg';frameCount=GIF_DEFAULTS.frameCount;frameDurationMs=GIF_DEFAULTS.frameDurationMs;brushSize=36;editorPane='prompt';
   setModel(apiSettings.models.some(model=>model.id===apiSettings.defaultModel)?apiSettings.defaultModel:apiSettings.models[0]?.id);
-  closeDialog();route='create';if(location.hash!=='#create'){history.replaceState(null,'','#create');window.dispatchEvent(new Event('studio:navigate'));}renderWorkspace();
+  closeDialog();route='create';forgetDraft();if(location.hash!=='#create'){history.replaceState(null,'','#create');window.dispatchEvent(new Event('studio:navigate'));}renderWorkspace();
   document.getElementById('prompt').focus();toast('已清空内容并恢复默认参数。');
 }
-function clearReferences(){invalidateHandoff();referenceRevision++;previewSource=false;releaseReferences(references);references=[];drawing=false;maskCanvas=null;}
+function clearReferences(){missingReferences=0;invalidateHandoff();referenceRevision++;previewSource=false;releaseReferences(references);references=[];drawing=false;maskCanvas=null;}
 function releaseReferences(items){for(const ref of items){if(ref.ownedURL)URL.revokeObjectURL(ref.url);}}
 function setEditSource(work){if(work.mime==='image/gif'){toast('请上传静态参考图来生成新动图；GIF 文件不能直接作为参考图。');return false;}clearReferences();const size=dimensions(work.size);references=[{id:crypto.randomUUID(),name:work.title,url:work.image,mime:work.mime||'image/jpeg',ratio:work.ratio,width:size?.width||0,height:size?.height||0,fileBytes:work.fileBytes,sourceWorkId:work.live?work.id:null}];previewSource=true;return true;}
 function reuseMedia(work){outputFormat=work.mime==='image/gif'&&supportsGif(selectedModel)?'gif':'jpeg';if(outputFormat==='gif'){frameCount=Math.min(16,Math.max(2,work.requestedFrameCount||work.frameCount||9));frameDurationMs=work.frameDurationMs||200;}}
@@ -206,7 +236,7 @@ function selectWork(id){if(busy||referenceLoading||!state.works.some(w=>w.id===i
 
 function moveWork(direction){if(busy||selectedId===null)return;const id=stepWork(state.works,current().id,direction);if(!id||id===selectedId)return;const viewer=modal.open&&modal.dataset.viewer==='works';if(viewer){selectedId=id;showImage(id);const control=document.getElementById(direction<0?'viewer-previous-work':'viewer-next-work');if(!control?.disabled)control?.focus({preventScroll:true});}else{selectWork(id);const control=document.getElementById(direction<0?'preview-previous-work':'preview-next-work');if(!control?.disabled)control?.focus({preventScroll:true});}}
 function showImage(id){const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||current();if(w.live)selectedId=w.id;openDialog(esc(w.title),`${w.live?`<div class="image-viewer-nav">${workNavigation(w,'viewer')}</div>`:''}<div class="viewer-image" data-image-view><img data-preview-image src="${esc(w.image)}" alt="${esc(w.title)}">${imageFailureHTML(icon)}</div><p class="dialog-copy">${esc(w.prompt)}</p>${w.live?`<dl class="work-details">${w.mime==='image/gif'?`<div><dt>动画信息</dt><dd>${esc(animationSummary(w))}</dd></div>`:''}${w.referenceCount?`<div><dt>参考图片</dt><dd>${w.referenceCount} 张</dd></div>`:''}<div><dt>生成模型</dt><dd>${esc(w.model||'未记录')}</dd></div><div><dt>生成质量</dt><dd>${esc(w.quality)}</dd></div>${w.complexity?`<div><dt>思考强度</dt><dd>${({low:'低',medium:'中',high:'高'})[w.complexity]||esc(w.complexity)}</dd></div>`:''}</dl>`:''}<p class="small muted"><span data-image-status="${w.sample?'示例作品':w.live?'已保存':'上传原图'}">${w.sample?'示例作品':w.live?'已保存':'上传原图'}</span> · ${esc(w.ratio)}${Number.isFinite(w.fileBytes)?' · '+formatBytes(w.fileBytes):''}${w.size?' · '+esc(prettySize(w.size))+' 像素':''}</p><div class="dialog-actions">${w.live?`<button class="btn" data-action="${w.shared?'square-unshare':'square-share'}" data-id="${w.id}">${w.shared?'撤回分享':'分享到广场'}</button>`:''}<button class="btn" data-action="use-work" data-id="${w.id}">${icon('copy')}复用描述</button><button class="btn" data-action="edit-work" data-id="${w.id}">${icon('edit')}编辑图片</button><button class="btn ink" data-action="download" data-id="${w.id}">${icon('download')}下载图片</button></div>`,'dialog-image');if(w.live)modal.dataset.viewer='works';}
-function updateSizeSummary(){document.querySelectorAll('[data-cost-estimate]').forEach(el=>{el.textContent=community.estimateHint(selectedModel,requestedSize(),Object.keys(qualityLabels).find(k=>qualityLabels[k]===quality)||'low',outputFormat);});const model=selectedCapability(),error=model?currentSizeError():'';if(model&&ratio==='custom'){document.querySelectorAll('select[data-option=resolution]').forEach(el=>{el.innerHTML=resolutionChoices(model);});document.querySelectorAll('.ratio-current').forEach(el=>{el.textContent='自定义尺寸 · 当前比例 '+(ratioOf(requestedSize())||'待填写');});}document.querySelectorAll('[data-size-summary]').forEach(el=>{el.textContent=sizeSummary();el.classList.toggle('danger',Boolean(error));});const quantityError=countError(count);document.querySelectorAll('[data-count-error]').forEach(el=>el.textContent=quantityError);const button=document.querySelector('.generate-btn');if(button)button.disabled=busy||referenceLoading||taskCenter.snapshot().activeCount>=3||Boolean(error)||Boolean(quantityError);}
+function updateSizeSummary(){scheduleDraftSave();document.querySelectorAll('[data-cost-estimate]').forEach(el=>{el.textContent=community.estimateHint(selectedModel,requestedSize(),Object.keys(qualityLabels).find(k=>qualityLabels[k]===quality)||'low',outputFormat);});const model=selectedCapability(),error=model?currentSizeError():'';if(model&&ratio==='custom'){document.querySelectorAll('select[data-option=resolution]').forEach(el=>{el.innerHTML=resolutionChoices(model);});document.querySelectorAll('.ratio-current').forEach(el=>{el.textContent='自定义尺寸 · 当前比例 '+(ratioOf(requestedSize())||'待填写');});}document.querySelectorAll('[data-size-summary]').forEach(el=>{el.textContent=sizeSummary();el.classList.toggle('danger',Boolean(error));});const quantityError=countError(count);document.querySelectorAll('[data-count-error]').forEach(el=>el.textContent=quantityError);const button=document.querySelector('.generate-btn');if(button)button.disabled=busy||referenceLoading||taskCenter.snapshot().activeCount>=3||Boolean(error)||Boolean(quantityError);}
 function updateParameters(){const focused=document.activeElement?.id;document.querySelectorAll('.parameters').forEach(el=>{el.outerHTML=parameters(el.closest('dialog')?'sheet':'main');});const summary=document.querySelector('.parameter-summary');if(summary){document.getElementById('summary-ratio').textContent=outputFormat==='gif'?'GIF · 自动尺寸':ratio==='custom'?'自定义':ratio;document.getElementById('summary-quality').textContent=quality;document.getElementById('summary-count').textContent=countError(count)?'数量待设置':count+(outputFormat==='gif'?' 段':' 张');}enhanceSelects(document);updateSizeSummary();if(focused){const target=document.getElementById(focused),closed=target?.closest('details:not([open])');(closed?.querySelector('summary')||target)?.focus({preventScroll:true});}}
 function nowText(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date());}
 function setupCanvas(){
@@ -242,6 +272,9 @@ function doAction(action,button){if(action==='handoff-confirm'){applyFactoryHand
   case 'bulk-favorite':case 'bulk-unfavorite':case 'bulk-download':bulkAction(action.slice(5));break;
   case 'bulk-delete':if(!selectedWorks.size||bulkBusy)return;openDialog(`删除选中的 ${selectedWorks.size} 张作品？`,`<p class="dialog-copy">所选作品及原图会从你的账户删除，已分享的图片也会从广场撤回。</p><div class="dialog-actions"><button class="btn" data-action="close-modal">取消</button><button class="btn ink" data-action="bulk-confirm-delete">确认删除</button></div>`);break;
   case 'bulk-confirm-delete':closeDialog();bulkAction('delete');break;
+  case 'restore-draft':recoverDraft();break;
+  case 'discard-draft':forgetDraft();renderWorkspace();break;
+  case 'forget-references':invalidateHandoff();missingReferences=0;updateDraftNotice();saveDraft();break;
   case 'logout':logout();break;
   case 'refresh-models':refreshModels();break;
   case 'close-modal':closeDialog();break;
@@ -258,12 +291,12 @@ function doAction(action,button){if(action==='handoff-confirm'){applyFactoryHand
   case 'favorite':toggleFavorite(id);break;
   case 'expand':showImage(id);break;
   case 'continue-edit':if((!previewSource||!references.length)&&!setEditSource(current()))return;setPrompt('保留主体和构图，把光线调整得更柔和。');location.hash='edit';if(route==='edit')renderWorkspace();break;
-  case 'edit-work':if(id!=='uploaded-reference'){const work=state.works.find(w=>w.id===id)||current();if(!setEditSource(work))return;selectedId=id;}setPrompt('保留主体和构图，把光线调整得更柔和。');closeDialog();if(route==='edit')renderWorkspace();else location.hash='edit';break;
-  case 'use-work':{const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||samples.find(w=>w.id===id);setPrompt(w.prompt);if(id!=='uploaded-reference'){ratio=w.customSize?'custom':w.ratio;quality=w.quality;selectedId=id;setModel(w.model||selectedModel);reuseMedia(w);const value=dimensions(w.size);if(value&&selectedCapability()?.customSize&&w.mime!=='image/gif'){ratio='custom';resolution='custom';customWidth=value.width;customHeight=value.height;}}closeDialog();if(route==='create')renderWorkspace();else location.hash='create';break;}
+  case 'edit-work':if(id!=='uploaded-reference'){const work=state.works.find(w=>w.id===id)||current();if(!setEditSource(work))return;selectedId=id;}pendingDraft=null;setPrompt('保留主体和构图，把光线调整得更柔和。');closeDialog();if(route==='edit')renderWorkspace();else location.hash='edit';break;
+  case 'use-work':{pendingDraft=null;const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||samples.find(w=>w.id===id);setPrompt(w.prompt);if(id!=='uploaded-reference'){ratio=w.customSize?'custom':w.ratio;quality=w.quality;selectedId=id;setModel(w.model||selectedModel);reuseMedia(w);const value=dimensions(w.size);if(value&&selectedCapability()?.customSize&&w.mime!=='image/gif'){ratio='custom';resolution='custom';customWidth=value.width;customHeight=value.height;}}closeDialog();if(route==='create')renderWorkspace();else location.hash='create';break;}
   case 'download':{const w=id==='uploaded-reference'?uploadWork():state.works.find(w=>w.id===id)||current();const a=document.createElement('a');a.href=w.image;a.download=`Ghost Studio-${w.title}.${mediaExtension(w)}`;document.body.appendChild(a);a.click();a.remove();toast('已开始下载图片');break;}
   case 'filter':if(bulkBusy)return;filter=button.dataset.filter;selectedWorks.clear();renderLibrary();break;
   case 'clear-search':query='';renderLibrary();break;
-  case 'use-template':{const key=button.dataset.template;const w=samples.find(w=>w.id===key);if(w){setPrompt(w.prompt);ratio=w.ratio;selectedId=w.id;}else{const t=templates[Number(key)];setPrompt(t[2]);ratio=t[3];}setModel(selectedModel);location.hash='create';toast('描述已填入，可以继续调整。');break;}
+  case 'use-template':{pendingDraft=null;const key=button.dataset.template;const w=samples.find(w=>w.id===key);if(w){setPrompt(w.prompt);ratio=w.ratio;selectedId=w.id;}else{const t=templates[Number(key)];setPrompt(t[2]);ratio=t[3];}setModel(selectedModel);location.hash='create';toast('描述已填入，可以继续调整。');break;}
   case 'edit-whole':drawing=false;previewSource=true;refreshPreview();break;
   case 'edit-area':if(outputFormat==='gif'){toast('GIF 不支持涂选区域，请使用整图与参考图生成。');return;}if(!references.length){toast('请先添加要编辑的静态图片。');return;}drawing=true;previewSource=true;refreshPreview();toast('在画面上涂选想修改的区域。');break;
   case 'clear-mask':{const c=document.getElementById('mask');if(c)c.getContext('2d').clearRect(0,0,c.width,c.height);toast('选区已清除');break;}
@@ -280,7 +313,7 @@ async function handleFiles(files){
   invalidateHandoff();const revision=referenceRevision;referenceLoading=true;renderWorkspace();const added=[];
   try{for(const file of files){const url=URL.createObjectURL(file);try{const picture=await loadImage(url);added.push({id:crypto.randomUUID(),name:file.name,url,ownedURL:true,width:picture.naturalWidth,height:picture.naturalHeight,fileBytes:file.size,mime:file.type});}catch(error){URL.revokeObjectURL(url);throw error;}}
     if(referenceRevision!==revision){for(const item of added)URL.revokeObjectURL(item.url);return;}
-    references.push(...added);maskCanvas=null;drawing=false;previewSource=route==='edit';toast(`已添加 ${added.length} 张参考图。`);
+    references.push(...added);maskCanvas=null;missingReferences=0;drawing=false;previewSource=route==='edit';toast(`已添加 ${added.length} 张参考图。`);
   }catch(error){for(const item of added)URL.revokeObjectURL(item.url);toast(error.message);}
   finally{referenceLoading=false;if(apiSettings.authenticated&&['create','edit'].includes(route))renderWorkspace();}
 }
@@ -293,6 +326,8 @@ modal.addEventListener('close',()=>{if(!modal.open){pendingHandoff=null;optimize
 modal.addEventListener('click',e=>{const button=e.target.closest('[data-opt-direction]');if(button)optimizer.direction(button.dataset.optDirection);});
 modal.addEventListener('click',e=>{if(e.target===modal){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeDialog();}});
 window.addEventListener('hashchange',navigate);
+window.addEventListener('pagehide',saveDraft);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)saveDraft();});
 navigate();
 initialize();
 
@@ -327,7 +362,7 @@ async function apiRequest(path,options={}){
   if(!response.ok){if(response.status===401&&apiSettings.authenticated){resetSession();apiSettings.error='登录已失效，请重新登录。';render();}const error=new Error(data.error?.message||'操作失败，请稍后重试。');error.code=data.error?.code;error.status=response.status;throw error;}
   return data;
 }
-function resetSession(){invalidateHandoff();pendingHandoff=null;workspaceRoute='create';authEpoch++;bootState='ready';apiSettings={authenticated:false,role:null,user:null,enabled:false,models:[],loading:false,error:''};taskCenter.stop();state.works=[];selectedWorks.clear();selectionMode=false;latestSubmission=null;busy=false;referenceLoading=false;bulkBusy=false;clearReferences();community.reset();inviteAdmin.reset();factory.reset();optimizer.reset();selectedId='architecture';closeDialog();}
+function resetSession(){invalidateHandoff();pendingHandoff=null;workspaceRoute='create';saveDraft();draftOwner=null;pendingDraft=null;draftBaseline='';draftNotice='';missingReferences=0;prompt=architecturePrompt;promptRevision++;ratio=lastRatio='3:2';resolution='standard';customWidth=1536;customHeight=1024;quality='快速';count=1;complexity='high';selectedModel='';outputFormat='jpeg';frameCount=GIF_DEFAULTS.frameCount;frameDurationMs=GIF_DEFAULTS.frameDurationMs;draftMode='create';authEpoch++;bootState='ready';apiSettings={authenticated:false,role:null,user:null,enabled:false,models:[],loading:false,error:''};taskCenter.stop();state.works=[];selectedWorks.clear();selectionMode=false;latestSubmission=null;busy=false;referenceLoading=false;bulkBusy=false;clearReferences();community.reset();inviteAdmin.reset();factory.reset();optimizer.reset();selectedId='architecture';closeDialog();}
 function renderBoot(){closeSelectMenu();document.body.classList.remove('workspace-view');document.documentElement.classList.remove('workspace-view');app.innerHTML=`<div class="boot-shell"><header>${brand()}</header><main id="main" class="boot-content" role="status">${bootState==='unavailable'?`<h1>暂时无法连接</h1><p>${esc(apiSettings.error||'请检查网络后重试。')}</p><button class="btn" data-action="retry-session">${icon('refresh')}重新连接</button>`:`<div class="spinner"></div><h1>正在进入创作空间</h1><p>加载你的账户与作品…</p>`}</main></div>`;}
 
 async function loadWorks(){
@@ -344,10 +379,10 @@ async function loadWorkspace(){
   apiSettings.loading=false;bootState='ready';
   if(results[0].status==='fulfilled'){
     const data=results[0].value;apiSettings={...apiSettings,...data,loading:false,error:''};
-    setModel(data.models.some(m=>m.id===state.selectedModel)?state.selectedModel:data.defaultModel);
   }else{apiSettings.enabled=false;apiSettings.error=results[0].reason.message;}
   if(results[1].status==='rejected')toast(results[1].reason.message);
-  if(route==='edit'&&!references.length&&selectedId!==null&&current().mime!=='image/gif')setEditSource(current());
+  prepareAccountDraft();
+  if(route==='edit'&&!pendingDraft&&!missingReferences&&!references.length&&selectedId!==null&&current().mime!=='image/gif')setEditSource(current());
   render();await taskCenter.start();
   if(epoch!==authEpoch||latestSubmission||selectedId===null)return;
   const task=taskCenter.snapshot().tasks.find(task=>task.kind!=='analysis'&&activeTask(task));
@@ -355,7 +390,7 @@ async function loadWorkspace(){
 }
 async function initialize(){
   bootState='checking';apiSettings.error='';renderBoot();
-  try{const session=await apiRequest('session');if(session.authenticated){apiSettings.role=session.role;apiSettings.user=session.user;await loadWorkspace();}else{bootState='ready';apiSettings.loading=false;renderGate();}}
+  try{const session=await apiRequest('session');if(session.authenticated){if(draftOwner&&draftOwner!==session.user.id)resetSession();apiSettings.role=session.role;apiSettings.user=session.user;await loadWorkspace();}else{resetSession();renderGate();}}
   catch(error){bootState='unavailable';apiSettings.loading=false;apiSettings.error=location.protocol==='file:'?'请通过网站地址打开，或启动后端服务。':error.message;renderBoot();}
 }
 async function authenticateForm(form){
@@ -408,7 +443,8 @@ async function editInput(src,selection,payloadLimit=MAX_REFERENCE_PAYLOAD){
   throw new Error('图片仍然过大，请换一张较小的图片。');
 }
 async function generate(){
-  if(busy||referenceLoading)return;
+  if(busy||referenceLoading||pendingDraft)return;
+  if(missingReferences){toast('草稿参考图未恢复，请重新选择，或在草稿提示中选择不再使用参考图。');return;}
   if(!apiSettings.enabled||!selectedModel){toast('请先刷新模型列表。');return;}
   if(!prompt.trim()){document.getElementById('prompt-error').textContent='先描述一下你想要的画面。';document.getElementById('prompt').focus();return;}
   if(countError(count)){toast(countError(count));return;}
@@ -551,7 +587,7 @@ async function prepareFactoryImage(file){
 function useFactoryPrompt(value){
   if(busy||referenceLoading){toast('当前图片正在提交，请稍后再带入。');return;}
   pendingHandoff={value,epoch:authEpoch,accountId:apiSettings.user?.id};
-  openDialog('替换工作台内容？',`<p class="dialog-copy">将替换当前提示词、模型、画幅、分辨率、质量和思考强度，数量改为 1 张静态图片；已有参考图${value.useReference?'将替换为工厂原图':'将清空'}，涂选将清除。</p><p class="dialog-copy">带入后可撤销一次，恢复带入前的工作台。连续带入只保留最近一次快照；继续编辑或提交生成后不可撤销。不会自动生图。</p><div class="dialog-actions"><button class="btn" data-action="close-modal">保留工作台</button><button class="btn primary" data-action="handoff-confirm">替换并带入</button></div>`);
+  openDialog('替换工作台内容？',`<p class="dialog-copy">将替换当前提示词、模型、画幅、分辨率、质量和思考强度，数量改为 1 张静态图片；已有参考图${value.useReference?'将替换为工厂原图':'将清空'}，涂选将清除。${pendingDraft?'待恢复的本地草稿也将替换，可通过撤销恢复。':''}</p><p class="dialog-copy">带入后可撤销一次，恢复带入前的工作台。连续带入只保留最近一次快照；继续编辑或提交生成后不可撤销。不会自动生图。</p><div class="dialog-actions"><button class="btn" data-action="close-modal">保留工作台</button><button class="btn primary" data-action="handoff-confirm">替换并带入</button></div>`);
 }
 function handoffUndoHTML(){return handoffUndo?'<span>已带入 · 继续编辑或生成后不可撤销</span><button class="text-btn" data-action="handoff-undo">撤销本次带入</button>':'';}
 function invalidateHandoff(){
@@ -559,7 +595,7 @@ function invalidateHandoff(){
   releaseReferences(handoffUndo.snapshot.references);handoffUndo=null;
   document.getElementById('handoff-undo')?.replaceChildren();
 }
-function workspaceSnapshot(){return {prompt,selectedModel,ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs,references,maskCanvas,drawing,brushSize,previewSource,selectedId,latestSubmission,editorPane,workspaceRoute};}
+function workspaceSnapshot(){return {prompt,selectedModel,ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs,references,maskCanvas,drawing,brushSize,previewSource,selectedId,latestSubmission,editorPane,workspaceRoute,pendingDraft,draftNotice,missingReferences,draftMode};}
 function applyFactoryHandoff(){
   if(!pendingHandoff||pendingHandoff.epoch!==authEpoch||pendingHandoff.accountId!==apiSettings.user?.id||!apiSettings.authenticated){closeDialog();return;}
   if(busy||referenceLoading){toast('当前图片正在提交，请稍后再带入。');return;}
@@ -567,7 +603,7 @@ function applyFactoryHandoff(){
   const plan=value.settings;if(!apiSettings.models.some(model=>model.id===plan.model)){toast('所选图像模型已不可用，请刷新模型列表。');return;}
   invalidateHandoff();const snapshot=workspaceSnapshot();
   // 把旧参考图和画布的所有权交给快照，避免清空工作台时释放仍可撤销的资源。
-  references=[];maskCanvas=null;
+  references=[];maskCanvas=null;pendingDraft=null;draftNotice='';missingReferences=0;
   clearReferences();setModel(plan.model);setPrompt(value.prompt);ratio=plan.ratio;resolution=plan.resolution;quality=qualityLabels[plan.quality];complexity=plan.complexity||'high';count=1;outputFormat='jpeg';drawing=false;editorPane='prompt';
   if(plan.ratio==='custom'){customWidth=plan.width;customHeight=plan.height;}else lastRatio=plan.ratio;
   if(value.useReference)setEditSource({title:value.source.name,image:value.source.dataURL||value.source.image,mime:value.source.mime,fileBytes:value.source.fileBytes,size:`${value.source.width}x${value.source.height}`,ratio:value.source.width+':'+value.source.height,live:false});
@@ -581,7 +617,8 @@ function undoFactoryHandoff(){
   if(handoffUndo.epoch!==authEpoch||handoffUndo.accountId!==apiSettings.user?.id||!apiSettings.authenticated){invalidateHandoff();return;}
   if(busy||referenceLoading)return;
   const {snapshot}=handoffUndo;handoffUndo=null;clearReferences();setPrompt(snapshot.prompt);
-  ({selectedModel,ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs,references,maskCanvas,drawing,brushSize,previewSource,selectedId,latestSubmission,editorPane,workspaceRoute}=snapshot);
+  ({selectedModel,ratio,lastRatio,resolution,customWidth,customHeight,quality,complexity,count,outputFormat,frameCount,frameDurationMs,references,maskCanvas,drawing,brushSize,previewSource,selectedId,latestSubmission,editorPane,workspaceRoute,pendingDraft,draftNotice,missingReferences,draftMode}=snapshot);
+  if(pendingDraft)draftStorage.write(draftOwner,pendingDraft);
   persist();route=workspaceRoute;history.replaceState(null,'','#'+route);renderWorkspace();window.dispatchEvent(new Event('studio:navigate'));
   document.getElementById('prompt').focus();toast('已恢复带入前的提示词、参数、参考图和编辑状态。');
 }
