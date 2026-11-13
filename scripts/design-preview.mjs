@@ -7,6 +7,7 @@ import { capabilities } from '../server/api.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
+const draftPreview=process.argv.includes('--drafts');
 const imageErrorPreview=process.argv.includes('--image-errors');
 const historyPreview=process.argv.includes('--history')||process.argv.includes('--history-detail');
 const extraPreview=imageErrorPreview||historyPreview||process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
@@ -18,6 +19,17 @@ const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1');
   if(url.pathname.startsWith('/api/')){
     if(imageErrorPreview&&url.pathname.startsWith('/api/preview-assets/')){const index=Number(url.pathname.split('/').at(-1));res.statusCode=index===0?404:200;res.setHeader('Content-Type',index===1?'application/octet-stream':'image/jpeg');return res.end(index===2?(url.searchParams.has('retry')?await readFile(resolve(root,'assets/architecture.jpg')):'invalid image bytes'):'');}
+    if(draftPreview&&url.pathname==='/api/auth/login'){
+      let body='';for await(const chunk of req)body+=chunk;
+      const {username}=JSON.parse(body),id=username==='demo_b'?'draft-preview-b':'draft-preview-a';
+      res.setHeader('Content-Type','application/json');res.setHeader('Set-Cookie',`draft-preview=${id}; HttpOnly; SameSite=Lax; Path=/`);
+      return res.end(JSON.stringify({authenticated:true,user:{...demoUser,id,displayName:id},role:'member'}));
+    }
+    if(draftPreview&&url.pathname==='/api/session'){
+      const id=/draft-preview=(draft-preview-[ab])/.exec(req.headers.cookie||'')?.[1];
+      res.setHeader('Content-Type','application/json');if(req.method==='DELETE')res.setHeader('Set-Cookie','draft-preview=; Max-Age=0; Path=/');
+      return res.end(JSON.stringify({authenticated:Boolean(id)&&req.method!=='DELETE',user:id?{...demoUser,id,displayName:id}:null,role:'member'}));
+    }
     if(url.pathname.startsWith('/api/prompt-factory/assets/')){res.setHeader('Content-Type','image/jpeg');return res.end(await readFile(resolve(root,'assets/architecture.jpg')));}
     res.setHeader('Content-Type','application/json');
     const analysis=process.argv.includes('--factory-running')?{...factoryFixture,state:'running',analysis:null,completed:null,analysisId:null,canCancel:true}:factoryFixture;
