@@ -245,3 +245,43 @@ test('优化只替换文字，精确撤销；三个模式与全部参数、参�
   assert.equal(calls.filter(x=>x.path==='/api/tasks'&&x.init?.method==='POST').length,0);
   edit('prompt','  \n');assert.equal(doc.querySelector('[data-action=opt-open]').disabled,true);
 });
+
+test('图片加载失败显示提示并禁用原图操作，切换后恢复且不影响提示词',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const prompt=w.document.querySelector('#prompt'),text='保留正在编辑的提示词';prompt.value=text;prompt.dispatchEvent(new w.Event('input',{bubbles:true}));
+  const failed=w.document.querySelector('.preview-image');failed.dispatchEvent(new w.Event('error'));
+  const scope=w.document.querySelector('.preview-column');
+  assert.equal(scope.querySelector('.image-failure').hidden,false);assert.match(scope.querySelector('.image-failure').textContent,/图片无法显示.*丢失或损坏.*网络暂时异常/);
+  assert.equal(scope.querySelector('[data-image-status]').textContent,'加载失败');
+  for(const action of ['download','continue-edit'])assert.equal(scope.querySelector(`[data-action=${action}]`).disabled,true);
+  assert.equal(scope.querySelector('[data-action=next-work]').disabled,false);
+  scope.querySelector('[data-action=next-work]').click();assert.equal(app.getState().selectedId,works[1].id);
+  failed.dispatchEvent(new w.Event('error'));
+  assert.equal(w.document.querySelector('.image-failure').hidden,true);assert.equal(w.document.querySelector('.image-unavailable'),null);
+  assert.equal(w.document.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('[data-image-status]').textContent,'已保存');assert.equal(w.document.querySelector('#prompt').value,text);
+});
+
+test('重新加载图片可再次失败或成功，不重复生成也不修改作品地址',async t=>{
+  const {w,calls}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const image=w.document.querySelector('.preview-image'),retry=w.document.querySelector('[data-action=retry-image]');
+  image.dispatchEvent(new w.Event('error'));retry.click();
+  assert.equal(retry.disabled,true);assert.match(retry.textContent,/正在重新加载/);assert.ok(new URL(image.src).searchParams.has('retry'));
+  assert.equal(w.document.querySelector('[data-action=download]').disabled,true);
+  image.dispatchEvent(new w.Event('error'));assert.equal(retry.disabled,false);assert.equal(w.document.querySelector('.image-failure').hidden,false);
+  retry.click();image.dispatchEvent(new w.Event('load'));
+  assert.equal(w.document.querySelector('.image-failure').hidden,true);assert.equal(w.document.querySelector('.image-unavailable'),null);assert.equal(w.document.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('[data-image-status]').textContent,'已保存');
+  assert.equal(w.document.querySelectorAll('.image-failure').length,1);assert.equal(calls.filter(row=>row.init?.method==='POST').length,0);
+  w.document.querySelector('[data-action=next-work]').click();w.document.querySelector('[data-action=previous-work]').click();assert.equal(w.document.querySelector('.preview-image').getAttribute('src'),works[0].image);
+});
+
+test('放大查看的加载错误独立于工作台，保留复用描述并支持切换图片',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const preview=w.document.querySelector('.preview-image');preview.dispatchEvent(new w.Event('error'));
+  w.document.querySelector('[aria-label="放大查看"]').click();
+  const modal=w.document.querySelector('#modal'),image=modal.querySelector('[data-preview-image]');image.dispatchEvent(new w.Event('error'));
+  assert.equal(modal.querySelector('.image-failure').hidden,false);assert.equal(modal.querySelector('[data-image-status]').textContent,'加载失败');assert.equal(modal.querySelector('[data-action=download]').disabled,true);assert.equal(modal.querySelector('[data-action=edit-work]').disabled,true);assert.equal(modal.querySelector('[data-action=use-work]').disabled,false);
+  modal.querySelector('[data-action=retry-image]').click();image.dispatchEvent(new w.Event('load'));
+  assert.equal(modal.querySelector('.image-failure').hidden,true);assert.equal(modal.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('.preview-column .image-failure').hidden,false);
+  image.dispatchEvent(new w.Event('error'));modal.querySelector('[data-action=next-work]').click();
+  assert.equal(modal.querySelector('.image-failure').hidden,true);assert.equal(modal.querySelector('[data-image-status]').textContent,'已保存');assert.equal(modal.querySelector('[data-action=download]').disabled,false);
+});
