@@ -70,6 +70,7 @@ let previewObserver=null,previewFrame=0;
 let references=[],referenceRevision=0,referenceLoading=false;
 let outputFormat='jpeg',frameCount=GIF_DEFAULTS.frameCount,frameDurationMs=GIF_DEFAULTS.frameDurationMs;
 let selectedId='architecture', filter='all', query='', busy=false, drawing=false, brushSize=36;
+let editMask=null;
 let bootState='checking', authEpoch=0, previewSource=false, editorPane='prompt', latestSubmission=null;
 let selectionMode=false, selectedWorks=new Set(), bulkBusy=false, worksRevision=0;
 let draftMode='create',draftOwner=null,pendingDraft=null,draftBaseline='',draftSaveQueued=false,draftNotice='',missingReferences=0;
@@ -230,7 +231,7 @@ function resetWorkspace(){
   closeDialog();route='create';forgetDraft();if(location.hash!=='#create'){history.replaceState(null,'','#create');window.dispatchEvent(new Event('studio:navigate'));}renderWorkspace();
   document.getElementById('prompt').focus();toast('已清空内容并恢复默认参数。');
 }
-function clearReferences(){missingReferences=0;referenceRevision++;previewSource=false;for(const ref of references){if(ref.ownedURL)URL.revokeObjectURL(ref.url);}references=[];drawing=false;}
+function clearReferences(){editMask=null;missingReferences=0;referenceRevision++;previewSource=false;for(const ref of references){if(ref.ownedURL)URL.revokeObjectURL(ref.url);}references=[];drawing=false;}
 function setEditSource(work){if(work.mime==='image/gif'){toast('请上传静态参考图来生成新动图；GIF 文件不能直接作为参考图。');return false;}clearReferences();const size=dimensions(work.size);references=[{id:crypto.randomUUID(),name:work.title,url:work.image,mime:work.mime||'image/jpeg',ratio:work.ratio,width:size?.width||0,height:size?.height||0,fileBytes:work.fileBytes,sourceWorkId:work.live?work.id:null}];previewSource=true;return true;}
 function reuseMedia(work){outputFormat=work.mime==='image/gif'&&supportsGif(selectedModel)?'gif':'jpeg';if(outputFormat==='gif'){frameCount=Math.min(16,Math.max(2,work.requestedFrameCount||work.frameCount||9));frameDurationMs=work.frameDurationMs||200;}}
 function formatPicker(){if(!supportsGif(selectedModel))return '';return `<div class="format-picker" role="group" aria-label="输出格式"><button data-option="outputFormat" data-value="jpeg" aria-pressed="${outputFormat==='jpeg'}" ${busy||referenceLoading?'disabled':''}>静态图片</button><button data-option="outputFormat" data-value="gif" aria-pressed="${outputFormat==='gif'}" ${busy||referenceLoading?'disabled':''} title="生成循环播放的 GIF 动图">GIF 动图</button></div>`;}
@@ -249,7 +250,21 @@ function showImage(id){const w=id==='uploaded-reference'?uploadWork():state.work
 function updateSizeSummary(){scheduleDraftSave();document.querySelectorAll('[data-cost-estimate]').forEach(el=>{el.textContent=community.estimateHint(selectedModel,requestedSize(),Object.keys(qualityLabels).find(k=>qualityLabels[k]===quality)||'low',outputFormat);});const model=selectedCapability(),error=model?currentSizeError():'';if(model&&ratio==='custom'){document.querySelectorAll('select[data-option=resolution]').forEach(el=>{el.innerHTML=resolutionChoices(model);});document.querySelectorAll('.ratio-current').forEach(el=>{el.textContent='自定义尺寸 · 当前比例 '+(ratioOf(requestedSize())||'待填写');});}document.querySelectorAll('[data-size-summary]').forEach(el=>{el.textContent=sizeSummary();el.classList.toggle('danger',Boolean(error));});const quantityError=countError(count);document.querySelectorAll('[data-count-error]').forEach(el=>el.textContent=quantityError);const button=document.querySelector('.generate-btn');if(button)button.disabled=busy||referenceLoading||taskCenter.snapshot().activeCount>=3;}
 function updateParameters(){const focused=document.activeElement?.id;document.querySelectorAll('.parameters').forEach(el=>{el.outerHTML=parameters(el.closest('dialog')?'sheet':'main');});const summary=document.querySelector('.parameter-summary');if(summary){document.getElementById('summary-ratio').textContent=outputFormat==='gif'?'GIF · 自动尺寸':ratio==='custom'?'自定义':ratio;document.getElementById('summary-quality').textContent=quality;document.getElementById('summary-count').textContent=countError(count)?'数量待设置':count+(outputFormat==='gif'?' 段':' 张');}enhanceSelects(document);updateSizeSummary();if(focused){const target=document.getElementById(focused),closed=target?.closest('details:not([open])');(closed?.querySelector('summary')||target)?.focus({preventScroll:true});}}
 function nowText(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date());}
-function setupCanvas(){const c=document.getElementById('mask');if(!c||!drawing)return;const img=document.querySelector('.preview-image');const size=()=>{c.width=img.naturalWidth||1200;c.height=img.naturalHeight||800;};if(img.complete)size();else img.addEventListener('load',size,{once:true});const ctx=c.getContext('2d');let down=false;function position(e){const r=c.getBoundingClientRect();return [(e.clientX-r.left)/r.width*c.width,(e.clientY-r.top)/r.height*c.height];}c.onpointerdown=e=>{down=true;c.setPointerCapture(e.pointerId);const [x,y]=position(e);ctx.beginPath();ctx.moveTo(x,y);paint(e);};function paint(e){if(!down)return;const [x,y]=position(e);ctx.strokeStyle='rgba(184,51,106,0.48)';ctx.lineWidth=brushSize*c.width/c.getBoundingClientRect().width;ctx.lineCap='round';ctx.lineJoin='round';ctx.lineTo(x,y);ctx.stroke();ctx.beginPath();ctx.moveTo(x,y);}c.onpointermove=paint;c.onpointerup=()=>{down=false;};c.onpointercancel=()=>{down=false;};}
+function setupCanvas(){
+  const placeholder=document.getElementById('mask'),sourceId=references[0]?.id;
+  if(!placeholder||!drawing||!sourceId)return;
+  // 保留主图对应的画布，预览重绘不重建选区像素。
+  if(editMask?.sourceId!==sourceId)editMask={sourceId,canvas:placeholder,ready:false};
+  const c=editMask.canvas,img=document.querySelector('.preview-image');
+  if(c!==placeholder)placeholder.replaceWith(c);
+  const size=()=>{if(!img.isConnected||editMask?.canvas!==c||editMask.ready||!img.naturalWidth||!img.naturalHeight)return;c.width=img.naturalWidth;c.height=img.naturalHeight;editMask.ready=true;};
+  size();if(!editMask.ready)img.addEventListener('load',size,{once:true});
+  const ctx=c.getContext('2d');let down=false;
+  function position(e){const r=c.getBoundingClientRect();return [(e.clientX-r.left)/r.width*c.width,(e.clientY-r.top)/r.height*c.height];}
+  c.onpointerdown=e=>{if(busy||!editMask?.ready)return;down=true;c.setPointerCapture(e.pointerId);const [x,y]=position(e);ctx.beginPath();ctx.moveTo(x,y);paint(e);};
+  function paint(e){if(!down)return;const [x,y]=position(e);ctx.strokeStyle='rgba(184,51,106,0.48)';ctx.lineWidth=brushSize*c.width/c.getBoundingClientRect().width;ctx.lineCap='round';ctx.lineJoin='round';ctx.lineTo(x,y);ctx.stroke();ctx.beginPath();ctx.moveTo(x,y);}
+  c.onpointermove=paint;c.onpointerup=()=>{down=false;};c.onpointercancel=()=>{down=false;};
+}
 async function copyText(text){try{await navigator.clipboard.writeText(text);toast('已复制');}catch{openDialog('复制内容',`<div class="form-field"><label for="copy-content">长按或选中复制</label><input id="copy-content" readonly value="${esc(text)}"></div>`);document.getElementById('copy-content').select();}}
 function doAction(action,button){if(action.startsWith('opt-')){({ 'opt-open':optimizer.open,'opt-start':optimizer.start,'opt-cancel':optimizer.cancel,'opt-apply':optimizer.apply,'opt-undo':optimizer.undo })[action]?.();return;}if(action==='optimizer-admin-refresh'){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}if(action==='factory-admin-refresh'){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}if(action.startsWith('factory-')){factory.action(action,button).catch(error=>toast(error.message));return;}if((busy||referenceLoading)&&['new','select','continue-edit','edit-work','use-work','use-template','remove-upload','reference-primary','edit-area','edit-whole','clear-mask'].includes(action))return;if(action==='auth-mode'){authMode=button.dataset.mode;apiSettings.error='';renderGate();return;}if(action.startsWith('square-')||action.startsWith('budget-')){community.action(action,button).catch(error=>toast(error.message));return;}if(action.startsWith('invite-')||action.startsWith('admin-account-')){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}const id=button.dataset.id;switch(action){
   case 'menu':openDialog('你的创作空间',`<nav class="nav-list">${navLinks()}<a class="nav-item" href="#account" ${route==='account'?'aria-current="page"':''}>${icon('settings')}账户设置</a></nav><button class="btn wide" data-action="logout">${icon('lock')}退出空间</button>`,'menu-dialog');break;
@@ -276,8 +291,8 @@ function doAction(action,button){if(action.startsWith('opt-')){({ 'opt-open':opt
   case 'close-modal':closeDialog();break;
   case 'clear-prompt':setPrompt('');syncPrompt();document.getElementById('prompt').value='';document.getElementById('prompt').focus();break;
   case 'upload':document.getElementById('upload').click();break;
-  case 'remove-upload':{if(busy||referenceLoading)return;const index=references.findIndex(item=>item.id===id);if(index>=0){const [removed]=references.splice(index,1);if(removed.ownedURL)URL.revokeObjectURL(removed.url);drawing=false;previewSource=route==='edit'&&references.length>0;renderWorkspace();}break;}
-  case 'reference-primary':{if(busy||referenceLoading)return;const index=references.findIndex(item=>item.id===id);if(index>0){references.unshift(...references.splice(index,1));drawing=false;previewSource=route==='edit';renderWorkspace();const referenceStrip=document.querySelector('.reference-grid');if(referenceStrip)referenceStrip.scrollLeft=0;toast('已设为第 1 张参考图，原选区已清除。');}break;}
+  case 'remove-upload':{if(busy||referenceLoading)return;const index=references.findIndex(item=>item.id===id);if(index>=0){const [removed]=references.splice(index,1);if(removed.ownedURL)URL.revokeObjectURL(removed.url);if(index===0){editMask=null;drawing=false;}previewSource=route==='edit'&&references.length>0;renderWorkspace();}break;}
+  case 'reference-primary':{if(busy||referenceLoading)return;const index=references.findIndex(item=>item.id===id);if(index>0){references.unshift(...references.splice(index,1));editMask=null;drawing=false;previewSource=route==='edit';renderWorkspace();const referenceStrip=document.querySelector('.reference-grid');if(referenceStrip)referenceStrip.scrollLeft=0;toast('已设为第 1 张参考图，原选区已清除。');}break;}
   case 'parameters':openDialog('创作参数',parameters('sheet')+`<div class="dialog-actions"><button class="btn primary wide" data-action="close-modal">完成</button></div>`,'params-dialog');break;
   case 'generate':generate();break;
     case 'select':selectWork(id);break;
@@ -309,7 +324,7 @@ async function handleFiles(files){
   const revision=referenceRevision;referenceLoading=true;renderWorkspace();const added=[];
   try{for(const file of files){const url=URL.createObjectURL(file);try{const picture=await loadImage(url);added.push({id:crypto.randomUUID(),name:file.name,url,ownedURL:true,width:picture.naturalWidth,height:picture.naturalHeight,fileBytes:file.size,mime:file.type});}catch(error){URL.revokeObjectURL(url);throw error;}}
     if(referenceRevision!==revision){for(const item of added)URL.revokeObjectURL(item.url);return;}
-    references.push(...added);missingReferences=0;drawing=false;previewSource=route==='edit';toast(`已添加 ${added.length} 张参考图。`);
+    references.push(...added);missingReferences=0;previewSource=route==='edit';toast(`已添加 ${added.length} 张参考图。`);
   }catch(error){for(const item of added)URL.revokeObjectURL(item.url);toast(error.message);}
   finally{referenceLoading=false;if(apiSettings.authenticated&&['create','edit'].includes(route))renderWorkspace();}
 }
@@ -448,7 +463,8 @@ async function generate(){
   if(validation){focusValidationField('parameters',outputFormat==='gif'?'[data-gif]':'[data-dimension]');toast(validation);return;}
   const sources=references.map(item=>item.url);
   if(route==='edit'&&!sources.length){toast('请先添加要编辑的静态图片。');return;}
-  const selection=route==='edit'&&drawing?document.getElementById('mask')?.toDataURL('image/png'):null;
+  const selection=route==='edit'&&drawing&&editMask?.sourceId===references[0]?.id?editMask.canvas.toDataURL('image/png'):null;
+  const maskSourceId=selection?references[0].id:null;
   const input={requestId:crypto.randomUUID(),mode:sources.length?'edit':'generate',prompt:prompt.trim(),model:selectedModel,ratio:outputFormat==='gif'?'auto':ratio,size:requested,outputFormat,...(outputFormat==='gif'?{frameCount,frameDurationMs}:{}),quality:Object.keys(qualityLabels).find(q=>qualityLabels[q]===quality)||'low',count,...(selectedCapability()?.complexities?.length?{complexity}:{}),parentId:route==='edit'?references[0]?.sourceWorkId||null:null};
   if(taskCenter.snapshot().activeCount>=3){toast('已有 3 个任务执行中，完成一个后即可继续提交。');openTasks();return;}
   const epoch=authEpoch;
@@ -471,6 +487,7 @@ async function generate(){
       const accepted=taskCenter.snapshot().tasks.find(task=>task.id===input.requestId);
       if(accepted){toast(accepted.state==='failed'?'已确认任务未完成，请在任务中心查看原因。':'已确认任务提交，请在任务中心查看进度与结果。');return;}
     }
+    if(selection&&(!submitted||error.code)&&editMask?.sourceId===maskSourceId&&references[0]?.id===maskSourceId){drawing=true;previewSource=true;latestSubmission=null;refreshPreview();}
     const message=!submitted||error.code?error.message:'暂时未收到提交结果，请先查看任务中心，避免重复生成。';
     const el=document.getElementById('prompt-error');if(el)el.textContent=message;toast(message);
     if(submitted&&error.code)taskCenter.refresh();

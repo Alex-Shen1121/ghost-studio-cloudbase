@@ -485,3 +485,121 @@ test('待恢复期间从作品库主动编辑图片，使用新输入而非旧�
   w.document.querySelector('.artwork-open').click();w.document.querySelector('[data-action=edit-work]').click();await until(()=>w.location.hash==='#edit');await tick();
   assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().references.length,1);assert.match(app.getState().prompt,/保留主体和构图/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/待处理的旧稿/);
 });
+
+// jsdom 不提供像素画布；用可序列化的小画布模拟重设尺寸、绘制与蒙版转换。
+function mockEditCanvas(w){
+  const buffers=new WeakMap(),prototype=w.HTMLCanvasElement.prototype;
+  const pixels=canvas=>{if(!buffers.has(canvas))buffers.set(canvas,new Uint8ClampedArray(canvas.width*canvas.height*4));return buffers.get(canvas);};
+  for(const key of ['width','height']){
+    const descriptor=Object.getOwnPropertyDescriptor(prototype,key);
+    Object.defineProperty(prototype,key,{...descriptor,set(value){descriptor.set.call(this,value);buffers.delete(this);}});
+  }
+  prototype.getContext=function(){const canvas=this;return {
+    beginPath(){},moveTo(){},lineTo(){},stroke(){pixels(canvas)[3]=122;},
+    clearRect(){pixels(canvas).fill(0);},
+    drawImage(image){buffers.set(canvas,new Uint8ClampedArray(image.pixels||pixels(image)));},
+    getImageData(){return {data:pixels(canvas).slice()};},
+    putImageData(image){buffers.set(canvas,image.data.slice());}
+  };};
+  prototype.toDataURL=function(){return 'data:image/png;base64,'+Buffer.from(JSON.stringify([...pixels(this)])).toString('base64');};
+  prototype.setPointerCapture=()=>{};
+  prototype.getBoundingClientRect=()=>({left:0,top:0,width:4,height:3});
+  for(const [key,value] of Object.entries({naturalWidth:4,naturalHeight:3,complete:true}))Object.defineProperty(w.HTMLImageElement.prototype,key,{configurable:true,get:()=>value});
+  w.blobDataURL=async blob=>'data:'+blob.type+';base64,'+Buffer.from(await blob.arrayBuffer()).toString('base64');
+  w.loadImage=async data=>({naturalWidth:4,naturalHeight:3,pixels:JSON.parse(Buffer.from(data.split(',')[1],'base64').toString())});
+  return {
+    original:'data:image/png;base64,'+Buffer.from(JSON.stringify(Array(48).fill(255))).toString('base64'),
+    paint(){const canvas=w.document.querySelector('#mask');canvas.onpointerdown({pointerId:1,clientX:1,clientY:1});canvas.onpointerup();return canvas.toDataURL();},
+    empty(){return [...w.document.querySelector('#mask').getContext('2d').getImageData().data].every(value=>value===0);}
+  };
+}
+async function enterArea(w){
+  w.document.querySelector('[data-action=continue-edit]').click();
+  await until(()=>w.document.querySelector('.edit-toolbar'));
+  w.document.querySelector('[data-action=edit-area]').click();
+}
+
+test('局部编辑普通重绘、重复涂选和模式切换保留像素，主动清除才清空',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();
+  app.render();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  const model=w.document.querySelector('#image-model');model.value=models[1].id;model.dispatchEvent(new w.Event('change',{bubbles:true}));
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  for(const action of ['edit-whole','preview-result','preview-source']){
+    w.document.querySelector('[data-action='+action+']').click();w.document.querySelector('[data-action=edit-area]')?.click();
+  }
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelector('[data-action=clear-mask]').click();assert.equal(canvas.empty(),true);
+  app.render();assert.equal(canvas.empty(),true);
+});
+
+test('原图读取失败及接口明确拒绝均恢复涂选，手动重试发送相同蒙版',async t=>{
+  let readFails=true,reject=true;const rows=[],inputs=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return readFails?new Response('',{status:404}):new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){
+      const input=JSON.parse(init.body);inputs.push(input);
+      if(reject)return Response.json({error:{code:'task_limit',message:'任务接口明确拒绝'}},{status:409});
+      const task={...input,id:input.requestId,state:'queued',workIds:[]};rows.push(task);return Response.json({task});
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();await app.generate();
+  const assertRestored=()=>{assert.equal(app.getState().drawing,true);assert.ok(w.document.querySelector('[data-action=edit-area].selected'));assert.equal(w.document.querySelector('#mask').toDataURL(),painted);assert.equal(w.document.querySelector('.loading-overlay'),null);};
+  assertRestored();assert.match(w.document.querySelector('#prompt-error').textContent,/原图无法读取/);assert.equal(inputs.length,0);
+  readFails=false;await app.generate();assertRestored();assert.match(w.document.querySelector('#prompt-error').textContent,/明确拒绝/);assert.equal(inputs.length,1);
+  assert.equal(inputs[0].mode,'edit');assert.ok(inputs[0].mask);
+  const mask=JSON.parse(Buffer.from(inputs[0].mask.split(',')[1],'base64').toString());assert.equal(mask[3],0);assert.equal(mask[7],255);
+  reject=false;await app.generate();assert.equal(inputs.length,2);assert.equal(inputs[1].mask,inputs[0].mask);assert.equal(inputs[1].images[0],inputs[0].images[0]);
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');assert.equal(app.getState().drawing,false);assert.equal(app.taskCenter.snapshot().activeCount,1);
+  assert.equal(calls.filter(row=>row.init?.method==='POST').length,2);
+});
+
+test('更换或移除主图立即清除旧选区，增删辅助参考图保留选区',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint(),primary=app.getState().references[0].id;
+  w.URL.createObjectURL=()=>canvas.original;w.URL.revokeObjectURL=()=>{};
+  await w.handleFiles([new w.File(['image'],'辅助.png',{type:'image/png'})]);
+  assert.equal(app.getState().drawing,true);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelectorAll('[data-action=remove-upload]')[1].click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  await w.handleFiles([new w.File(['image'],'新主图.png',{type:'image/png'})]);
+  w.document.querySelectorAll('[data-action=reference-primary]')[1].click();assert.equal(app.getState().drawing,false);
+  w.document.querySelector('[data-action=reference-primary][data-id="'+primary+'"]').click();
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(canvas.empty(),true);
+  canvas.paint();w.document.querySelectorAll('[data-action=remove-upload]')[0].click();
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(canvas.empty(),true);
+  canvas.paint();w.document.querySelector('[data-action=new]').click();assert.equal(app.getState().references.length,0);assert.equal(app.getState().drawing,false);
+});
+
+for(const accepted of [false,true])test(`局部编辑提交响应丢失${accepted?'但查询确认成功':'且尚未确认'}时不自动重提`,async t=>{
+  const rows=[];let submitted;
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){
+      submitted=JSON.parse(init.body);if(accepted)rows.push({...submitted,id:submitted.requestId,state:'running',workIds:[]});throw new TypeError('Failed to fetch');
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();await app.generate();await app.taskCenter.refresh();
+  assert.ok(submitted?.mask,w.document.querySelector('#prompt-error').textContent);assert.equal(calls.filter(row=>row.init?.method==='POST').length,1);assert.equal(app.getState().drawing,false);
+  if(accepted){assert.match(w.document.querySelector('#toast').textContent,/已确认/);assert.equal(app.taskCenter.snapshot().activeCount,1);}
+  else assert.match(w.document.querySelector('#prompt-error').textContent,/避免重复生成/);
+  w.document.querySelector('[data-action=preview-source]').click();w.document.querySelector('[data-action=edit-area]').click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
+
+test('原图延迟加载或重试加载时初始化画布，旧预览回调不清空已有像素',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);let width=0;
+  Object.defineProperty(w.HTMLImageElement.prototype,'naturalWidth',{configurable:true,get:()=>width});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const stale=w.document.querySelector('.preview-image');
+  app.render();const image=w.document.querySelector('.preview-image');
+  width=4;image.dispatchEvent(new w.Event('load'));const painted=canvas.paint();
+  stale.dispatchEvent(new w.Event('load'));image.dispatchEvent(new w.Event('load'));app.render();
+  assert.equal(w.document.querySelector('#mask').width,4);assert.equal(w.document.querySelector('#mask').height,3);
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
