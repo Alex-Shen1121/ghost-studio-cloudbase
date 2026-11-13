@@ -285,3 +285,65 @@ test('放大查看的加载错误独立于工作台，保留复用描述并支�
   image.dispatchEvent(new w.Event('error'));modal.querySelector('[data-action=next-work]').click();
   assert.equal(modal.querySelector('.image-failure').hidden,true);assert.equal(modal.querySelector('[data-image-status]').textContent,'已保存');assert.equal(modal.querySelector('[data-action=download]').disabled,false);
 });
+
+test('清空重置恢复完整默认配置、释放参考图并聚焦提示词，作品仍保留',async t=>{
+  const {w,app,calls}=setup(t);await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  const change=(selector,value)=>{const field=w.document.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('change',{bubbles:true}));};
+  const input=(selector,value)=>{const field=w.document.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('input',{bubbles:true}));};
+  change('[data-option=resolution]','custom');input('[data-dimension=width]','2048');input('[data-dimension=height]','2048');
+  change('[data-option=quality]','精细');change('[data-option=complexity]','low');input('[data-option=count]','4');
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();input('[data-gif=frames]','16');input('[data-gif=duration]','500');
+  change('#image-model',models[1].id);
+  const revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  app.getState().references.push({id:'temporary-reference',url:'blob:temporary-reference',name:'参考图',ownedURL:true});
+  w.document.querySelector('[data-action=new]').click();
+  const state=app.getState();
+  assert.equal(state.prompt,'');assert.equal(state.references.length,0);assert.equal(state.selectedId,null);assert.equal(state.drawing,false);
+  assert.equal(state.selectedModel,models[0].id);assert.equal(state.ratio,'3:2');assert.equal(state.quality,'快速');assert.equal(state.complexity,'high');assert.equal(state.count,1);
+  assert.equal(state.outputFormat,'jpeg');assert.equal(state.frameCount,media.GIF_DEFAULTS.frameCount);assert.equal(state.frameDurationMs,media.GIF_DEFAULTS.frameDurationMs);
+  assert.equal(w.document.querySelector('[data-option=resolution]').value,'standard');assert.equal(w.document.querySelector('[data-dimension]'),null);
+  assert.deepEqual(revoked,['blob:temporary-reference']);assert.equal(w.document.activeElement.id,'prompt');assert.equal(w.document.querySelector('.preview-column img'),null);
+  w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));assert.equal(w.document.querySelectorAll('.artwork').length,4);
+  assert.equal(calls.filter(row=>row.init.method==='DELETE').length,0);
+});
+
+test('生成的提交与后台等待均清除上一轮全部预览，校验失败不清除',async t=>{
+  let release;const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body);rows.push({...input,id:input.requestId,state:'queued',workIds:[]});return new Promise(resolve=>release=()=>resolve(Response.json({task:rows[0]})));}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-action=clear-prompt]').click();await app.generate();assert.equal(w.document.querySelectorAll('.batch-thumbnail').length,4);
+  const input=w.document.querySelector('#prompt');input.value='新的创作';input.dispatchEvent(new w.Event('input',{bubbles:true}));
+  const pending=app.generate();
+  const checkEmpty=()=>{assert.equal(w.document.querySelector('.preview-column img, .batch-rail, .image-bottom, .preview-actions, .work-navigation'),null);assert.match(w.document.querySelector('.loading-overlay').textContent,/正在生成/);};
+  checkEmpty();assert.equal(w.document.querySelector('[data-action=new]').disabled,true);
+  release();await pending;assert.equal(w.document.querySelector('[data-action=new]').disabled,false);
+  for(const state of ['queued','running','saving']){rows[0].state=state;await app.taskCenter.refresh();app.render();checkEmpty();}
+  rows[0].state='failed';rows[0].error='测试失败';await app.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-column img'),null);assert.match(w.document.querySelector('#preview-error').textContent,/测试失败/);
+});
+
+test('重置后旧任务完成不填回预览，任务中心仍可主动查看结果',async t=>{
+  const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await app.generate();await tick();
+  w.document.querySelector('[data-action=new]').click();
+  assert.equal(app.taskCenter.snapshot().activeCount,1);app.render();assert.equal(w.document.querySelector('.loading-overlay'),null);
+  rows[0]={...rows[0],state:'done',workIds:[works[2].id]};await app.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-column img'),null);assert.equal(w.document.querySelector('#prompt').value,'');assert.equal(app.getState().selectedId,null);
+  w.document.querySelector('[data-action=tasks]').click();w.document.querySelector('[data-action=task-results]').click();
+  await until(()=>app.getState().selectedId===works[2].id);assert.ok(w.document.querySelector('.preview-image'));
+});
+
+test('图片编辑重置回文字生图，再切编辑模式不会自动带回旧图片',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-action=continue-edit]').click();await until(()=>w.location.hash==='#edit'&&w.document.querySelector('.edit-toolbar'));
+  assert.equal(app.getState().references.length,1);w.document.querySelector('[data-action=new]').click();
+  assert.equal(w.location.hash,'#create');assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);assert.equal(w.document.activeElement.id,'prompt');
+  w.location.hash='edit';await tick();assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);
+});
