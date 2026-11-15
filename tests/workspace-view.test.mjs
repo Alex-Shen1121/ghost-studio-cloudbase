@@ -32,7 +32,7 @@ function setup(t,{session,handler,withCommunity=false,storage={},storageError=fa
   if(withCommunity)w.createCommunity=createCommunity;
   w.HTMLElement.prototype.scrollIntoView=function(){};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
-  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,useFactoryPrompt,undoFactoryHandoff,getState:()=>({apiSettings,bootState,...workspaceSnapshot()}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
+  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,useFactoryPrompt,undoFactoryHandoff,setupPreviewFit,getState:()=>({apiSettings,bootState,...workspaceSnapshot()}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
   return {w,calls,app:w.testApp};
 }
@@ -857,4 +857,36 @@ test('提示词编辑稿在栏目切换后保留，退出再登录其他账户�
   assert.equal(w.document.querySelector('#factory-prompt').value,'another-user 原始结果');
   assert.equal(w.document.querySelector('[data-action=factory-restore]').disabled,true);
   assert.doesNotMatch(w.document.body.textContent,/仅属于旧账户的编辑/);
+});
+
+test('预览留白按容器内框计算，横图与竖图完整显示且涂选容器保持同一比例',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.preview-canvas'));
+  const stage=w.document.querySelector('.preview-stage'),frame=w.document.querySelector('.preview-canvas'),img=frame.querySelector('img');
+  stage.style.padding='26px';
+  Object.defineProperties(stage,{clientWidth:{value:719,configurable:true},clientHeight:{value:527,configurable:true}});
+  for(const [width,height] of [[1536,1024],[1024,1536]]){
+    Object.defineProperties(img,{naturalWidth:{value:width,configurable:true},naturalHeight:{value:height,configurable:true}});
+    frame.style.width='';app.setupPreviewFit();await until(()=>frame.style.width!=='');
+    const displayedWidth=parseFloat(frame.style.width),displayedHeight=parseFloat(frame.style.height);
+    assert.ok(displayedWidth<=667&&displayedHeight<=475);
+    assert.ok(Math.abs(displayedWidth/displayedHeight-width/height)<.00001);
+    assert.ok(Math.abs(Math.max(displayedWidth/667,displayedHeight/475)-1)<.00001);
+  }
+  Object.defineProperty(stage,'clientWidth',{value:40});frame.style.width='';app.setupPreviewFit();
+  await until(()=>frame.style.width!=='');assert.equal(frame.style.width,'0px');assert.equal(frame.style.height,'0px');
+});
+
+test('生成数量摘要跟随真实输入，生图与独立反推名额分别展示',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  const field=w.document.querySelector('#count-main');field.value='4';field.dispatchEvent(new w.Event('input',{bubbles:true}));
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'4 张图片');
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'4 段动图');
+  const gifCount=w.document.querySelector('#count-main');gifCount.value='';gifCount.dispatchEvent(new w.Event('input',{bubbles:true}));
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'生成数量待设置');
+  for(let i=0;i<3;i++)app.taskCenter.add({id:'count-image-'+i,state:'running',count:1,workIds:[]});
+  app.taskCenter.add({id:'count-analysis',kind:'analysis',state:'running',workIds:[]});
+  assert.match(w.document.querySelector('.task-count').textContent,/3 \/ 3.*反推 1/);
+  assert.equal(w.document.querySelector('.generate-btn').disabled,true);
+  assert.match(w.document.querySelector('[data-action=tasks]').getAttribute('aria-label'),/4 个任务/);
 });

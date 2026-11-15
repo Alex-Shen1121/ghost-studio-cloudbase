@@ -102,6 +102,8 @@ API Key 只在服务端读取。后台保存前验证模型访问，成功后使
 
 ## 开发与部署
 
+界面按 [Ardot 分页设计稿](https://ardot.tencent.com/file/747112440740723) 实现，页面对应、样式基准与验证范围见 [设计稿还原记录](docs/ardot-implementation.md)。桌面视觉调整集中在 `public/design.css`，中文字体按字符范围从本站加载。
+
 使用 Node.js 24：
 
 ```bash
