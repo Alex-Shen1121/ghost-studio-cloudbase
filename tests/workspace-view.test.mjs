@@ -1,3 +1,5 @@
+import * as drafts from '../public/workspace-draft.mjs';
+import * as imageFeedback from '../public/image-feedback.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -12,6 +14,7 @@ import * as tasks from '../public/tasks.mjs';
 import * as bulk from '../public/bulk-actions.mjs';
 import { createPromptOptimizer } from '../public/prompt-optimizer.mjs';
 import { createPromptFactory } from '../public/prompt-factory.js';
+import { createCommunity } from '../public/community.js';
 import { changelogHTML } from '../public/changelog.mjs';
 
 const source=(await readFile(new URL('../public/app.js',import.meta.url),'utf8')).replace(/^import .*;\n/gm,'');
@@ -20,8 +23,10 @@ const user={id:'view-test-user',displayName:'测试账户',role:'member'};
 const works=Array.from({length:4},(_,i)=>({id:'work-000000000'+i,batchId:'batch-00000001',batchIndex:i,batchCount:4,title:'测试画面 '+i,prompt:'测试描述',image:'/sample.jpg',ratio:'3:2',quality:'快速',model:models[0].id,mime:'image/jpeg',fileBytes:100,live:true}));
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 async function until(check){for(let i=0;i<50;i++){if(check())return;await tick();}throw new Error('等待界面状态超时');}
-function setup(t,{session,handler,imageSizes}={}){
+function setup(t,{session,handler,withCommunity=false,storage={},storageError=false,imageSizes}={}){
   const dom=new JSDOM('<div id="app"></div><dialog id="modal"></dialog><div id="toast"></div>',{url:'https://workspace.test/#create',runScripts:'outside-only',pretendToBeVisual:true}),w=dom.window;
+  for(const [key,value] of Object.entries(storage))w.localStorage.setItem(key,value);
+  if(storageError)Object.defineProperty(w,'localStorage',{get(){throw new Error('storage denied');}});
   const calls=[];
   const pendingImages=[];
   if(imageSizes){
@@ -30,10 +35,12 @@ function setup(t,{session,handler,imageSizes}={}){
       set src(url){const size=imageSizes[url]||imageSizes[url.replace(/^blob:/,'')];assert.ok(size,'测试图片需要真实尺寸夹具');this.naturalWidth=size.width;this.naturalHeight=size.height;if(size.defer)pendingImages.push(this);else queueMicrotask(()=>this.onload());}
     };
   }
-  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},promptFormat,media,selection,options,imageDimensions,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
+  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},drafts,imageFeedback,promptFormat,media,selection,options,imageDimensions,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
+  if(withCommunity)w.createCommunity=createCommunity;
+  w.HTMLElement.prototype.scrollIntoView=function(){};
   w.fetch=async(path,init)=>{calls.push({path,init});if(handler){const result=await handler(path,init);if(result)return result;}const routes={'/api/session':session?await session:{authenticated:true,user,role:'member'},'/api/config':{enabled:true,models,defaultModel:models[0].id},'/api/works':{works:structuredClone(works)},'/api/tasks':{tasks:[]}};return Response.json(routes[path]||{});};
-  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,getState:()=>({apiSettings,bootState,selectedId,prompt,ratio,quality,complexity,count,selectedModel,outputFormat,frameCount,frameDurationMs,references,drawing}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
+  w.eval(source+'\nwindow.testApp={taskCenter,render,batchRail,generate,initialize,resetSession,useFactoryPrompt,undoFactoryHandoff,setupPreviewFit,getState:()=>({apiSettings,bootState,...workspaceSnapshot()}),setWorks:value=>{state.works=value;},finish:()=>{taskCenter.stop();}};');
   t.after(()=>{w.testApp.finish();w.close();});
   return {w,calls,app:w.testApp,pendingImages};
 }
@@ -43,6 +50,8 @@ async function uploadReference(w,name){
   input.dispatchEvent(new w.Event('change',{bubbles:true}));await until(()=>!w.document.querySelector('.upload-control').disabled);
 }
 function editPixels(w,axis,value){const field=w.document.querySelector(`[data-dimension=${axis}]`);field.value=String(value);field.dispatchEvent(new w.Event('input',{bubbles:true}));field.dispatchEvent(new w.Event('change',{bubbles:true}));}
+function dimensionsShown(w){return [w.document.querySelector('#width-main').valueAsNumber,w.document.querySelector('#height-main').valueAsNumber];}
+function stepPixels(w,axis,direction){const field=w.document.querySelector(`[data-dimension=${axis}]`);if(direction>0)field.stepUp();else field.stepDown();editPixels(w,axis,field.valueAsNumber);}
 
 test('首张参考图自动填写原始尺寸，锁定后宽高联动，解除锁定可独立修改',async t=>{
   const {w,calls}=setup(t,{imageSizes:{'原图.png':{width:1600,height:1200}}});
@@ -97,6 +106,78 @@ test('旧作品读取原图后自动填入尺寸，读取完成前不会用默�
   assert.equal(w.document.querySelector('#width-main').value,'1600');assert.equal(w.document.querySelector('#height-main').value,'1200');assert.equal(w.document.querySelector('.generate-btn').disabled,false);
 });
 
+test('近似适配的参考图按实际可用比例步进，连续增减宽高不会弹回',async t=>{
+  for(const [width,height] of [[1000,667],[1280,853]]){
+    const {w}=setup(t,{imageSizes:{'近似比例.png':{width,height}}});
+    await until(()=>w.document.querySelector('.workspace'));await uploadReference(w,'近似比例.png');
+    const [startWidth,startHeight]=dimensionsShown(w);
+    assert.match(w.document.querySelector('[data-dimension-note]').textContent,/适配为/);
+    assert.equal(w.document.querySelector('[data-locked-aspect]').textContent,options.ratioOf(`${startWidth}x${startHeight}`));
+    stepPixels(w,'width',1);const [wider,taller]=dimensionsShown(w);
+    assert.ok(wider>startWidth);assert.ok(taller>startHeight);assert.equal(wider*startHeight,taller*startWidth);
+    assert.equal(options.sizeError(`${wider}x${taller}`,models[0]),'');
+    stepPixels(w,'height',-1);assert.deepEqual(dimensionsShown(w),[startWidth,startHeight]);
+  }
+});
+
+test('重锁超限画幅后展示可用比例，输入与提交使用同一比例',async t=>{
+  const {w}=setup(t,{imageSizes:{'原图.png':{width:1600,height:1200}}});
+  await until(()=>w.document.querySelector('.workspace'));await uploadReference(w,'原图.png');
+  const lock=()=>w.document.querySelector('[data-dimension-lock]');
+  lock().click();editPixels(w,'width',3200);editPixels(w,'height',800);
+  assert.deepEqual(dimensionsShown(w),[3200,800]);assert.match(w.document.querySelector('.dimension-rules').textContent,/解锁时/);
+  lock().click();assert.equal(w.document.querySelector('[data-locked-aspect]').textContent,'3:1');
+  assert.match(w.document.querySelector('[data-dimension-note]').textContent,/已锁定 3:1/);
+  const width=w.document.querySelector('#width-main');width.value='3072';width.dispatchEvent(new w.Event('input',{bubbles:true}));
+  assert.deepEqual(dimensionsShown(w),[3072,1024]);width.dispatchEvent(new w.Event('change',{bubbles:true}));
+  assert.deepEqual(dimensionsShown(w),[3072,1024]);
+});
+
+for(const entry of ['作品库','广场'])test(`${entry}首次及跨画幅复用都以本次作品尺寸锁定比例`,async t=>{
+  const landscape={...works[0],ratio:'4:3',size:'1600x1200',author:'测试作者'};
+  const portrait={...works[1],ratio:'4:5',size:'1024x1280',author:'测试作者'};
+  const {w,app}=setup(t,{withCommunity:true,handler:async path=>path==='/api/square'?Response.json({posts:[landscape,portrait],cursor:null}):null});
+  const doc=w.document;
+  await until(()=>doc.querySelector('.workspace'));app.setWorks([landscape,portrait]);
+  const reuse=async work=>{
+    w.location.hash=entry==='作品库'?'library':'square';
+    if(entry==='作品库'){
+      const control=`[data-action=work-menu][data-id="${work.id}"]`;
+      await until(()=>doc.querySelector(control));doc.querySelector(control).click();doc.querySelector('[data-action=use-work]').click();
+    }else{
+      const control=`[data-action=square-reuse][data-id="${work.id}"]`;
+      await until(()=>doc.querySelector(control));doc.querySelector(control).click();
+    }
+    await until(()=>w.location.hash==='#create'&&doc.querySelector('#width-main'));
+    assert.equal(doc.querySelector('[data-dimension-lock]').checked,true);
+  };
+  await reuse(landscape);editPixels(w,'width',3200);assert.deepEqual(dimensionsShown(w),[3200,2400]);
+  await reuse(portrait);editPixels(w,'width',1536);assert.deepEqual(dimensionsShown(w),[1536,1920]);
+});
+
+for(const entry of ['作品库','灵感模板'])test(`旧图尺寸读取期间切换${entry}，迟到结果不会覆盖新的参数`,async t=>{
+  const newWork={...works[1],ratio:'1:1',size:'1024x1024'};
+  const {w,app,pendingImages}=setup(t,{imageSizes:{'/sample.jpg':{width:1600,height:1200,defer:true}}});
+  const doc=w.document;
+  await until(()=>doc.querySelector('.workspace'));app.setWorks([works[0],newWork]);
+  w.location.hash='edit';await until(()=>pendingImages.length===1);
+  assert.equal(doc.querySelector('.generate-btn').disabled,true);
+  if(entry==='作品库'){
+    w.location.hash='library';const button=`[data-action=work-menu][data-id="${newWork.id}"]`;
+    await until(()=>doc.querySelector(button));doc.querySelector(button).click();doc.querySelector('[data-action=use-work]').click();
+  }else{
+    w.location.hash='templates';const button='[data-action=use-template][data-template="0"]';
+    await until(()=>doc.querySelector(button));doc.querySelector(button).click();
+  }
+  await until(()=>w.location.hash==='#create'&&doc.querySelector('.generate-btn'));
+  assert.equal(doc.querySelector('.generate-btn').disabled,false);
+  pendingImages[0].onload();await tick();
+  assert.equal(app.getState().ratio,entry==='作品库'?'custom':'4:5');
+  if(entry==='作品库')assert.deepEqual(dimensionsShown(w),[1024,1024]);
+  inputValue(w,'#image-model',models[1].id,'change');
+  assert.equal(app.getState().ratio,entry==='作品库'?'1:1':'2:3');
+});
+
 test('刷新先显示启动状态，有效会话直接进入工作台，不挂载登录表单',async t=>{
   let release;const session=new Promise(resolve=>release=resolve),{w,app}=setup(t,{session});
   assert.match(w.document.body.textContent,/正在进入创作空间/);assert.equal(w.document.querySelector('#auth-form'),null);
@@ -111,6 +192,43 @@ test('检查会话失败显示重连，只有确认未登录才显示登录页',
   let fail=true;const {w,app}=setup(t,{handler:async path=>path==='/api/session'?(fail?Response.json({error:{message:'网络中断'}},{status:503}):Response.json({authenticated:false})):null});
   await until(()=>app.getState().bootState==='unavailable');assert.equal(w.document.querySelector('#auth-form'),null);assert.match(w.document.body.textContent,/重新连接/);
   fail=false;await app.initialize();assert.ok(w.document.querySelector('#auth-form'));
+});
+
+for(const scenario of [
+  {name:'空提示词',field:'#prompt',value:'  \n',pane:'prompt',error:/先描述/},
+  {name:'空数量',field:'#count-main',value:'',pane:'parameters',error:/填写整数/},
+  {name:'数量越界',field:'#count-main',value:'11',pane:'parameters',error:/填写整数/},
+  {name:'小数数量',field:'#count-main',value:'1.5',pane:'parameters',error:/填写整数/},
+  {name:'宽度无效',custom:true,field:'#width-main',value:'1001',pane:'parameters',error:/16 的倍数/},
+  {name:'高度为空',custom:true,field:'#height-main',value:'',pane:'parameters',error:/有效的图片宽度和高度/},
+  {name:'高度越界',custom:true,field:'#height-main',value:'4000',pane:'parameters',error:/不能超过/},
+  {name:'总像素不足',custom:true,width:'512',field:'#height-main',value:'512',target:'#width-main',pane:'parameters',error:/总像素不能少于/},
+  {name:'GIF 帧数无效',gif:true,field:'#gif-frames-main',value:'1',pane:'parameters',error:/GIF 帧数/},
+  {name:'GIF 时长为空',gif:true,field:'#gif-delay-main',value:'',pane:'parameters',error:/每帧时长/},
+])test(`生成校验定位：${scenario.name}切换标签后聚焦，保留草稿与预览且不提交`,async t=>{
+  const {w,app,calls}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  const doc=w.document,input=(selector,value)=>{const field=doc.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('input',{bubbles:true}));};
+  if(scenario.custom){const resolution=doc.querySelector('[data-option=resolution]');resolution.value='custom';resolution.dispatchEvent(new w.Event('change',{bubbles:true}));doc.querySelector('[data-dimension-lock]').click();}
+  if(scenario.gif)doc.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  if(scenario.width)input('#width-main',scenario.width);
+  input(scenario.field,scenario.value);
+  const originalPrompt=doc.querySelector('#prompt'),preview=doc.querySelector('.preview-column');
+  const otherPane=scenario.pane==='prompt'?'parameters':'prompt';
+  doc.querySelector(`[data-pane=${otherPane}]`).click();
+  const target=doc.querySelector(scenario.target||scenario.field);let focusedPane,scrolled=false;
+  target.addEventListener('focus',()=>{focusedPane=doc.querySelector('.workspace').dataset.editorPane;});
+  target.scrollIntoView=()=>{scrolled=true;};
+  assert.equal(doc.querySelector('.generate-btn').disabled,false);
+  doc.querySelector('.generate-btn').click();
+  assert.equal(focusedPane,scenario.pane);assert.equal(doc.activeElement,target);assert.equal(scrolled,true);
+  assert.equal(doc.querySelector('.workspace').dataset.editorPane,scenario.pane);
+  assert.equal(doc.querySelector(`[data-pane=${scenario.pane}]`).getAttribute('aria-pressed'),'true');
+  assert.equal(doc.querySelector(`[data-pane=${otherPane}]`).getAttribute('aria-pressed'),'false');
+  assert.match(doc.getElementById('toast').textContent,scenario.error);
+  if(scenario.pane==='prompt')assert.match(doc.getElementById('prompt-error').textContent,scenario.error);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  assert.equal(doc.querySelector('#prompt'),originalPrompt);assert.equal(doc.querySelector('.preview-column'),preview);
+  app.render();assert.equal(doc.querySelector('.workspace').dataset.editorPane,scenario.pane);
 });
 
 test('任务提交后可以继续提交，三任务上限禁用生成且保留提示词与模型切换',async t=>{
@@ -130,6 +248,43 @@ test('作品多选只修改选中项，支持全选与部分失败保留选择',
   w.document.querySelector('[data-action=bulk-favorite]').click();await until(()=>calls.filter(row=>row.init.method==='PATCH').length===2);await until(()=>!w.document.querySelector('[data-action=selection-mode]').disabled);
   assert.match(w.document.querySelector('.bulk-selection-count').textContent,/已选 1 张/);assert.equal(w.document.querySelector('[data-select-work]:checked').dataset.selectWork,works[1].id);
   w.document.querySelector('[data-action=select-all]').click();assert.equal(w.document.querySelectorAll('[data-select-work]:checked').length,4);
+});
+
+test('GIF 提交响应丢失后按请求编号确认任务，恢复进度且不重复生成',async t=>{
+  const rows=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){
+      const input=JSON.parse(init.body);assert.equal(input.outputFormat,'gif');
+      rows.push({...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]});
+      throw new TypeError('Failed to fetch');
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  await app.generate();
+  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,1);
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');
+  assert.equal(app.taskCenter.snapshot().activeCount,1);
+  assert.match(w.document.querySelector('#toast').textContent,/已确认/);
+  assert.match(w.document.querySelector('.preview-stage [role=status]').textContent,/正在生成/);
+});
+
+test('参考图准备失败显示真实原因且不提交，后续成功提交清除旧错误',async t=>{
+  const rows=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  app.getState().references.push({id:'test-reference',url:'data:image/png;base64,broken'});
+  w.prepareReferences=async()=>{throw new Error('参考图无法读取');};
+  await app.generate();
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'参考图无法读取');
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  app.getState().references.length=0;await app.generate();
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,1);
 });
 
 test('第一张异步生成完成后自动显示结果，刷新作品列表不覆盖正在输入的提示词',async t=>{
@@ -225,7 +380,7 @@ for(const position of [0,1])test(`反推结果${position===0?'顶部':'底部'}�
   w.testApp.render();assert.equal(w.document.querySelector('#factory-prompt').value,editedPrompt);
   const buttons=w.document.querySelectorAll('[data-action=factory-use]');assert.equal(buttons.length,2);
   for(const button of buttons){assert.equal(button.textContent.trim(),'带入提示词');assert.equal(button.disabled,false);}
-  buttons[position].click();await until(()=>w.document.querySelector('.workspace'));await tick();
+  buttons[position].click();w.document.querySelector('[data-action=handoff-confirm]').click();await until(()=>w.document.querySelector('.workspace'));await tick();
   assert.equal(w.location.hash,'#create');assert.equal(w.document.querySelector('#prompt').maxLength,32000);assert.equal(w.document.querySelector('#prompt').value,editedPrompt);assert.equal(w.document.querySelector('#prompt').disabled,false);
   assert.equal(calls.filter(row=>row.init.method==='POST').length,0);assert.equal(w.testApp.taskCenter.snapshot().activeCount,0);assert.equal(w.document.querySelector('.generate-btn').disabled,false);assert.doesNotMatch(w.document.querySelector('.generate-btn').textContent,/正在提交|生成中/);
   const input=w.document.querySelector('#prompt'),finalPrompt='工作台修改后的提示词\n\n'+editedPrompt.trim();input.value=finalPrompt;input.dispatchEvent(new w.Event('input',{bubbles:true}));
@@ -243,7 +398,7 @@ test('生图任务满额仍可带入提示词与可选原图，前进后退及�
   const navigation=[];w.addEventListener('studio:navigate',()=>navigation.push(w.location.hash));
   await app.taskCenter.refresh();assert.equal(app.taskCenter.snapshot().activeCount,3);
   assert.ok([...w.document.querySelectorAll('[data-action=factory-use]')].every(button=>!button.disabled));
-  w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();await until(()=>w.document.querySelector('.workspace'));
+  w.document.querySelector('[data-factory-field=useReference]').click();w.document.querySelector('[data-action=factory-use]').click();w.document.querySelector('[data-action=handoff-confirm]').click();await until(()=>w.document.querySelector('.workspace'));
   assert.deepEqual(navigation,['#create']);
   assert.equal(w.document.querySelector('#prompt').value,record.analysis.prompt);assert.equal(w.document.querySelectorAll('.reference-item').length,1);
   assert.equal(w.document.querySelector('.generate-btn').disabled,true);assert.equal(w.document.querySelector('#prompt').disabled,false);
@@ -274,4 +429,622 @@ test('优化只替换文字，精确撤销；三个模式与全部参数、参�
   }
   assert.equal(calls.filter(x=>x.path==='/api/tasks'&&x.init?.method==='POST').length,0);
   edit('prompt','  \n');assert.equal(doc.querySelector('[data-action=opt-open]').disabled,true);
+});
+
+test('图片加载失败显示提示并禁用原图操作，切换后恢复且不影响提示词',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const prompt=w.document.querySelector('#prompt'),text='保留正在编辑的提示词';prompt.value=text;prompt.dispatchEvent(new w.Event('input',{bubbles:true}));
+  const failed=w.document.querySelector('.preview-image');failed.dispatchEvent(new w.Event('error'));
+  const scope=w.document.querySelector('.preview-column');
+  assert.equal(scope.querySelector('.image-failure').hidden,false);assert.match(scope.querySelector('.image-failure').textContent,/图片无法显示.*丢失或损坏.*网络暂时异常/);
+  assert.equal(scope.querySelector('[data-image-status]').textContent,'加载失败');
+  for(const action of ['download','continue-edit'])assert.equal(scope.querySelector(`[data-action=${action}]`).disabled,true);
+  assert.equal(scope.querySelector('[data-action=next-work]').disabled,false);
+  scope.querySelector('[data-action=next-work]').click();assert.equal(app.getState().selectedId,works[1].id);
+  failed.dispatchEvent(new w.Event('error'));
+  assert.equal(w.document.querySelector('.image-failure').hidden,true);assert.equal(w.document.querySelector('.image-unavailable'),null);
+  assert.equal(w.document.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('[data-image-status]').textContent,'已保存');assert.equal(w.document.querySelector('#prompt').value,text);
+});
+
+test('重新加载图片可再次失败或成功，不重复生成也不修改作品地址',async t=>{
+  const {w,calls}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const image=w.document.querySelector('.preview-image'),retry=w.document.querySelector('[data-action=retry-image]');
+  image.dispatchEvent(new w.Event('error'));retry.click();
+  assert.equal(retry.disabled,true);assert.match(retry.textContent,/正在重新加载/);assert.ok(new URL(image.src).searchParams.has('retry'));
+  assert.equal(w.document.querySelector('[data-action=download]').disabled,true);
+  image.dispatchEvent(new w.Event('error'));assert.equal(retry.disabled,false);assert.equal(w.document.querySelector('.image-failure').hidden,false);
+  retry.click();image.dispatchEvent(new w.Event('load'));
+  assert.equal(w.document.querySelector('.image-failure').hidden,true);assert.equal(w.document.querySelector('.image-unavailable'),null);assert.equal(w.document.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('[data-image-status]').textContent,'已保存');
+  assert.equal(w.document.querySelectorAll('.preview-stage .image-failure').length,1);assert.equal(calls.filter(row=>row.init?.method==='POST').length,0);
+  w.document.querySelector('[data-action=next-work]').click();w.document.querySelector('[data-action=previous-work]').click();assert.equal(w.document.querySelector('.preview-image').getAttribute('src'),works[0].image);
+});
+
+test('放大查看的加载错误独立于工作台，保留复用描述并支持切换图片',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const preview=w.document.querySelector('.preview-image');preview.dispatchEvent(new w.Event('error'));
+  w.document.querySelector('[aria-label="放大查看"]').click();
+  const modal=w.document.querySelector('#modal'),image=modal.querySelector('[data-preview-image]');image.dispatchEvent(new w.Event('error'));
+  assert.equal(modal.querySelector('.image-failure').hidden,false);assert.equal(modal.querySelector('[data-image-status]').textContent,'加载失败');assert.equal(modal.querySelector('[data-action=download]').disabled,true);assert.equal(modal.querySelector('[data-action=edit-work]').disabled,true);assert.equal(modal.querySelector('[data-action=use-work]').disabled,false);
+  modal.querySelector('[data-action=retry-image]').click();image.dispatchEvent(new w.Event('load'));
+  assert.equal(modal.querySelector('.image-failure').hidden,true);assert.equal(modal.querySelector('[data-action=download]').disabled,false);assert.equal(w.document.querySelector('.preview-column .image-failure').hidden,false);
+  image.dispatchEvent(new w.Event('error'));modal.querySelector('[data-action=next-work]').click();
+  assert.equal(modal.querySelector('.image-failure').hidden,true);assert.equal(modal.querySelector('[data-image-status]').textContent,'已保存');assert.equal(modal.querySelector('[data-action=download]').disabled,false);
+});
+
+test('清空重置恢复完整默认配置、释放参考图并聚焦提示词，作品仍保留',async t=>{
+  const {w,app,calls}=setup(t);await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  const change=(selector,value)=>{const field=w.document.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('change',{bubbles:true}));};
+  const input=(selector,value)=>{const field=w.document.querySelector(selector);field.value=value;field.dispatchEvent(new w.Event('input',{bubbles:true}));};
+  change('[data-option=resolution]','custom');input('[data-dimension=width]','2048');input('[data-dimension=height]','2048');
+  change('[data-option=quality]','精细');change('[data-option=complexity]','low');input('[data-option=count]','4');
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();input('[data-gif=frames]','16');input('[data-gif=duration]','500');
+  change('#image-model',models[1].id);
+  const revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  app.getState().references.push({id:'temporary-reference',url:'blob:temporary-reference',name:'参考图',ownedURL:true});
+  w.document.querySelector('[data-action=new]').click();
+  const state=app.getState();
+  assert.equal(state.prompt,'');assert.equal(state.references.length,0);assert.equal(state.selectedId,null);assert.equal(state.drawing,false);
+  assert.equal(state.selectedModel,models[0].id);assert.equal(state.ratio,'3:2');assert.equal(state.quality,'快速');assert.equal(state.complexity,'high');assert.equal(state.count,1);
+  assert.equal(state.outputFormat,'jpeg');assert.equal(state.frameCount,media.GIF_DEFAULTS.frameCount);assert.equal(state.frameDurationMs,media.GIF_DEFAULTS.frameDurationMs);
+  assert.equal(w.document.querySelector('[data-option=resolution]').value,'standard');assert.equal(w.document.querySelector('[data-dimension]'),null);
+  assert.deepEqual(revoked,['blob:temporary-reference']);assert.equal(w.document.activeElement.id,'prompt');assert.equal(w.document.querySelector('.preview-column img'),null);
+  w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));assert.equal(w.document.querySelectorAll('.artwork').length,4);
+  assert.equal(calls.filter(row=>row.init.method==='DELETE').length,0);
+});
+
+test('生成的提交与后台等待均清除上一轮全部预览，校验失败不清除',async t=>{
+  let release;const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body);rows.push({...input,id:input.requestId,state:'queued',workIds:[]});return new Promise(resolve=>release=()=>resolve(Response.json({task:rows[0]})));}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-action=clear-prompt]').click();await app.generate();assert.equal(w.document.querySelectorAll('.batch-thumbnail').length,4);
+  const input=w.document.querySelector('#prompt');input.value='新的创作';input.dispatchEvent(new w.Event('input',{bubbles:true}));
+  const pending=app.generate();
+  const checkEmpty=()=>{assert.equal(w.document.querySelector('.preview-column img, .batch-rail, .image-bottom, .preview-actions, .work-navigation'),null);assert.match(w.document.querySelector('.loading-overlay').textContent,/正在生成/);};
+  checkEmpty();assert.equal(w.document.querySelector('[data-action=new]').disabled,true);
+  release();await pending;assert.equal(w.document.querySelector('[data-action=new]').disabled,false);
+  for(const state of ['queued','running','saving']){rows[0].state=state;await app.taskCenter.refresh();app.render();checkEmpty();}
+  rows[0].state='failed';rows[0].error='测试失败';await app.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-column img'),null);assert.match(w.document.querySelector('#preview-error').textContent,/测试失败/);
+});
+
+test('重置后旧任务完成不填回预览，任务中心仍可主动查看结果',async t=>{
+  const rows=[];
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await app.generate();await tick();
+  w.document.querySelector('[data-action=new]').click();
+  assert.equal(app.taskCenter.snapshot().activeCount,1);app.render();assert.equal(w.document.querySelector('.loading-overlay'),null);
+  rows[0]={...rows[0],state:'done',workIds:[works[2].id]};await app.taskCenter.refresh();
+  assert.equal(w.document.querySelector('.preview-column img'),null);assert.equal(w.document.querySelector('#prompt').value,'');assert.equal(app.getState().selectedId,null);
+  w.document.querySelector('[data-action=tasks]').click();w.document.querySelector('[data-action=task-results]').click();
+  await until(()=>app.getState().selectedId===works[2].id);assert.ok(w.document.querySelector('.preview-image'));
+});
+
+test('图片编辑重置回文字生图，再切编辑模式不会自动带回旧图片',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.document.querySelector('[data-action=continue-edit]').click();await until(()=>w.location.hash==='#edit'&&w.document.querySelector('.edit-toolbar'));
+  assert.equal(app.getState().references.length,1);w.document.querySelector('[data-action=new]').click();
+  assert.equal(w.location.hash,'#create');assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);assert.equal(w.document.activeElement.id,'prompt');
+  w.location.hash='edit';await tick();assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('.preview-column img'),null);
+});
+
+test('失败缩略图不影响正常主图，作品库仍可打开详情且不嵌套操作按钮',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.preview-image'));
+  const thumb=w.document.querySelectorAll('.batch-thumbnail')[1];thumb.querySelector('img').dispatchEvent(new w.Event('error'));
+  assert.equal(thumb.querySelector('.image-failure').hidden,false);assert.equal(w.document.querySelector('.preview-stage .image-failure').hidden,true);assert.equal(w.document.querySelector('.preview-column [data-action=download]').disabled,false);assert.equal(w.document.querySelector('.image-tag').textContent,'已保存');
+  w.location.hash='library';await until(()=>w.document.querySelector('.artwork'));
+  const card=w.document.querySelector('.artwork-open');card.querySelector('img').dispatchEvent(new w.Event('error'));
+  assert.equal(card.querySelector('.image-failure').hidden,false);assert.equal(card.querySelector('button'),null);card.click();
+  const image=w.document.querySelector('.viewer-image img');image.dispatchEvent(new w.Event('error'));assert.equal(w.document.querySelector('.viewer-image .image-failure').hidden,false);
+});
+
+const handoffValue=(prompt='工厂提示词',extra={})=>({prompt,settings:{model:models[0].id,ratio:'4:5',resolution:'standard',quality:'high',complexity:'medium'},useReference:false,...extra});
+function confirmHandoff(w,app,value=handoffValue()){
+  app.useFactoryPrompt(value);w.document.querySelector('[data-action=handoff-confirm]').click();
+}
+
+test('工厂带入自定义像素时重建比例锁，并保留选择带入的参考图',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  w.document.querySelector('[data-option=ratio][data-value="16:9"]').click();
+  inputValue(w,'#resolution-main','custom','change');
+  confirmHandoff(w,app,handoffValue('使用工厂建议',{
+    settings:{...handoffValue().settings,ratio:'custom',resolution:'custom',width:1600,height:1200},
+    useReference:true,source:{name:'反推原图.png',image:'/factory-source.png',mime:'image/png',width:1200,height:1600},
+  }));
+  assert.deepEqual(dimensionsShown(w),[1600,1200]);assert.equal(app.getState().references.length,1);
+  assert.equal(w.document.querySelector('[data-locked-aspect]').textContent,'4:3');
+  editPixels(w,'width',3200);assert.deepEqual(dimensionsShown(w),[3200,2400]);
+});
+
+test('带入先说明替换范围，取消保留草稿；撤销精确恢复文本、参数、参考图并可再次提交',async t=>{
+  const {w,app,calls}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  inputValue(w,'#prompt','  手写草稿\n\n第二段  ');
+  inputValue(w,'[data-option=resolution]','custom','change');
+  w.document.querySelector('[data-dimension-lock]').click();
+  inputValue(w,'[data-dimension=width]','1600');inputValue(w,'[data-dimension=height]','1200');
+  inputValue(w,'[data-option=count]','3');inputValue(w,'[data-option=quality]','标准','change');
+  app.getState().references.push({id:'local-image',url:'blob:original',ownedURL:true,name:'本地图片',mime:'image/png',width:1600,height:1200});
+  const before=app.getState();app.useFactoryPrompt(handoffValue());
+  assert.match(w.document.querySelector('#modal').textContent,/提示词、模型、画幅、分辨率、质量和思考强度/);
+  assert.match(w.document.querySelector('#modal').textContent,/已有参考图将清空，涂选将清除/);
+  w.document.querySelector('[data-action=close-modal]').click();assert.equal(app.getState().prompt,before.prompt);assert.deepEqual(revoked,[]);
+  confirmHandoff(w,app);assert.equal(app.getState().count,1);assert.equal(app.getState().references.length,0);
+  assert.equal(calls.filter(row=>row.init.method==='POST').length,0);assert.deepEqual(revoked,[]);
+  w.document.querySelector('[data-action=handoff-undo]').click();
+  for(const key of ['prompt','selectedModel','ratio','lastRatio','resolution','customWidth','customHeight','quality','complexity','count','outputFormat','frameCount','frameDurationMs','selectedId'])assert.equal(app.getState()[key],before[key],key);
+  assert.equal(w.document.querySelector('[data-dimension-lock]').checked,false);
+  assert.equal(app.getState().references,before.references);assert.deepEqual(revoked,[]);
+  assert.equal(w.document.querySelector('[data-action=handoff-undo]'),null);
+  let submittedSources;w.prepareReferences=async sources=>{submittedSources=sources;return {images:['原参考图内容']};};
+  await app.generate();assert.deepEqual(Array.from(submittedSources),['blob:original']);
+  const payload=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
+  assert.equal(payload.count,3);assert.equal(payload.size,'1600x1200');assert.equal(payload.prompt,before.prompt.trim());
+});
+
+test('连续带入只撤销最近一次，旧快照资源释放；本地工厂原图不依赖工厂对象 URL',async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:old',ownedURL:true});
+  confirmHandoff(w,app,handoffValue('第一次',{useReference:true,source:{name:'工厂原图',image:'blob:factory-owned',dataURL:'data:image/png;base64,AAAA',ownedURL:true,width:800,height:1000,mime:'image/png'}}));
+  assert.equal(app.getState().references[0].url,'data:image/png;base64,AAAA');
+  confirmHandoff(w,app,handoffValue('第二次'));assert.deepEqual(revoked,['blob:old']);
+  w.document.querySelector('[data-action=handoff-undo]').click();
+  assert.equal(app.getState().prompt,'第一次');assert.equal(app.getState().references[0].url,'data:image/png;base64,AAAA');
+  app.undoFactoryHandoff();assert.equal(app.getState().prompt,'第一次');assert.deepEqual(revoked,['blob:old']);
+});
+
+for(const [label,change] of [
+  ['提示词',w=>inputValue(w,'#prompt','新的创作')],
+  ['数量',w=>inputValue(w,'[data-option=count]','2')],
+  ['画幅',w=>w.document.querySelector('[data-option=ratio][data-value="1:1"]').click()],
+  ['质量',w=>inputValue(w,'[data-option=quality]','快速','change')],
+  ['模型',w=>inputValue(w,'#image-model',models[1].id,'change')],
+  ['参考图',w=>w.document.querySelector('[data-action=remove-upload]').click()],
+  ['生成',async(w,app)=>{w.prepareReferences=async()=>({images:['模拟参考图']});await app.generate();}],
+  ['重置',w=>w.document.querySelector('[data-action=new]').click()]
+])test(`带入后修改${label}使撤销失效且释放快照，旧入口不能覆盖新创作`,async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:old',ownedURL:true});
+  confirmHandoff(w,app,handoffValue('工厂',{useReference:true,source:{name:'原图',image:'/source.png',width:800,height:1000,mime:'image/png'}}));
+  await change(w,app);const after=app.getState();
+  assert.equal(w.document.querySelector('[data-action=handoff-undo]'),null);assert.deepEqual(revoked,['blob:old']);
+  app.undoFactoryHandoff();assert.equal(app.getState().prompt,after.prompt);assert.equal(app.getState().count,after.count);assert.equal(app.getState().references,after.references);
+});
+
+test('退出及账户变化后不能恢复前账户快照或确认旧带入',async t=>{
+  const {w,app}=setup(t),revoked=[];w.URL.revokeObjectURL=url=>revoked.push(url);
+  await until(()=>w.document.querySelector('.workspace'));
+  app.getState().references.push({id:'old',url:'blob:private',ownedURL:true});
+  confirmHandoff(w,app);app.getState().apiSettings.user={id:'other-account'};
+  app.undoFactoryHandoff();assert.deepEqual(revoked,['blob:private']);assert.equal(app.getState().prompt,'工厂提示词');
+  app.useFactoryPrompt(handoffValue('禁止跨账户带入'));app.getState().apiSettings.user={id:'third-account'};
+  w.document.querySelector('[data-action=handoff-confirm]').click();assert.equal(app.getState().prompt,'工厂提示词');
+  app.getState().references.push({id:'next',url:'blob:next',ownedURL:true});confirmHandoff(w,app);app.resetSession();
+  assert.deepEqual(revoked,['blob:private','blob:next']);app.undoFactoryHandoff();assert.equal(app.getState().references.length,0);
+});
+
+test('撤销恢复 GIF 参数；局部编辑画布经过工厂和撤销后仍可提交',async t=>{
+  const {w,app,calls}=setup(t,{imageSizes:{'/sample.jpg':{width:1600,height:1200}},handler:async path=>path==='/api/prompt-factory'?Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[]}):null});await until(()=>w.document.querySelector('.workspace'));
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  inputValue(w,'[data-gif=frames]','12');inputValue(w,'[data-gif=duration]','450');
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(app.getState().outputFormat,'gif');assert.equal(app.getState().frameCount,12);assert.equal(app.getState().frameDurationMs,450);
+  w.document.querySelector('[data-option=outputFormat][data-value=jpeg]').click();
+  w.HTMLCanvasElement.prototype.getContext=()=>({});w.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,paint';
+  w.location.hash='edit';await until(()=>w.document.querySelector('[data-action=edit-area]'));
+  w.document.querySelector('[data-action=edit-area]').click();const canvas=w.document.querySelector('#mask');
+  inputValue(w,'#brush-size','65');const before=app.getState();
+  w.location.hash='factory';await until(()=>w.document.querySelector('.factory-layout'));
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(w.location.hash,'#edit');assert.equal(w.document.querySelector('#mask'),canvas);assert.equal(app.getState().drawing,true);assert.equal(app.getState().brushSize,65);assert.equal(app.getState().references,before.references);
+  let sentMask;w.prepareReferences=async(sources,mask)=>{sentMask=mask;return {images:['模拟参考图'],mask};};
+  await app.generate();assert.equal(sentMask,'data:image/png;base64,paint');assert.equal(app.getState().editMask.canvas,canvas);assert.ok(calls.some(row=>row.path==='/api/tasks'&&row.init.method==='POST'));
+});
+
+for(const entry of ['作品库','广场'])for(const format of ['jpeg','gif'])test(`${entry}复用${format}描述清理旧参考图、涂选与撤销，重新添加的参考图才会提交`,async t=>{
+  const reused={...works[1],prompt:'  复用描述\n\n保留换行  ',size:'1536x1024',complexity:'medium',mime:'image/'+format,frameCount:6,frameDurationMs:160,author:'测试作者'};
+  const rows=[],revoked=[],prepared=[];
+  const {w,app,calls}=setup(t,{withCommunity:true,handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[reused],cursor:null});
+    if(path==='/api/prompt-optimizer')return Response.json({candidate:reused.prompt,changes:['调整描述。']});
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body),task={...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]};rows.push(task);return Response.json({task},{status:202});}
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  const doc=w.document,click=action=>doc.querySelector(`[data-action=${action}]`).click();
+  app.setWorks([works[0],reused]);
+  const canvas=mockEditCanvas(w);
+  w.URL.createObjectURL=file=>'blob:'+file.name;w.URL.revokeObjectURL=url=>revoked.push(url);
+  w.loadImage=async()=>({naturalWidth:100,naturalHeight:100});
+  w.prepareReferences=async(sources,mask)=>{prepared.push({sources:[...sources],mask});return {images:sources.map(()=> 'data:image/png;base64,new-reference')};};
+  await w.handleFiles([new w.File(['a'],'旧参考图 A.png',{type:'image/png'}),new w.File(['b'],'旧参考图 B.png',{type:'image/png'})]);
+  w.location.hash='edit';await until(()=>doc.querySelector('[data-action=edit-area]'));click('edit-area');assert.equal(app.getState().drawing,true);canvas.paint();
+  click('opt-open');click('opt-start');await until(()=>!doc.getElementById('opt-apply').disabled);click('opt-apply');assert.ok(doc.querySelector('[data-action=opt-undo]'));
+  if(entry==='作品库'){
+    w.location.hash='library';await until(()=>doc.querySelector('.gallery-grid'));
+    doc.querySelector(`[data-action=work-menu][data-id="${reused.id}"]`).click();click('use-work');
+  }else{
+    w.location.hash='square';await until(()=>doc.querySelector('[data-action=square-reuse]'));click('square-reuse');
+  }
+  await until(()=>doc.querySelector('#prompt')&&w.location.hash==='#create');
+  assert.equal(doc.querySelector('#prompt').value,reused.prompt);assert.equal(app.getState().references.length,0);assert.equal(app.getState().drawing,false);
+  assert.equal(doc.querySelector('.reference-list'),null);assert.equal(doc.querySelector('#mask'),null);assert.equal(doc.querySelector('[data-action=opt-undo]'),null);
+  assert.match(doc.querySelector('#toast').textContent,/已清除 2 张旧参考图/);assert.deepEqual(revoked,['blob:旧参考图 A.png','blob:旧参考图 B.png']);
+  assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
+  await app.generate();
+  let input=JSON.parse(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').at(-1).init.body);
+  assert.equal(input.mode,'generate');assert.equal(input.prompt,reused.prompt.trim());assert.equal(input.images,undefined);assert.equal(input.mask,undefined);assert.equal(input.parentId,null);assert.equal(input.outputFormat,format);assert.equal(input.complexity,'medium');assert.equal(prepared.length,0);
+  if(format==='gif'){assert.equal(input.frameCount,6);assert.equal(input.frameDurationMs,160);}else assert.equal(input.size,'1536x1024');
+  await w.handleFiles([new w.File(['new'],'新参考图.png',{type:'image/png'})]);
+  assert.match(doc.querySelector('.reference-list').textContent,/新参考图.png/);
+  await app.generate();input=JSON.parse(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').at(-1).init.body);
+  assert.equal(input.mode,'edit');assert.deepEqual(input.images,['data:image/png;base64,new-reference']);assert.equal(input.mask,undefined);assert.equal(input.parentId,null);
+  assert.deepEqual(prepared,[{sources:['blob:新参考图.png'],mask:null}]);
+});
+
+for(const pending of ['读取参考图','提交任务'])test(`广场在${pending}期间不复用，完成后可以复用`,async t=>{
+  let release;
+  const {w,app}=setup(t,{withCommunity:true,handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[{...works[1],author:'作者'}],cursor:null});
+    if(path==='/api/tasks'&&init.method==='POST')return new Promise(resolve=>{release=()=>{const input=JSON.parse(init.body);resolve(Response.json({task:{...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]}}));};});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  w.location.hash='square';await until(()=>w.document.querySelector('[data-action=square-reuse]'));
+  w.location.hash='create';await until(()=>w.document.querySelector('#prompt'));
+  const original=app.getState().prompt;
+  w.URL.createObjectURL=()=> 'blob:pending-reference';w.URL.revokeObjectURL=()=>{};
+  w.loadImage=()=>new Promise(resolve=>{release=()=>resolve({naturalWidth:100,naturalHeight:100});});
+  const operation=pending==='读取参考图'?w.handleFiles([new w.File(['a'],'原参考图.png',{type:'image/png'})]):app.generate();
+  await until(()=>release);
+  w.location.hash='square';await until(()=>w.document.querySelector('[data-action=square-reuse]'));
+  w.document.querySelector('[data-action=square-reuse]').click();await tick();
+  assert.equal(app.getState().prompt,original);assert.equal(w.location.hash,'#square');
+  release();await operation;
+  if(pending==='读取参考图')assert.equal(app.getState().references.length,1);
+  w.document.querySelector('[data-action=square-reuse]').click();await until(()=>w.document.querySelector('#prompt'));
+  assert.equal(app.getState().prompt,works[1].prompt);assert.equal(app.getState().references.length,0);
+});
+
+test('预览中复用上传图描述会清理参考图并保留当前生成参数；无参考图时也可复用',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  w.URL.createObjectURL=()=> 'blob:uploaded';w.URL.revokeObjectURL=()=>{};
+  w.loadImage=async()=>({naturalWidth:100,naturalHeight:100});
+  await w.handleFiles([new w.File(['a'],'上传图.png',{type:'image/png'})]);
+  w.location.hash='edit';await until(()=>w.document.querySelector('[data-action=preview-source]'));
+  const before=app.getState();w.document.querySelector('.expand-btn').click();w.document.querySelector('[data-action=use-work]').click();
+  await until(()=>w.document.querySelector('[href="#create"].active'));
+  const after=app.getState();assert.equal(after.prompt,before.prompt);assert.equal(after.references.length,0);
+  for(const key of ['ratio','quality','complexity','count','selectedModel','outputFormat'])assert.equal(after[key],before[key]);
+  w.document.querySelector('.expand-btn').click();w.document.querySelector('[data-action=use-work]').click();
+  assert.equal(app.getState().references.length,0);assert.equal(w.document.querySelector('#modal').open,false);
+  assert.match(w.document.querySelector('#toast').textContent,/描述已填入/);
+});
+
+const draftKey=drafts.DRAFT_PREFIX+user.id;
+const inputValue=(w,selector,value,event='input')=>{const el=w.document.querySelector(selector);assert.ok(el,selector);el.value=value;el.dispatchEvent(new w.Event(event,{bubbles:true}));};
+const storageSnapshot=w=>Object.fromEntries(Array.from({length:w.localStorage.length},(_,i)=>{const key=w.localStorage.key(i);return [key,w.localStorage.getItem(key)];}));
+
+test('草稿刷新后显式恢复完整提示词、自定义尺寸、数量、质量和思考强度',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();
+  assert.equal(w.localStorage.getItem(draftKey),null,'未改动初始页面不创建草稿');
+  inputValue(w,'#prompt','\n第一行 <script>不可执行</script>\n第二行');
+  inputValue(w,'#resolution-main','custom','change');
+  w.document.querySelector('[data-dimension-lock]').click();
+  inputValue(w,'#width-main','1600');inputValue(w,'#height-main','1280');
+  inputValue(w,'#count-main','4');inputValue(w,'#quality-main','极精细','change');inputValue(w,'#complexity-main','medium','change');
+  w.dispatchEvent(new w.Event('pagehide'));
+  const restored=setup(t,{storage:storageSnapshot(w)});await until(()=>restored.w.document.querySelector('[data-action=restore-draft]'));
+  assert.notEqual(restored.w.document.querySelector('#prompt').value,'\n第一行 <script>不可执行</script>\n第二行');
+  assert.ok(restored.w.document.querySelector('.workspace').hasAttribute('inert'));
+  restored.w.document.querySelector('[data-action=restore-draft]').click();await tick();
+  const state=restored.app.getState();assert.equal(state.prompt,'\n第一行 <script>不可执行</script>\n第二行');
+  assert.equal(state.ratio,'custom');assert.equal(state.resolution,'custom');assert.equal(state.customWidth,1600);assert.equal(state.customHeight,1280);assert.equal(state.count,4);assert.equal(state.quality,'极精细');assert.equal(state.complexity,'medium');assert.equal(state.selectedModel,models[0].id);
+  assert.equal(restored.w.document.querySelector('[data-dimension-lock]').checked,false);
+  assert.equal(restored.w.document.querySelector('.workspace').hasAttribute('inert'),false);
+  assert.equal(restored.w.document.querySelector('script'),null);
+});
+
+test('GIF 草稿恢复帧数和时长，跨页面浏览不会丢失编辑模式',async t=>{
+  const {w}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();
+  inputValue(w,'#prompt','循环的波浪');w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  inputValue(w,'#gif-frames-main','12');inputValue(w,'#gif-delay-main','340');
+  w.location.hash='edit';await until(()=>w.document.querySelector('[href="#edit"].active'));
+  w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));w.dispatchEvent(new w.Event('pagehide'));
+  const restored=setup(t,{storage:storageSnapshot(w)});await until(()=>restored.w.document.querySelector('[data-action=restore-draft]'));
+  restored.w.document.querySelector('[data-action=restore-draft]').click();await tick();
+  const state=restored.app.getState();assert.equal(state.outputFormat,'gif');assert.equal(state.frameCount,12);assert.equal(state.frameDurationMs,340);assert.equal(restored.w.location.hash,'#edit');
+  assert.equal(state.references.length,0);assert.ok(state.missingReferences>0);assert.match(restored.w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  await restored.app.generate();assert.equal(restored.calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,0);
+  const stored=restored.w.localStorage.getItem(draftKey);assert.doesNotMatch(stored,/sample.jpg|sourceWorkId|data:image/);
+});
+
+test('放弃草稿和编辑模式清空重置后，后台刷新与再次进入不会重新保存旧稿',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));await tick();inputValue(w,'#prompt','应该删除的旧稿');await tick();
+  const storage=storageSnapshot(w),restored=setup(t,{storage});await until(()=>restored.w.document.querySelector('[data-action=discard-draft]'));
+  restored.w.document.querySelector('[data-action=discard-draft]').click();await tick();restored.app.render();restored.w.dispatchEvent(new restored.w.Event('pagehide'));
+  assert.equal(restored.w.localStorage.getItem(draftKey),null);
+  const discarded=setup(t,{storage:storageSnapshot(restored.w)});await until(()=>discarded.w.document.querySelector('.workspace'));assert.equal(discarded.app.getState().pendingDraft,null);
+  w.location.hash='edit';await until(()=>w.document.querySelector('[href="#edit"].active'));
+  w.document.querySelector('[data-action=new]').click();await tick();app.render();w.dispatchEvent(new w.Event('pagehide'));
+  assert.equal(w.localStorage.getItem(draftKey),null);assert.equal(app.getState().prompt,'');
+  inputValue(w,'#prompt','重置后的新稿');await tick();assert.match(w.localStorage.getItem(draftKey),/重置后的新稿/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/应该删除/);
+});
+
+test('账户退出、切换及重新登录隔离内存与本地草稿，不使用另一账户的参数',async t=>{
+  let sessionUser=user;
+  const {w,app}=setup(t,{handler:async path=>path==='/api/session'?Response.json({authenticated:true,role:'member',user:sessionUser}):null});
+  await until(()=>w.document.querySelector('.workspace'));inputValue(w,'#prompt','账户 A 私有描述');inputValue(w,'#count-main','7');inputValue(w,'#image-model',models[1].id,'change');await tick();
+  sessionUser={...user,id:'another-user',displayName:'账户 B'};await app.initialize();
+  assert.notEqual(app.getState().prompt,'账户 A 私有描述');assert.equal(app.getState().count,1);assert.equal(app.getState().selectedModel,models[0].id);assert.equal(app.getState().pendingDraft,null);
+  inputValue(w,'#prompt','账户 B 私有描述');await tick();app.resetSession();
+  assert.notEqual(app.getState().prompt,'账户 B 私有描述');assert.equal(app.getState().selectedModel,'');
+  sessionUser=user;await app.initialize();assert.ok(w.document.querySelector('[data-action=restore-draft]'));w.document.querySelector('[data-action=restore-draft]').click();
+  assert.equal(app.getState().prompt,'账户 A 私有描述');assert.equal(app.getState().count,7);assert.equal(app.getState().selectedModel,models[1].id);
+  assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/账户 B 私有描述/);
+  assert.match(w.localStorage.getItem(drafts.DRAFT_PREFIX+'another-user'),/账户 B 私有描述/);
+});
+
+test('损坏模型与参数恢复为当前能力的有效值，并显示回退说明',async t=>{
+  const raw={prompt:'继续这幅图',selectedModel:'removed-model',mode:'create',ratio:'custom',customWidth:17,customHeight:2,resolution:'bad',count:99,quality:'不存在',complexity:'invalid',outputFormat:'gif',frameCount:50,frameDurationMs:0,referenceCount:2};
+  const {w,app,calls}=setup(t,{storage:{[draftKey]:JSON.stringify({version:1,values:raw})}});await until(()=>w.document.querySelector('[data-action=restore-draft]'));w.document.querySelector('[data-action=restore-draft]').click();
+  const state=app.getState();assert.equal(state.prompt,raw.prompt);assert.equal(state.selectedModel,models[0].id);assert.equal(state.ratio,'3:2');assert.equal(state.count,1);assert.equal(state.quality,'快速');assert.equal(state.complexity,'high');assert.equal(state.frameCount,9);
+  assert.match(w.document.querySelector('#draft-notice').textContent,/原模型已不可用/);assert.match(w.document.querySelector('#draft-notice').textContent,/自定义尺寸无效/);assert.match(w.document.querySelector('#draft-notice').textContent,/GIF 参数无效/);
+  await app.generate();assert.equal(calls.filter(row=>row.init.method==='POST').length,0);
+  w.document.querySelector('[data-action=forget-references]').click();await tick();assert.equal(app.getState().missingReferences,0);assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+});
+
+test('本地存储被禁用或内容损坏不阻断进入、编辑与提交',async t=>{
+  for(const config of [{storageError:true},{storage:{[draftKey]:'{broken'}},{storage:{[draftKey]:'{"version":99,"values":{}}'}}]){
+    const {w,app,calls}=setup(t,{...config,handler:async(path,init)=>path==='/api/tasks'&&init.method==='POST'?Response.json({task:{id:'storage-failure-task',state:'running',workIds:[]}}):null});
+    await until(()=>w.document.querySelector('.workspace'));assert.match(w.document.querySelector('#draft-notice').textContent,/本地草稿无法读取/);
+    inputValue(w,'#prompt','存储故障仍可创作');await tick();await app.generate();assert.equal(calls.filter(row=>row.path==='/api/tasks'&&row.init.method==='POST').length,1);
+  }
+});
+
+test('待恢复期间从作品库主动编辑图片，使用新输入而非旧草稿',async t=>{
+  const {w,app}=setup(t,{storage:{[draftKey]:JSON.stringify({version:1,values:{prompt:'待处理的旧稿'}})}});
+  await until(()=>w.document.querySelector('[data-action=restore-draft]'));w.location.hash='library';await until(()=>w.document.querySelector('.gallery-grid'));
+  w.document.querySelector('.artwork-open').click();w.document.querySelector('[data-action=edit-work]').click();await until(()=>w.location.hash==='#edit');await tick();
+  assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().references.length,1);assert.match(app.getState().prompt,/保留主体和构图/);assert.doesNotMatch(w.localStorage.getItem(draftKey),/待处理的旧稿/);
+});
+
+test('待恢复的本地草稿被带入替换后，撤销还原待恢复状态和存储原稿',async t=>{
+  const first=setup(t);await until(()=>first.w.document.querySelector('.workspace'));await tick();
+  inputValue(first.w,'#prompt','尚未恢复的原始草稿');inputValue(first.w,'#count-main','4');await tick();
+  const {w,app}=setup(t,{storage:storageSnapshot(first.w)});await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  const original=w.localStorage.getItem(draftKey);app.useFactoryPrompt(handoffValue());
+  assert.match(w.document.querySelector('#modal').textContent,/待恢复的本地草稿也将替换/);
+  w.document.querySelector('[data-action=close-modal]').click();assert.equal(w.localStorage.getItem(draftKey),original);
+  confirmHandoff(w,app);await tick();assert.equal(app.getState().pendingDraft,null);assert.equal(JSON.parse(w.localStorage.getItem(draftKey)).values.prompt,'工厂提示词');
+  app.undoFactoryHandoff();await tick();assert.equal(w.localStorage.getItem(draftKey),original);assert.ok(w.document.querySelector('[data-action=restore-draft]'));
+  const reloaded=setup(t,{storage:storageSnapshot(w)});await until(()=>reloaded.w.document.querySelector('[data-action=restore-draft]'));
+  reloaded.w.document.querySelector('[data-action=restore-draft]').click();assert.equal(reloaded.app.getState().prompt,'尚未恢复的原始草稿');assert.equal(reloaded.app.getState().count,4);
+});
+
+test('已恢复草稿的缺图提示随撤销恢复，撤销后的文本与参数继续保存',async t=>{
+  const first=setup(t);await until(()=>first.w.document.querySelector('.workspace'));await tick();
+  inputValue(first.w,'#prompt','需要重新选择参考图的草稿');inputValue(first.w,'#count-main','2');
+  first.app.getState().references.push({id:'reference-to-reselect',url:'/old.png'});first.w.dispatchEvent(new first.w.Event('pagehide'));
+  const {w,app}=setup(t,{storage:storageSnapshot(first.w)});await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  w.document.querySelector('[data-action=restore-draft]').click();assert.equal(app.getState().missingReferences,1);
+  confirmHandoff(w,app);await tick();assert.equal(app.getState().missingReferences,0);
+  app.undoFactoryHandoff();await tick();assert.equal(app.getState().missingReferences,1);assert.match(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  const saved=JSON.parse(w.localStorage.getItem(draftKey)).values;assert.equal(saved.prompt,'需要重新选择参考图的草稿');assert.equal(saved.count,2);assert.equal(saved.referenceCount,1);
+});
+
+for(const entry of ['作品库','广场'])for(const recovered of [false,true])test(`${entry}复用替换${recovered?'已恢复':'待恢复'}草稿，刷新后不再要求旧参考图`,async t=>{
+  const values={prompt:'旧草稿描述',selectedModel:models[0].id,mode:'edit',ratio:'3:2',lastRatio:'3:2',resolution:'standard',customWidth:1536,customHeight:1024,quality:'快速',complexity:'high',count:1,outputFormat:'jpeg',frameCount:9,frameDurationMs:200,referenceCount:2};
+  const {w,app,calls}=setup(t,{withCommunity:true,storage:{[draftKey]:JSON.stringify({version:1,values})},handler:async(path,init)=>{
+    if(path==='/api/square')return Response.json({posts:[{...works[1],author:'作者'}],cursor:null});
+    if(path==='/api/tasks'&&init.method==='POST'){const input=JSON.parse(init.body);return Response.json({task:{...input,id:input.requestId,state:'running',started:Date.now(),workIds:[]}});}
+  }});
+  await until(()=>w.document.querySelector('[data-action=restore-draft]'));
+  if(recovered){w.document.querySelector('[data-action=restore-draft]').click();assert.equal(app.getState().missingReferences,2);}
+  w.location.hash=entry==='作品库'?'library':'square';
+  if(entry==='作品库'){
+    await until(()=>w.document.querySelector('.artwork-open'));w.document.querySelector('.artwork-open').click();w.document.querySelector('[data-action=use-work]').click();
+  }else{
+    await until(()=>w.document.querySelector('[data-action=square-reuse]'));w.document.querySelector('[data-action=square-reuse]').click();
+  }
+  w.dispatchEvent(new w.Event('pagehide'));
+  assert.equal(app.getState().pendingDraft,null);assert.equal(app.getState().missingReferences,0);assert.equal(app.getState().references.length,0);
+  assert.equal(w.document.querySelector('.workspace').hasAttribute('inert'),false);assert.doesNotMatch(w.document.querySelector('#draft-notice').textContent,/重新选择参考图/);
+  const saved=JSON.parse(w.localStorage.getItem(draftKey)).values;
+  assert.equal(saved.prompt,works[1].prompt);assert.equal(saved.mode,'create');assert.equal(saved.referenceCount,0);
+  await app.generate();const sent=JSON.parse(calls.find(row=>row.path==='/api/tasks'&&row.init.method==='POST').init.body);
+  assert.equal(sent.mode,'generate');assert.equal(sent.images,undefined);
+  const reload=setup(t,{storage:storageSnapshot(w)});await until(()=>reload.w.document.querySelector('[data-action=restore-draft]'));
+  reload.w.document.querySelector('[data-action=restore-draft]').click();
+  assert.equal(reload.app.getState().prompt,works[1].prompt);assert.equal(reload.app.getState().missingReferences,0);assert.equal(reload.w.location.hash,'#create');
+});
+
+// jsdom 不提供像素画布；用可序列化的小画布模拟重设尺寸、绘制与蒙版转换。
+function mockEditCanvas(w){
+  const buffers=new WeakMap(),prototype=w.HTMLCanvasElement.prototype;
+  const pixels=canvas=>{if(!buffers.has(canvas))buffers.set(canvas,new Uint8ClampedArray(canvas.width*canvas.height*4));return buffers.get(canvas);};
+  for(const key of ['width','height']){
+    const descriptor=Object.getOwnPropertyDescriptor(prototype,key);
+    Object.defineProperty(prototype,key,{...descriptor,set(value){descriptor.set.call(this,value);buffers.delete(this);}});
+  }
+  prototype.getContext=function(){const canvas=this;return {
+    beginPath(){},moveTo(){},lineTo(){},stroke(){pixels(canvas)[3]=122;},
+    clearRect(){pixels(canvas).fill(0);},
+    drawImage(image){buffers.set(canvas,new Uint8ClampedArray(image.pixels||pixels(image)));},
+    getImageData(){return {data:pixels(canvas).slice()};},
+    putImageData(image){buffers.set(canvas,image.data.slice());}
+  };};
+  prototype.toDataURL=function(){return 'data:image/png;base64,'+Buffer.from(JSON.stringify([...pixels(this)])).toString('base64');};
+  prototype.setPointerCapture=()=>{};
+  prototype.getBoundingClientRect=()=>({left:0,top:0,width:4,height:3});
+  for(const [key,value] of Object.entries({naturalWidth:4,naturalHeight:3,complete:true}))Object.defineProperty(w.HTMLImageElement.prototype,key,{configurable:true,get:()=>value});
+  w.blobDataURL=async blob=>'data:'+blob.type+';base64,'+Buffer.from(await blob.arrayBuffer()).toString('base64');
+  w.loadImage=async data=>({naturalWidth:4,naturalHeight:3,pixels:JSON.parse(Buffer.from(data.split(',')[1],'base64').toString())});
+  return {
+    original:'data:image/png;base64,'+Buffer.from(JSON.stringify(Array(48).fill(255))).toString('base64'),
+    paint(){const canvas=w.document.querySelector('#mask');canvas.onpointerdown({pointerId:1,clientX:1,clientY:1});canvas.onpointerup();return canvas.toDataURL();},
+    empty(){return [...w.document.querySelector('#mask').getContext('2d').getImageData().data].every(value=>value===0);}
+  };
+}
+async function enterArea(w){
+  w.document.querySelector('[data-action=continue-edit]').click();
+  await until(()=>w.document.querySelector('.edit-toolbar'));
+  w.document.querySelector('[data-action=edit-area]').click();
+}
+
+test('局部编辑普通重绘、重复涂选和模式切换保留像素，主动清除才清空',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();
+  app.render();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  const model=w.document.querySelector('#image-model');model.value=models[1].id;model.dispatchEvent(new w.Event('change',{bubbles:true}));
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  for(const action of ['edit-whole','preview-result','preview-source']){
+    w.document.querySelector('[data-action='+action+']').click();w.document.querySelector('[data-action=edit-area]')?.click();
+  }
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelector('[data-action=clear-mask]').click();assert.equal(canvas.empty(),true);
+  app.render();assert.equal(canvas.empty(),true);
+});
+
+test('原图读取失败及接口明确拒绝均恢复涂选，手动重试发送相同蒙版',async t=>{
+  let readFails=true,reject=true;const rows=[],inputs=[];
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return readFails?new Response('',{status:404}):new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){
+      const input=JSON.parse(init.body);inputs.push(input);
+      if(reject)return Response.json({error:{code:'task_limit',message:'任务接口明确拒绝'}},{status:409});
+      const task={...input,id:input.requestId,state:'queued',workIds:[]};rows.push(task);return Response.json({task});
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();await app.generate();
+  const assertRestored=()=>{assert.equal(app.getState().drawing,true);assert.ok(w.document.querySelector('[data-action=edit-area].selected'));assert.equal(w.document.querySelector('#mask').toDataURL(),painted);assert.equal(w.document.querySelector('.loading-overlay'),null);};
+  assertRestored();assert.match(w.document.querySelector('#prompt-error').textContent,/原图无法读取/);assert.equal(inputs.length,0);
+  readFails=false;await app.generate();assertRestored();assert.match(w.document.querySelector('#prompt-error').textContent,/明确拒绝/);assert.equal(inputs.length,1);
+  assert.equal(inputs[0].mode,'edit');assert.ok(inputs[0].mask);
+  const mask=JSON.parse(Buffer.from(inputs[0].mask.split(',')[1],'base64').toString());assert.equal(mask[3],0);assert.equal(mask[7],255);
+  reject=false;await app.generate();assert.equal(inputs.length,2);assert.equal(inputs[1].mask,inputs[0].mask);assert.equal(inputs[1].images[0],inputs[0].images[0]);
+  assert.equal(w.document.querySelector('#prompt-error').textContent,'');assert.equal(app.getState().drawing,false);assert.equal(app.taskCenter.snapshot().activeCount,1);
+  assert.equal(calls.filter(row=>row.init?.method==='POST').length,2);
+});
+
+test('更换或移除主图立即清除旧选区，增删辅助参考图保留选区',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint(),primary=app.getState().references[0].id;
+  w.URL.createObjectURL=()=>canvas.original;w.URL.revokeObjectURL=()=>{};
+  await w.handleFiles([new w.File(['image'],'辅助.png',{type:'image/png'})]);
+  assert.equal(app.getState().drawing,true);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  w.document.querySelectorAll('[data-action=remove-upload]')[1].click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  await w.handleFiles([new w.File(['image'],'新主图.png',{type:'image/png'})]);
+  w.document.querySelectorAll('[data-action=reference-primary]')[1].click();assert.equal(app.getState().drawing,false);
+  w.document.querySelector('[data-action=reference-primary][data-id="'+primary+'"]').click();
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(canvas.empty(),true);
+  canvas.paint();w.document.querySelectorAll('[data-action=remove-upload]')[0].click();
+  w.document.querySelector('[data-action=edit-area]').click();assert.equal(canvas.empty(),true);
+  canvas.paint();w.document.querySelector('[data-action=new]').click();assert.equal(app.getState().references.length,0);assert.equal(app.getState().drawing,false);
+});
+
+for(const accepted of [false,true])test(`局部编辑提交响应丢失${accepted?'但查询确认成功':'且尚未确认'}时不自动重提`,async t=>{
+  const rows=[];let submitted;
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){
+      submitted=JSON.parse(init.body);if(accepted)rows.push({...submitted,id:submitted.requestId,state:'running',workIds:[]});throw new TypeError('Failed to fetch');
+    }
+    if(path==='/api/tasks')return Response.json({tasks:structuredClone(rows)});
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint();await app.generate();await app.taskCenter.refresh();
+  assert.ok(submitted?.mask,w.document.querySelector('#prompt-error').textContent);assert.equal(calls.filter(row=>row.init?.method==='POST').length,1);assert.equal(app.getState().drawing,false);
+  if(accepted){assert.match(w.document.querySelector('#toast').textContent,/已确认/);assert.equal(app.taskCenter.snapshot().activeCount,1);}
+  else assert.match(w.document.querySelector('#prompt-error').textContent,/避免重复生成/);
+  w.document.querySelector('[data-action=preview-source]').click();w.document.querySelector('[data-action=edit-area]').click();assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
+
+test('原图延迟加载或重试加载时初始化画布，旧预览回调不清空已有像素',async t=>{
+  const {w,app}=setup(t),canvas=mockEditCanvas(w);let width=0;
+  Object.defineProperty(w.HTMLImageElement.prototype,'naturalWidth',{configurable:true,get:()=>width});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const stale=w.document.querySelector('.preview-image');
+  app.render();const image=w.document.querySelector('.preview-image');
+  width=4;image.dispatchEvent(new w.Event('load'));const painted=canvas.paint();
+  stale.dispatchEvent(new w.Event('load'));image.dispatchEvent(new w.Event('load'));app.render();
+  assert.equal(w.document.querySelector('#mask').width,4);assert.equal(w.document.querySelector('#mask').height,3);
+  assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
+
+test('工厂撤销恢复主图蒙版后，提交被拒仍保留原选区',async t=>{
+  let submitted;
+  const {w,app}=setup(t,{handler:async(path,init)=>{
+    if(path==='/sample.jpg')return new Response(Buffer.from(canvas.original.split(',')[1],'base64'),{headers:{'Content-Type':'image/png'}});
+    if(path==='/api/tasks'&&init.method==='POST'){submitted=JSON.parse(init.body);return Response.json({error:{code:'task_limit',message:'模拟提交拒绝'}},{status:409});}
+  }}),canvas=mockEditCanvas(w);
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();await enterArea(w);
+  const painted=canvas.paint(),primary=app.getState().references[0].id;
+  confirmHandoff(w,app);app.undoFactoryHandoff();
+  assert.equal(app.getState().editMask.sourceId,primary);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+  await app.generate();assert.ok(submitted.mask);assert.equal(app.getState().drawing,true);assert.equal(w.document.querySelector('#mask').toDataURL(),painted);
+});
+
+test('提示词编辑稿在栏目切换后保留，退出再登录其他账户后清空',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');let account=user;
+  const record=()=>({...structuredClone(factoryFixture),analysis:{title:'账户反推记录',prompt:account.id+' 原始结果',recommendations:factoryFixture.analysis.recommendations}});
+  const {w}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/session'&&init.method==='DELETE'){account=null;return Response.json({});}
+    if(path==='/api/auth/login'){account={...user,id:'another-user',displayName:'另一账户'};return Response.json({authenticated:true,user:account,role:'member'});}
+    if(path==='/api/prompt-factory')return Response.json({config:{model:'gpt-6-luna',effort:'max'},tasks:[record()]});
+    if(path==='/api/prompt-factory/'+factoryFixture.id)return Response.json(record());
+  }});
+  await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
+  const el=w.document.querySelector('#factory-prompt');el.value='仅属于旧账户的编辑';el.dispatchEvent(new w.Event('input',{bubbles:true}));
+  w.location.hash='create';await until(()=>w.document.querySelector('.workspace'));w.location.hash='factory';await until(()=>w.document.querySelector('#factory-prompt'));
+  assert.equal(w.document.querySelector('#factory-prompt').value,'仅属于旧账户的编辑');
+  w.document.querySelector('[data-action=menu]').click();w.document.querySelector('[data-action=logout]').click();await until(()=>w.document.querySelector('#auth-form'));
+  const form=w.document.querySelector('#auth-form');form.querySelector('[name=username]').value='another';form.querySelector('[name=password]').value='test-only-password';
+  form.dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));await until(()=>w.document.querySelector('#factory-prompt'));
+  assert.equal(w.document.querySelector('#factory-prompt').value,'another-user 原始结果');
+  assert.equal(w.document.querySelector('[data-action=factory-restore]').disabled,true);
+  assert.doesNotMatch(w.document.body.textContent,/仅属于旧账户的编辑/);
+});
+
+test('预览留白按容器内框计算，横图与竖图完整显示且涂选容器保持同一比例',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.preview-canvas'));
+  const stage=w.document.querySelector('.preview-stage'),frame=w.document.querySelector('.preview-canvas'),img=frame.querySelector('img');
+  stage.style.padding='26px';
+  Object.defineProperties(stage,{clientWidth:{value:719,configurable:true},clientHeight:{value:527,configurable:true}});
+  for(const [width,height] of [[1536,1024],[1024,1536]]){
+    Object.defineProperties(img,{naturalWidth:{value:width,configurable:true},naturalHeight:{value:height,configurable:true}});
+    frame.style.width='';app.setupPreviewFit();await until(()=>frame.style.width!=='');
+    const displayedWidth=parseFloat(frame.style.width),displayedHeight=parseFloat(frame.style.height);
+    assert.ok(displayedWidth<=667&&displayedHeight<=475);
+    assert.ok(Math.abs(displayedWidth/displayedHeight-width/height)<.00001);
+    assert.ok(Math.abs(Math.max(displayedWidth/667,displayedHeight/475)-1)<.00001);
+  }
+  Object.defineProperty(stage,'clientWidth',{value:40});frame.style.width='';app.setupPreviewFit();
+  await until(()=>frame.style.width!=='');assert.equal(frame.style.width,'0px');assert.equal(frame.style.height,'0px');
+});
+
+test('生成数量摘要跟随真实输入，生图与独立反推名额分别展示',async t=>{
+  const {w,app}=setup(t);await until(()=>w.document.querySelector('.workspace'));
+  const field=w.document.querySelector('#count-main');field.value='4';field.dispatchEvent(new w.Event('input',{bubbles:true}));
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'4 张图片');
+  w.document.querySelector('[data-option=outputFormat][data-value=gif]').click();
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'4 段动图');
+  const gifCount=w.document.querySelector('#count-main');gifCount.value='';gifCount.dispatchEvent(new w.Event('input',{bubbles:true}));
+  assert.equal(w.document.querySelector('[data-generation-count]').textContent,'生成数量待设置');
+  for(let i=0;i<3;i++)app.taskCenter.add({id:'count-image-'+i,state:'running',count:1,workIds:[]});
+  app.taskCenter.add({id:'count-analysis',kind:'analysis',state:'running',workIds:[]});
+  assert.match(w.document.querySelector('.task-count').textContent,/3 \/ 3.*反推 1/);
+  assert.equal(w.document.querySelector('.generate-btn').disabled,true);
+  assert.match(w.document.querySelector('[data-action=tasks]').getAttribute('aria-label'),/4 个任务/);
 });

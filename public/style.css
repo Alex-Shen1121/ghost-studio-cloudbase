@@ -78,6 +78,13 @@ input:focus,select:focus,textarea:focus{box-shadow:none}
 .preview-canvas .preview-image,.editing-stage .preview-canvas .preview-image{display:block;width:100%;height:100%;max-height:none;aspect-ratio:auto;object-fit:contain}
 .preview-canvas .mask-canvas{inset:0;width:100%;height:100%}
 .preview-stage .image-tag{pointer-events:none;z-index:3}
+[data-image-view]{position:relative}
+.viewer-image{position:relative;min-height:180px}.viewer-image.image-unavailable,.history-viewer-image.image-unavailable{min-height:280px}
+.image-failure:not([hidden]){position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;background:var(--ground);text-align:center}
+.image-failure>.icon{width:32px;height:32px;color:var(--muted)}.image-failure strong{font-size:16px}.image-failure p{font-size:13px;line-height:1.7;color:var(--muted)}
+.image-failure-compact:not([hidden]){padding:12px;gap:8px;pointer-events:none}.image-failure-compact strong{font-size:13px;font-weight:500}
+.batch-thumbnail .image-failure-compact:not([hidden]){padding:4px;border-radius:5px}.batch-thumbnail .image-failure-compact>.icon{width:22px;height:22px}.batch-thumbnail .image-failure-compact strong{display:none}
+.image-unavailable [data-preview-image],.image-unavailable .mask-canvas,.image-unavailable>.image-tag,.image-unavailable>.expand-btn{visibility:hidden}
 
 @media(min-width:701px){
   html.workspace-view,body.workspace-view{height:100vh;height:100dvh;overflow:hidden;overscroll-behavior:none}

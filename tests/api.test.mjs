@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleApi, capabilities, imagePayload } from '../server/api.mjs';
 import { loadInvites, changeInvites } from '../server/invites.mjs';
+import { createOssStorage } from '../server/oss.mjs';
 
 import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
 afterEach(closeTestDatabases);
@@ -429,6 +430,32 @@ test('GIF 生成和参考图动图保留原始字节、真实尺寸与动画参�
     const square=await(await handleApi(request('square',null,cookie),env)).json();assert.equal(square.posts.find(post=>post.id===work.id).frameCount,2);
   }
   const works=await(await handleApi(request('works',null,cookie),env)).json();assert.ok(works.works.every(work=>work.mime==='image/gif'&&work.model==='gpt-image-2.6-flare'));
+});
+
+test('GIF 保存超时仅重传图片，持续失败区分保存错误并且不重复调用模型',async t=>{
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);
+  const cookie=await unlock(env),gif=Buffer.from('47494638396101000100800000000000ffffff21f90400140000002c000000000100010000020244010021f90400140000002c00000000010001000002024c01003b','hex');
+  let calls=0,uploads=0,persistent=false;
+  mockOpenAI(t,()=>{calls++;return Response.json({data:[{b64_json:gif.toString('base64')}],usage:{total_tokens:100}});});
+  const images=createOssStorage({client:{
+    getBucketACL:async()=>({acl:'private'}),
+    put:async(key,bytes,options)=>{uploads++;assert.deepEqual(bytes,gif);assert.ok(options.timeout>0&&options.timeout<=60000);if(persistent||uploads===1)throw Object.assign(new Error('不可公开的连接详情'),{name:'ResponseTimeoutError'});return {res:{headers:{etag:'saved'}}};},
+    head:async()=>{throw {code:'NoSuchKey'};},
+  }});
+  const put=env.BUCKET.put.bind(env.BUCKET),logs=[];
+  t.mock.method(console,'error',(...args)=>logs.push(args));
+  t.mock.method(env.BUCKET,'put',(key,bytes,options)=>key.startsWith('images/')?images.put(key,bytes,options):put(key,bytes,options));
+  for(const fail of [false,true]){
+    persistent=fail;
+    const body=input({model:'gpt-image-2.6-sunburst',outputFormat:'gif',size:'auto',frameCount:2,frameDurationMs:200});
+    assert.equal((await handleApi(request('tasks',body,cookie),env)).status,202);await Promise.all(background);
+    const task=(await(await handleApi(request('tasks',null,cookie),env)).json()).tasks.find(row=>row.id===body.requestId);
+    assert.equal(task.state,fail?'failed':'done');assert.equal(task.workIds.length,fail?0:1);
+    if(fail){assert.match(task.error,/模型已返回结果.*保存失败/);assert.equal(JSON.stringify(task).includes('不可公开'),false);}
+    assert.equal((await handleApi(request('tasks',body,cookie),env)).status,200);
+  }
+  assert.equal(calls,2);assert.equal(uploads,4);assert.equal(logs.length,1);assert.equal(JSON.stringify(logs).includes('不可公开'),false);
+  assert.equal(logs[0][1].name,'ResponseTimeoutError');assert.equal(logs[0][1].stage,'upload');
 });
 
 test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒绝损坏或静态伪装输出',async t=>{

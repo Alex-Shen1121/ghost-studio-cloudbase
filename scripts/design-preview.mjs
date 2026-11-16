@@ -7,8 +7,10 @@ import { capabilities } from '../server/api.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
+const draftPreview=process.argv.includes('--drafts');
+const imageErrorPreview=process.argv.includes('--image-errors');
 const historyPreview=process.argv.includes('--history')||process.argv.includes('--history-detail');
-const extraPreview=historyPreview||process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
+const extraPreview=imageErrorPreview||historyPreview||process.argv.includes('--tasks')||process.argv.includes('--selection')||process.argv.includes('--parameter-pane');
 const mediaPreview=process.argv.includes('--gif')||process.argv.includes('--references')||process.argv.includes('--stress');
 const models=['gpt-image-1-mini','gpt-image-1.5','gpt-image-2','gpt-image-2-2026-04-21','gpt-image-2.5-flare','gpt-image-2.5-flare-2026-09-08','gpt-image-2.5-sunburst','gpt-image-2.5-sunburst-2026-09-08','gpt-image-2.6-flare','gpt-image-2.6-sunburst','chatgpt-image-latest'].map(capabilities);
 const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.mjs':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.jpg':'image/jpeg','.svg':'image/svg+xml','.ttf':'font/ttf'};
@@ -16,6 +18,18 @@ const demoUser={id:'preview-account-0001',username:'demo',displayName:'Ghost Stu
 const server=createServer(async(req,res)=>{
   const url=new URL(req.url,'http://127.0.0.1');
   if(url.pathname.startsWith('/api/')){
+    if(imageErrorPreview&&url.pathname.startsWith('/api/preview-assets/')){const index=Number(url.pathname.split('/').at(-1));res.statusCode=index===0?404:200;res.setHeader('Content-Type',index===1?'application/octet-stream':'image/jpeg');return res.end(index===2?(url.searchParams.has('retry')?await readFile(resolve(root,'assets/architecture.jpg')):'invalid image bytes'):'');}
+    if(draftPreview&&url.pathname==='/api/auth/login'){
+      let body='';for await(const chunk of req)body+=chunk;
+      const {username}=JSON.parse(body),id=username==='demo_b'?'draft-preview-b':'draft-preview-a';
+      res.setHeader('Content-Type','application/json');res.setHeader('Set-Cookie',`draft-preview=${id}; HttpOnly; SameSite=Lax; Path=/`);
+      return res.end(JSON.stringify({authenticated:true,user:{...demoUser,id,displayName:id},role:'member'}));
+    }
+    if(draftPreview&&url.pathname==='/api/session'){
+      const id=/draft-preview=(draft-preview-[ab])/.exec(req.headers.cookie||'')?.[1];
+      res.setHeader('Content-Type','application/json');if(req.method==='DELETE')res.setHeader('Set-Cookie','draft-preview=; Max-Age=0; Path=/');
+      return res.end(JSON.stringify({authenticated:Boolean(id)&&req.method!=='DELETE',user:id?{...demoUser,id,displayName:id}:null,role:'member'}));
+    }
     if(url.pathname.startsWith('/api/prompt-factory/assets/')){res.setHeader('Content-Type','image/jpeg');return res.end(await readFile(resolve(root,'assets/architecture.jpg')));}
     res.setHeader('Content-Type','application/json');
     const analysis=process.argv.includes('--factory-running')?{...factoryFixture,state:'running',analysis:null,completed:null,analysisId:null,canCancel:true}:factoryFixture;
@@ -29,7 +43,7 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==='/api/session')return res.end(JSON.stringify({authenticated:!process.argv.includes('--locked'),user:demoUser,role:process.argv.includes('--admin')?'admin':'member'}));
     if(url.pathname==='/api/config')return res.end(JSON.stringify({enabled:true,role:process.argv.includes('--admin')?'admin':'member',models,defaultModel:'gpt-image-2.5-flare'}));
     if(url.pathname==='/api/admin/invites')return res.end(JSON.stringify({revision:'preview',invites:[{id:'preview-invite-0001',code:'YJ-PREVIEW-FRIEND',label:'布局示例 · 朋友',enabled:true,createdAt:Date.now(),boundAccounts:[{id:'preview-new-user-0001',username:'friend_one',displayName:'朋友示例一'}]},{id:'preview-invite-0002',code:'YJ-PREVIEW-AVAILABLE',label:'布局示例 · 尚未使用',enabled:true,createdAt:Date.now(),boundAccounts:[]},{id:'preview-invite-0003',code:'YJ-PREVIEW-DISABLED',label:'布局示例 · 暂不开放',enabled:false,createdAt:Date.now(),boundAccounts:[]}]}));
-    if(url.pathname==='/api/admin/accounts/'+accountHistoryFixture.account.id+'/history')return res.end(JSON.stringify(accountHistoryFixture));
+    if(url.pathname==='/api/admin/accounts/'+accountHistoryFixture.account.id+'/history')return res.end(JSON.stringify(imageErrorPreview?{...accountHistoryFixture,works:accountHistoryFixture.works.map((row,i)=>i<3?{...row,image:'/api/preview-assets/'+i,mime:i===1?'image/gif':row.mime}:row)}:accountHistoryFixture));
     if(url.pathname==='/api/admin/accounts'){
       const accounts=[
         {...demoUser,imageCount:0,modelCounts:[],disabled:false,statusRevision:null},
@@ -41,8 +55,8 @@ const server=createServer(async(req,res)=>{
     }
     if(url.pathname==='/api/admin/provider')return res.end(JSON.stringify({configured:true,source:'environment',maskedKey:'••••••••demo',revision:null}));
     if(url.pathname==='/api/budget'||url.pathname==='/api/admin/budget')return res.end(JSON.stringify({configured:false,remainingUsd:null,spentUsd:0,unpriced:0,imageCount:0,revision:null}));
-    if(url.pathname==='/api/square')return res.end(JSON.stringify({posts:process.argv.includes('--filled')?[{id:'preview-share-0001',title:'海风经过的地方',prompt:'一座面朝大海的粉色拱门建筑，午后阳光，橄榄树的影子落在石灰岩地面上。',author:'布局示例',image:'/assets/architecture.jpg',ratio:'3:2',size:'1536x1024',model:'gpt-image-2.6-flare',quality:'精细',qualityCode:'high',fileBytes:(await readFile(resolve(root,'assets/architecture.jpg'))).length,canUnshare:true},{id:'preview-share-0002',title:'一束午后的光',prompt:'钴蓝色玻璃花瓶与橙红色马蹄莲，光线在桌面留下折射。',author:'布局示例',image:'/assets/still-life.jpg',ratio:'4:5',size:'1024x1280',model:'gpt-image-2.5-sunburst',quality:'标准',qualityCode:'medium',fileBytes:(await readFile(resolve(root,'assets/still-life.jpg'))).length,canUnshare:false}]:[],cursor:null}));
-    if(url.pathname==='/api/works')return res.end(JSON.stringify({works:(process.argv.includes('--batch')||extraPreview)?Array.from({length:4},(_,i)=>({id:'preview-batch-work-000'+i,batchId:'preview-batch-0001',batchIndex:i,batchCount:4,title:'四张布局示例 · '+(i+1),prompt:'一座面朝大海的粉色拱门建筑。',image:i%2?'/assets/still-life.jpg':'/assets/architecture.jpg',ratio:i%2?'4:5':'3:2',quality:'标准',qualityCode:'medium',model:'gpt-image-2.6-sunburst',complexity:'high',size:i%2?'1024x1280':'1536x1024',timestamp:1,created:'2026-11-06 12:00',fileBytes:395000,live:true,mime:'image/jpeg'})):[],cursor:null}));
+    if(url.pathname==='/api/square')return res.end(JSON.stringify({posts:process.argv.includes('--filled')?[{id:'preview-share-0001',title:'海风经过的地方',prompt:'一座面朝大海的粉色拱门建筑，午后阳光，橄榄树的影子落在石灰岩地面上。',author:'布局示例',image:imageErrorPreview?'/api/preview-assets/1':'/assets/architecture.jpg',ratio:'3:2',size:'1536x1024',model:'gpt-image-2.6-flare',quality:'精细',qualityCode:'high',fileBytes:(await readFile(resolve(root,'assets/architecture.jpg'))).length,canUnshare:true},{id:'preview-share-0002',title:'一束午后的光',prompt:'钴蓝色玻璃花瓶与橙红色马蹄莲，光线在桌面留下折射。',author:'布局示例',image:'/assets/still-life.jpg',ratio:'4:5',size:'1024x1280',model:'gpt-image-2.5-sunburst',quality:'标准',qualityCode:'medium',fileBytes:(await readFile(resolve(root,'assets/still-life.jpg'))).length,canUnshare:false}]:[],cursor:null}));
+    if(url.pathname==='/api/works')return res.end(JSON.stringify({works:(process.argv.includes('--batch')||extraPreview)?Array.from({length:4},(_,i)=>({id:'preview-batch-work-000'+i,batchId:'preview-batch-0001',batchIndex:i,batchCount:4,title:'四张布局示例 · '+(i+1),prompt:'一座面朝大海的粉色拱门建筑。',image:imageErrorPreview&&i<3?'/api/preview-assets/'+i:i%2?'/assets/still-life.jpg':'/assets/architecture.jpg',ratio:i%2?'4:5':'3:2',quality:'标准',qualityCode:'medium',model:'gpt-image-2.6-sunburst',complexity:'high',size:i%2?'1024x1280':'1536x1024',timestamp:1,created:'2026-11-06 12:00',fileBytes:395000,live:true,mime:'image/jpeg'})):[],cursor:null}));
     res.statusCode=501;return res.end(JSON.stringify({error:{message:'此本地页面用于布局检查，未连接生成服务。'}}));
   }
   try{const file=resolve(root,'.'+(url.pathname==='/'?'/index.html':url.pathname));if(!file.startsWith(root+'/'))throw new Error();let data=await readFile(file);if(url.pathname==='/app.js'&&(extraPreview||mediaPreview)){
