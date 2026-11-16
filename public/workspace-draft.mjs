@@ -49,7 +49,7 @@ export function restoreDraft(raw, models, defaultModel, qualityLabels) {
   const values = {
     prompt: '', selectedModel: model?.id || '', mode: raw.mode === 'edit' ? 'edit' : 'create',
     ratio: model?.ratios.includes('3:2') ? '3:2' : model?.ratios[0] || '3:2',
-    resolution: 'standard', lastRatio: '3:2', customWidth: 1536, customHeight: 1024,
+    resolution: 'standard', lastRatio: '3:2', customWidth: 1536, customHeight: 1024, dimensionLock: raw.dimensionLock !== false,
     count: 1, quality: qualityLabels[model?.qualities[0] || 'low'],
     complexity: model?.complexities?.includes('high') ? 'high' : model?.complexities?.[0] || 'high',
     outputFormat: 'jpeg', ...GIF_DEFAULTS, referenceCount: 0,
