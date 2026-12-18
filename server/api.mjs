@@ -210,6 +210,7 @@ async function submitGeneration(env, owner, input, background, agent) {
 async function executeGeneration(env, owner, input, payload, task, release) {
   const startedAt = task.started, works = [];
   let stage = 'generate';
+  let saveStarted, longestUploadMs = 0, metadataMs = 0;
   try {
     task.state = 'running';
     await writeTask(env.BUCKET, owner, task);
@@ -219,14 +220,20 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     task.state = 'saving';
     stage = 'save_task';
     await writeTask(env.BUCKET, owner, task);
-    const batchTime = Date.now(), outputs = data.data.slice(0, input.count);
+    saveStarted = Date.now();
+    const outputs = data.data.slice(0, input.count);
     async function upload(result, index) {
       const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
       const id = crypto.randomUUID();
-      const timestamp = batchTime;
+      const timestamp = saveStarted;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
       const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: task.title || input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
-      await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+      const beforeUpload = Date.now();
+      try {
+        await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+      } finally {
+        longestUploadMs = Math.max(longestUploadMs, Date.now() - beforeUpload);
+      }
       return record;
     }
     // 只并行上传同一次模型响应的静态图（最多 10 张）。GIF 单张可能很大，仍逐张处理。
@@ -241,20 +248,25 @@ async function executeGeneration(env, owner, input, payload, task, release) {
       const { index, record, error } = await Promise.race(pending.values());
       pending.delete(index);
       if (error) { failure ??= { error, stage: error.code === 'invalid_output' ? 'decode' : 'upload' }; continue; }
+      const beforeRecord = Date.now();
       try {
         await putJSON(env.BUCKET, `works/${owner}/${record.id}.json`, record);
         works.push(record);
       } catch (error) { failure ??= { error, stage: 'save_work' }; }
+      metadataMs += Date.now() - beforeRecord;
     }
     works.sort((a, b) => a.batchIndex - b.batchIndex);
     if (failure) { stage = failure.stage; throw failure.error; }
     const result = { works, usage: data.usage || null, model: input.model };
     stage = 'complete_task';
-    await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed: Date.now() });
+    const completed = Date.now();
+    await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed });
+    // 上传和登记会交叠，不累加多张图片的耗时估算总等待时间。
+    console.info('成图保存耗时', { taskId: task.id, saved: works.length, saveMs: completed - saveStarted, longestUploadMs, metadataMs, finishMs: Date.now() - completed });
     return result;
   } catch (error) {
     const saving = task.state === 'saving';
-    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, requested: input.count, saved: works.length, elapsedMs: Date.now() - startedAt, ...safeErrorDetails(error) });
+    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, requested: input.count, saved: works.length, elapsedMs: Date.now() - startedAt, saveMs: saveStarted && Date.now() - saveStarted, longestUploadMs, metadataMs, ...safeErrorDetails(error) });
     await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || (saving ? 'image_save_failed' : 'internal_error'), message: error instanceof ApiError ? error.message : saving ? '模型已返回结果，但图片保存失败。请先检查我的作品，避免重复生成。' : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
   } finally { await release().catch(() => {}); }
@@ -300,6 +312,12 @@ export async function handleApi(request, env) {
     if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      // 2026-12-18 成图测速临时入口，正式域名管理员同源调用，验证后删除。
+      if (url.pathname === '/api/admin/oss-save-check' && request.method === 'POST' &&
+          request.headers.get('origin') === 'https://image.codingshen.top' && Date.now() < Date.parse('2026-12-18T17:00:00Z')) {
+        const { saveCheck } = await import('./oss-save-check.mjs');
+        return json(await saveCheck(await bodyJSON(request)));
+      }
       if (url.pathname === '/api/admin/agent' && ['GET', 'PUT'].includes(request.method)) return json(await agentAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-optimizer' && ['GET', 'PUT'].includes(request.method)) return json(await optimizerAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-factory' && ['GET', 'PUT'].includes(request.method)) return json(await factoryAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));

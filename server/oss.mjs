@@ -6,6 +6,8 @@ import { ApiError, safeErrorDetails } from './errors.mjs';
 export const OSS_PREFIX = 'ghost-studio/';
 export const imageKey = key => typeof key === 'string' && (key.startsWith('images/') || key.startsWith('analysis-images/') || key.startsWith('agent-images/'));
 const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const MIN_PART_BYTES = 100 * 1024;
+const PARALLEL_PARTS = 4;
 const transientError = error => [-1, -2, 408, 429, 500, 502, 503, 504].includes(error.status) || ['ResponseTimeoutError', 'ConnectionTimeoutError'].includes(error.name);
 const objectKey = key => {
   if (typeof key !== 'string' || !/^(images|analysis-images|agent-images)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(key)) throw new Error('图片存储路径不正确');
@@ -19,8 +21,25 @@ export function ossConfig(env = process.env) {
   return { bucket, region, endpoint, accessKeyId, accessKeySecret, secure: true, authorizationV4: true, timeout: 60000 };
 }
 
+// 同一上传编号下只补缺块。SDK 的并行上传在首个错误时即返回，必须先收齐在途结果再重试。
+async function uploadParts(client, name, uploadId, bytes, parts, timeout) {
+  const partSize = Math.max(MIN_PART_BYTES, Math.min(256 * 1024, Math.ceil(bytes.length / PARALLEL_PARTS)));
+  const count = Math.ceil(bytes.length / partSize);
+  for (let first = 0; first < count; first += PARALLEL_PARTS) {
+    const length = Math.min(PARALLEL_PARTS, count - first);
+    const results = await Promise.allSettled(Array.from({ length }, async (_, offset) => {
+      const index = first + offset;
+      if (parts[index]) return;
+      const start = index * partSize, end = Math.min(start + partSize, bytes.length);
+      const { etag } = await client.uploadPart(name, uploadId, index + 1, bytes, start, end, { timeout: timeout(60000) });
+      parts[index] = { number: index + 1, etag };
+    }));
+    const failures = results.filter(item => item.status === 'rejected');
+    if (failures.length) throw (failures.find(item => !transientError(item.reason)) || failures[0]).reason;
+  }
+}
+
 export function createOssStorage({ client, env = process.env } = {}) {
-  const providedClient = client;
   let accessCheck;
   const connection = () => client ||= new OSS(ossConfig(env));
   async function ready(timeout = 60000) {
@@ -67,37 +86,37 @@ export function createOssStorage({ client, env = process.env } = {}) {
       if (!(value instanceof Uint8Array) || !allowedTypes.has(mime)) throw new Error('图片存储仅接收受支持的图片字节');
       const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength), deadline = options.deadline ?? Date.now() + 180000;
       const timeout = maximum => { const remaining = deadline - Date.now(); if (remaining <= 0) throw new ApiError(504, 'image_save_timeout', '图片保存超时，请先检查我的作品，避免重复生成。'); return Math.min(maximum, remaining); };
-      const multipart = bytes.length > 512 * 1024;
-      // SDK 的取消状态属于客户端实例，分块上传单独建实例，避免影响其他生成任务。
-      const uploader = multipart ? providedClient || new OSS(ossConfig(env)) : connection();
+      const multipart = bytes.length >= 2 * MIN_PART_BYTES;
+      const uploader = connection(), parts = [];
+      const headers = { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' };
       const digest = multipart ? createHash('sha256').update(bytes).digest('hex') : null;
-      let checkpoint, completed = false;
+      if (multipart) headers['x-oss-meta-sha256'] = digest;
+      let uploadId, completed = false;
       try { for (let attempt = 0; attempt < 2; attempt++) {
-        let uploading = false, stage = 'access';
+        let stage = 'access';
         const started = Date.now();
         try {
           await ready(timeout(60000));
-          // 重传沿用相同对象和原始字节，保持私有与禁止覆盖，不重新调用模型。
-          const config = { timeout: timeout(60000), mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } };
+          let result;
           if (multipart) {
-            config.headers['x-oss-meta-sha256'] = digest;
-            Object.assign(config, { checkpoint, partSize: 256 * 1024, parallel: 1, progress: async (_, saved) => {
-              // 合并成功的最终回调不再发请求，不能因刚到截止时间把成功误判为失败。
-              if (!saved) return;
-              checkpoint = saved;
-              config.timeout = timeout(60000);
-            } });
+            stage = 'init';
+            if (!uploadId) ({ uploadId } = await uploader.initMultipartUpload(name, { mime, headers, timeout: timeout(60000) }));
+            stage = 'part';
+            await uploadParts(uploader, name, uploadId, bytes, parts, timeout);
+            stage = 'merge';
+            result = await uploader.completeMultipartUpload(name, uploadId, parts, { headers, timeout: timeout(60000) });
+          } else {
+            stage = 'upload';
+            result = await uploader.put(name, bytes, { mime, headers, timeout: timeout(60000) });
           }
-          uploading = true;
-          stage = 'upload';
-          const result = await uploader[multipart ? 'multipartUpload' : 'put'](name, bytes, config);
           completed = true;
           return { etag: result.res.headers.etag };
         } catch (error) {
-          console.warn('图片存储请求失败', { stage, attempt: attempt + 1, elapsedMs: Date.now() - started, bytes: bytes.length, multipart, completedParts: checkpoint?.doneParts.length || 0, ...safeErrorDetails(error) });
+          console.warn('图片存储请求失败', { stage, attempt: attempt + 1, elapsedMs: Date.now() - started, bytes: bytes.length, multipart, completedParts: parts.filter(Boolean).length, ...safeErrorDetails(error) });
+          if (error.code === 'image_save_timeout') throw error;
           const transient = transientError(error);
           if (!transient && !(attempt && ['FileAlreadyExists', 'NoSuchUpload'].includes(error.code))) throw error;
-          if (uploading) {
+          if (stage === 'upload' || stage === 'merge') {
             let saved;
             try { saved = await uploader.head(name, { timeout: timeout(10000) }); }
             catch (checkError) {
@@ -115,9 +134,9 @@ export function createOssStorage({ client, env = process.env } = {}) {
           if (attempt) throw error;
         }
       } } finally {
-        if (checkpoint?.uploadId && !completed) {
-          try { await uploader.abortMultipartUpload(name, checkpoint.uploadId, { timeout: 5000 }); }
-          catch (error) { if (error.code !== 'NoSuchUpload') console.error('图片分块清理失败', { key: name, uploadId: checkpoint.uploadId, ...safeErrorDetails(error) }); }
+        if (uploadId && !completed) {
+          try { await uploader.abortMultipartUpload(name, uploadId, { timeout: 5000 }); }
+          catch (error) { if (error.code !== 'NoSuchUpload') console.error('图片分块清理失败', { key: name, uploadId, ...safeErrorDetails(error) }); }
         }
       }
     },

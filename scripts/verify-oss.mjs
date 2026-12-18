@@ -12,15 +12,13 @@ let attempted = false, interrupted = false, stage = '读取配置', storage;
 try {
   const config = ossConfig();
   const client = new OSS(config);
-  for (const method of ['getBucketACL', 'put', 'multipartUpload', 'initMultipartUpload', 'completeMultipartUpload', 'abortMultipartUpload', 'head', 'getStream', 'deleteMulti']) {
+  for (const method of ['getBucketACL', 'put', 'uploadPart', 'initMultipartUpload', 'completeMultipartUpload', 'abortMultipartUpload', 'head', 'getStream', 'deleteMulti']) {
     const original = client[method].bind(client);
     client[method] = async (...args) => {
-      if (method === 'multipartUpload' && process.argv.includes('--interrupt')) {
-        const options = args[2], progress = options.progress;
-        options.progress = async (...values) => {
-          await progress?.(...values);
-          if (!interrupted && values[1]?.doneParts.length) { interrupted = true; console.log('OSS 验证：首块完成后注入一次中断，检查后续续传。'); throw Object.assign(new Error('验证中断'), { name: 'ResponseTimeoutError' }); }
-        };
+      if (method === 'uploadPart' && args[2] === 2 && process.argv.includes('--interrupt') && !interrupted) {
+        interrupted = true;
+        console.log('OSS 验证模拟第二块断线，检查后续续传。');
+        throw Object.assign(new Error('验证中断'), { name: 'ResponseTimeoutError' });
       }
       const started = Date.now();
       try { const result = await original(...args); console.log('OSS 诊断', { method, elapsedMs: Date.now() - started, result: '成功' }); return result; }
