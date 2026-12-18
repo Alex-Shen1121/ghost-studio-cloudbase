@@ -33,3 +33,27 @@ export async function prepareReferences(sources, selection, encode) {
   if (images.reduce((sum, image) => sum + image.length, mask?.length || 0) > MAX_REFERENCE_PAYLOAD) throw new Error('参考图总大小过大，请减少图片数量后重试。');
   return { images, ...(mask ? { mask } : {}) };
 }
+
+export async function finishReferenceUpload({ upload, checksum }, { file, image, post, isCurrent, report }) {
+  if (!isCurrent()) return;
+  const body = new FormData();
+  for (const [name, value] of Object.entries(upload.fields)) body.append(name, value);
+  body.append('file', file, 'reference');
+  // 跨站表单不读取 OSS 响应，即使直传断线也先由站内核对，再决定是否补传。
+  let interrupted = false;
+  try {
+    await fetch(upload.url, { method: 'POST', body, mode: 'no-cors', credentials: 'omit',
+      referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(30_000) });
+  } catch {
+    interrupted = true;
+  }
+  if (!isCurrent()) return;
+  report(interrupted ? '直传连接中断，正在核对图片' : '正在校验图片');
+  try {
+    return await post({ checksum });
+  } catch (error) {
+    if (error.code !== 'reference_not_received' || !isCurrent()) throw error;
+    report('直传未到达，正在经服务器上传');
+    return post({ image });
+  }
+}

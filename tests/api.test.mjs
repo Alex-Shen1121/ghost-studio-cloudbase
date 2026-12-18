@@ -50,6 +50,7 @@ test('账号注册需邀请码且密码哈希保存，登录与退出会话由�
 test('目录保留全部 GPT Image 与固定版本，服务端拒绝不兼容参数',async t=>{
   const env=await environment();mockOpenAI(t);const cookie=await unlock(env);
   const data=await(await handleApi(request('config',null,cookie),env)).json();assert.deepEqual(new Set(data.models.map(m=>m.id)),new Set(modelIds));
+  assert.equal(data.defaultModel,'gpt-image-2.6-sunburst');
   for(const id of modelIds){const model=capabilities(id);assert.equal(imagePayload(input({model:id}),model,'owner').model,id);}
   assert.throws(()=>imagePayload(input({ratio:'9:16'}),capabilities('gpt-image-1.5'),'owner'),/比例/);
   assert.throws(()=>imagePayload(input({quality:'max'}),capabilities('gpt-image-2'),'owner'),/画质/);
@@ -488,6 +489,61 @@ test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交�
   assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,200);assert.equal(calls,1);
   const budget=await(await handleApi(request('budget',null,cookie),env)).json();assert.equal(budget.imageCount,0);assert.ok(Math.abs(budget.spentUsd-.0011)<1e-10);assert.equal(budget.unpriced,0);
   const listing=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(listing.tasks[0].kind,'analysis');assert.equal(listing.tasks[0].count,0);assert.equal(listing.tasks[0].analysisId,body.requestId);assert.equal(JSON.stringify(listing).includes('base64'),false);assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);
+});
+
+test('反推直传先验图，签发不占任务，按账户、请求及内容确认后只反推一次',async t=>{
+  const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
+  const background=[],env=await environment({waitUntil:promise=>background.push(promise)});
+  const cookie=await unlock(env),other=await unlock(env);
+  const grants=[],calls=[];
+  env.BUCKET.signReferenceUpload=(key,mime,size)=>{
+    grants.push({key,mime,size});return {url:'https://example.test/',fields:{key}};
+  };
+  mockOpenAI(t,(_,options)=>{
+    calls.push(JSON.parse(options.body).input[0].content[1].image_url);
+    return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(factoryFixture.analysis)}]}],usage:{input_tokens:1000,output_tokens:2000}});
+  });
+  const post=(body,who=cookie)=>handleApi(request('prompt-factory',body,who),env);
+  const meta={requestId:crypto.randomUUID(),width:1536,height:1024,goal:'保留标题'};
+  const first={...meta,image:imageData,preferDirect:true};
+  assert.equal((await post(first,null)).status,401);
+  assert.equal((await post({...first,image:'data:image/png;base64,AAAA'})).status,400);
+  assert.equal(grants.length,0);
+  const signed=await post(first);
+  assert.equal(signed.status,200);
+  const {upload,checksum,task}=await signed.json();
+  assert.equal(task,undefined);assert.match(checksum,/^[a-f0-9]{64}$/);
+  const key=upload.fields.key;
+  assert.ok(key.startsWith('analysis-images/')&&key.endsWith('/'+meta.requestId));
+  assert.deepEqual(grants,[{key,mime:'image/jpeg',size:fixture.length}]);
+  const confirm={...meta,checksum};
+  const missing=await post(confirm);
+  assert.equal(missing.status,404);assert.equal((await missing.json()).error.code,'reference_not_received');
+  const put=(key,value=fixture)=>env.BUCKET.put(key,value,{httpMetadata:{contentType:'image/jpeg'}});
+  const bad=Buffer.from(fixture);bad[50]^=1;await put(key,bad);
+  assert.equal((await post(confirm)).status,400);
+  await put(key);
+  const different={...meta,requestId:crypto.randomUUID()};
+  await put(key.replace(meta.requestId,different.requestId));
+  assert.equal((await post({...different,checksum})).status,400);
+  const otherKey=(await (await post(first,other)).json()).upload.fields.key;
+  assert.notEqual(key,otherKey);await put(otherKey);
+  assert.equal((await post(confirm,other)).status,400);
+  assert.equal((await handleApi(request('prompt-factory/assets/'+meta.requestId,null,cookie),env)).status,404);
+  assert.equal((await (await handleApi(request('tasks',null,cookie),env)).json()).tasks.length,0);
+  assert.equal(calls.length,0);assert.equal(background.length,0);
+  const store=t.mock.method(env.BUCKET,'put');
+  const accepted=await post(confirm);
+  assert.equal(accepted.status,202);
+  assert.match(accepted.headers.get('server-timing'),/oss_verify;dur=/);
+  await Promise.all(background);
+  assert.deepEqual(calls,[imageData]);
+  assert.equal(store.mock.calls.some(c=>c.arguments[0]===key),false);
+  for(const body of [first,confirm])assert.equal((await post(body)).status,200);
+  assert.equal(grants.length,2);assert.equal(calls.length,1);
+  const asset=await handleApi(request('prompt-factory/assets/'+meta.requestId,null,cookie),env);
+  assert.deepEqual(Buffer.from(await asset.arrayBuffer()),fixture);
+  assert.equal((await handleApi(request('prompt-factory/assets/'+meta.requestId,null,other),env)).status,404);
 });
 
 test('反推模型与思考强度仅超级管理员可改，保存校验可用型号与并发版本',async t=>{

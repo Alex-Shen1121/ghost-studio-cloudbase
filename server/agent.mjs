@@ -123,7 +123,7 @@ function applyResult(project, job, result) {
         inputs: { source: parentId, refs, ...(original?.inputs?.removed ? { removed: true } : {}) },
         instruction: job.instruction || original?.instruction || '', ...(original ? { reroll: true } : {}) }));
     if (job.count > 1 || original) {
-      shot.candidates = { id: job.id, requested: job.count, items, autoReview: job.autoReview === true };
+      shot.candidates = { id: job.id, requested: job.count, returned: result[0].batchCount, items, autoReview: job.autoReview === true };
     } else {
       shot.versions.push(items[0]);
       if (shot.current) shot.pending = items[0].id;

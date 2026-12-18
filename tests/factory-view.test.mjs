@@ -18,6 +18,59 @@ test('上传原图后提交分析结构与补充要求，完成后可带入；�
   }finally{factory.reset();dom.window.close();}
 });
 
+for(const mode of ['成功','断线后确认','明确缺失','校验失败','确认超时','退出登录'])test('反推直传 · '+mode,async t=>{
+  const dom=new JSDOM('<div id="root"></div>'),doc=dom.window.document,calls=[],tasks=[],forms=[];
+  const dataURL='data:image/webp;base64,'+Buffer.from('webp-test').toString('base64');
+  const localURL=URL.createObjectURL(new Blob(['webp-test'],{type:'image/webp'}));
+  const checksum='a'.repeat(64),upload={url:'https://storage.test/',fields:{key:'analysis-images/owner/one','x-oss-object-acl':'private'}};
+  let task;
+  const request=async(path,options)=>{
+    if(!options)return path==='prompt-factory'?{config:{},tasks:task?[task]:[]}:{...factoryFixture,id:task.id};
+    const body=JSON.parse(options.body);calls.push(body);
+    assert.equal(path,'prompt-factory');
+    if(body.preferDirect)return {upload,checksum};
+    if(body.checksum){
+      if(mode==='明确缺失')throw Object.assign(new Error('文件未到达'),{code:'reference_not_received',status:404});
+      if(mode==='校验失败')throw Object.assign(new Error('原图校验失败'),{code:'invalid_image',status:400});
+    }
+    task={...factoryFixture,id:body.requestId,state:'running'};
+    if(mode==='确认超时')throw new Error('连接超时');
+    return {task};
+  };
+  const factory=createPromptFactory({request,esc:s=>String(s??''),icon:()=>'',toast:()=>{},document:doc,
+    rerender:()=>{doc.getElementById('root').innerHTML=factory.html();},
+    prepareImage:async()=>({...factoryFixture.source,dataURL,image:localURL,ownedURL:true}),
+    getModels:()=>[modelCapabilities('gpt-image-2.6-flare')],getSelectedModel:()=>'',getTasks:()=>({analysisActiveCount:0}),onTask:task=>tasks.push(task)});
+  t.after(()=>{factory.reset();dom.window.close();});
+  const fetch=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(url!==upload.url)return fetch(url,options);
+    forms.push(options);
+    if(mode==='退出登录')factory.reset();
+    if(mode==='断线后确认')throw new TypeError('连接已断开');
+    return {type:'opaque',status:0};
+  });
+  await factory.files([{name:'海报.png'}]);
+  assert.equal(calls.length,0);
+  await factory.action('factory-analyze',{});
+  assert.equal(forms.length,1);
+  assert.equal(forms[0].credentials,'omit');
+  assert.equal(forms[0].mode,'no-cors');
+  assert.equal([...forms[0].body.keys()].at(-1),'file');
+  assert.equal(await forms[0].body.get('file').text(),'webp-test');
+  assert.equal(new Set(calls.map(body=>body.requestId)).size,1);
+  assert.equal(calls[0].image,dataURL);
+  if(mode==='退出登录'){assert.equal(calls.length,1);assert.equal(tasks.length,0);return;}
+  assert.equal(calls[1].image,undefined);assert.equal(calls[1].checksum,checksum);
+  assert.equal(calls.length,mode==='明确缺失'?3:2);
+  if(mode==='明确缺失'){assert.equal(calls[2].image,dataURL);assert.ok(!calls[2].preferDirect);}
+  if(mode==='校验失败'){assert.equal(tasks.length,0);assert.match(factory.html(),/原图校验失败/);return;}
+  assert.equal(tasks.length,1);
+  await factory.finished([{...task,state:'done'}]);
+  assert.ok(factory.html().includes(localURL));
+  assert.ok(!factory.html().includes('/api/prompt-factory/assets/'+task.id));
+});
+
 test('复制与带入使用同一份完整分章内容，手动修改后仍保留全文和换行',async()=>{
   const {analysisPrompt}=await import('../public/prompt-format.mjs');const dom=new JSDOM('<div id="root"></div>');let copied,handoff;
   const record={...factoryFixture,analysis:{...factoryFixture.analysis,subject:'- **皮肤：**保留真实纹理。\n'+('保持发丝、衣饰与构图细节。'.repeat(220)),setting:'| 位置 | 文案 |\n| --- | --- |\n| 中央 | 黄霄雲 |',prompt:'旧的单段摘要'}};

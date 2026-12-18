@@ -35,7 +35,7 @@ export function createOssStorage({ client, env = process.env } = {}) {
     ready,
     signReferenceUpload(key, mime, size) {
       const name = objectKey(key);
-      if (!key.startsWith('agent-images/')) throw new Error('直传仅支持 Agent 参考图');
+      if (!key.startsWith('agent-images/') && !key.startsWith('analysis-images/')) throw new Error('直传仅支持参考图和反推原图');
       const sdk = connection(), { bucket, region, accessKeyId } = sdk.options;
       const date = new Date();
       const timestamp = date.toISOString().replace(/[-:]|\.\d{3}/g, '');
@@ -81,7 +81,12 @@ export function createOssStorage({ client, env = process.env } = {}) {
           const config = { timeout: timeout(60000), mime, headers: { 'Cache-Control': 'private, max-age=3600', 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true' } };
           if (multipart) {
             config.headers['x-oss-meta-sha256'] = digest;
-            Object.assign(config, { checkpoint, partSize: 256 * 1024, parallel: 1, progress: async (_, saved) => { if (saved) checkpoint = saved; config.timeout = timeout(60000); } });
+            Object.assign(config, { checkpoint, partSize: 256 * 1024, parallel: 1, progress: async (_, saved) => {
+              // 合并成功的最终回调不再发请求，不能因刚到截止时间把成功误判为失败。
+              if (!saved) return;
+              checkpoint = saved;
+              config.timeout = timeout(60000);
+            } });
           }
           uploading = true;
           stage = 'upload';

@@ -2,7 +2,7 @@ import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 import { ApiError, safeErrorDetails } from './errors.mjs';
 import { changeInvites, inviteOverview } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
-import { modelCapabilities, ratioOf, countError } from '../public/image-options.mjs';
+import { DEFAULT_IMAGE_MODEL, modelCapabilities, ratioOf, countError } from '../public/image-options.mjs';
 import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount, setAccountEnabled } from './accounts.mjs';
 import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
@@ -156,7 +156,7 @@ function dateText(time) { return new Intl.DateTimeFormat('sv-SE', { timeZone: 'A
 function decodeImage(data, format) {
   if (typeof data !== 'string' || data.length > (format === 'gif' ? 128 : 24) * 1024 * 1024) throw new ApiError(502, 'invalid_output', '生成结果格式不正确。');
   let bytes;
-  try { bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0)); } catch { throw new ApiError(502, 'invalid_output', '生成结果无法读取。'); }
+  try { bytes = Buffer.from(atob(data), 'latin1'); } catch { throw new ApiError(502, 'invalid_output', '生成结果无法读取。'); }
   const mime = ['GIF87a', 'GIF89a'].includes(String.fromCharCode(...bytes.slice(0, 6))) ? 'image/gif' : bytes[0] === 255 && bytes[1] === 216 ? 'image/jpeg' : bytes[0] === 137 && bytes[1] === 80 ? 'image/png' : bytes[0] === 82 && bytes[1] === 73 ? 'image/webp' : null;
   if (!mime) throw new ApiError(502, 'invalid_output', '生成结果不是支持的图片。');
   if ((format === 'gif') !== (mime === 'image/gif')) throw new ApiError(502, 'invalid_output', '模型返回的图片格式与请求不一致。');
@@ -219,27 +219,42 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     task.state = 'saving';
     stage = 'save_task';
     await writeTask(env.BUCKET, owner, task);
-    const batchTime = Date.now();
-    for (const [index, result] of data.data.slice(0, input.count).entries()) {
-      stage = 'decode';
+    const batchTime = Date.now(), outputs = data.data.slice(0, input.count);
+    async function upload(result, index) {
       const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
       const id = crypto.randomUUID();
       const timestamp = batchTime;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
       const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: task.title || input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
-      stage = 'upload';
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
-      stage = 'save_work';
-      await putJSON(env.BUCKET, `works/${owner}/${id}.json`, record);
-      works.push(record);
+      return record;
     }
+    // 只并行上传同一次模型响应的静态图（最多 10 张）。GIF 单张可能很大，仍逐张处理。
+    const pending = new Map(), limit = payload.output_format === 'gif' ? 1 : outputs.length;
+    let next = 0, failure;
+    while (next < outputs.length || pending.size) {
+      while (next < outputs.length && pending.size < limit) {
+        const index = next++;
+        pending.set(index, upload(outputs[index], index).then(record => ({ index, record }), error => ({ index, error })));
+      }
+      // 哪张先传完就先登记哪张。单张出错不取消其余上传，作品记录仍逐条写入。
+      const { index, record, error } = await Promise.race(pending.values());
+      pending.delete(index);
+      if (error) { failure ??= { error, stage: error.code === 'invalid_output' ? 'decode' : 'upload' }; continue; }
+      try {
+        await putJSON(env.BUCKET, `works/${owner}/${record.id}.json`, record);
+        works.push(record);
+      } catch (error) { failure ??= { error, stage: 'save_work' }; }
+    }
+    works.sort((a, b) => a.batchIndex - b.batchIndex);
+    if (failure) { stage = failure.stage; throw failure.error; }
     const result = { works, usage: data.usage || null, model: input.model };
     stage = 'complete_task';
     await writeTask(env.BUCKET, owner, { ...task, state: 'done', result, completed: Date.now() });
     return result;
   } catch (error) {
     const saving = task.state === 'saving';
-    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, elapsedMs: Date.now() - startedAt, ...safeErrorDetails(error) });
+    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, requested: input.count, saved: works.length, elapsedMs: Date.now() - startedAt, ...safeErrorDetails(error) });
     await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || (saving ? 'image_save_failed' : 'internal_error'), message: error instanceof ApiError ? error.message : saving ? '模型已返回结果，但图片保存失败。请先检查我的作品，避免重复生成。' : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
   } finally { await release().catch(() => {}); }
@@ -340,7 +355,14 @@ export async function handleApi(request, env) {
     }
     if (url.pathname === '/api/prompt-optimizer' && request.method === 'POST') return json(await optimizePrompt(env, owner, await bodyJSON(request), request.signal));
     if (url.pathname === '/api/prompt-factory' && request.method === 'GET') return json(await factoryOverview(env, owner));
-    if (url.pathname === '/api/prompt-factory' && request.method === 'POST') { const result = await submitAnalysis(env, owner, await bodyJSON(request)); return json({ task: result.task }, result.reused ? 200 : 202); }
+    if (url.pathname === '/api/prompt-factory' && request.method === 'POST') {
+      const timing = {};
+      const result = await submitAnalysis(env, owner, await bodyJSON(request), timing);
+      if (result.upload) return json(result);
+      const response = json({ task: result.task }, result.reused ? 200 : 202);
+      if (!result.reused) response.headers.set('Server-Timing', Object.entries(timing).map(([name, ms]) => `${name};dur=${ms}`).join(', '));
+      return response;
+    }
     const factoryAsset = /^\/api\/prompt-factory\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (factoryAsset && request.method === 'GET') return await analysisAsset(env, owner, factoryAsset[1]);
     const factoryCancel = /^\/api\/prompt-factory\/([a-zA-Z0-9_-]{12,80})\/cancel$/.exec(url.pathname);
@@ -354,7 +376,8 @@ export async function handleApi(request, env) {
     }
     if (url.pathname === '/api/config' && request.method === 'GET') {
       const models = await availableModels(env, url.searchParams.get('refresh') === '1');
-      return json({ enabled: true, role: session.role, user: publicAccount(session.user), models, defaultModel: models.find(m => m.id === 'gpt-image-2.5-flare')?.id || models[0]?.id, qualityNames: QUALITY_NAMES });
+      const defaultModel = models.find(m => m.id === DEFAULT_IMAGE_MODEL) || models.find(m => m.id === 'gpt-image-2.6-flare') || models[0];
+      return json({ enabled: true, role: session.role, user: publicAccount(session.user), models, defaultModel: defaultModel?.id, qualityNames: QUALITY_NAMES });
     }
     if (url.pathname === '/api/tasks' && request.method === 'GET') return json(await analysisTasks(env, owner));
     if (url.pathname === '/api/tasks' && request.method === 'POST') return await generate(request, env, owner, true);

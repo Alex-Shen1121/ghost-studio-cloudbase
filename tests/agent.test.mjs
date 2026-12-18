@@ -7,7 +7,7 @@ import { reserveTask } from '../server/tasks.mjs';
 import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
 import { createAgentAdmin } from '../public/optimizer-admin.mjs';
 import { createTaskCenter } from '../public/tasks.mjs';
-import { estimateShots, missingSummaries, recommendationLimit, shotStatus } from '../public/agent-options.mjs';
+import { defaultImageOptions, estimateShots, missingSummaries, recommendationLimit, shotStatus } from '../public/agent-options.mjs';
 import { analysisCost, analysisEfforts } from '../public/factory-options.mjs';
 import { optimizerLimits } from '../public/optimizer-options.mjs';
 import { canvasNodes, positionShots, positionVersions } from '../public/agent-canvas.mjs';
@@ -67,6 +67,13 @@ async function setup(t) {
   };
   return { queue, calls, mock, env, admin, member, api, request, create, command, work, read, send };
 }
+
+test('新 Agent 项目优先选择 Sunburst，目录中没有时继续使用可用模型',()=>{
+  const sunburst='gpt-image-2.6-sunburst';
+  const models=[imageModel,sunburst].map(modelCapabilities);
+  assert.equal(defaultImageOptions(models,imageModel).imageModel,sunburst);
+  assert.equal(defaultImageOptions(models.slice(0,1),sunburst).imageModel,imageModel);
+});
 
 test('后台只允许管理员从密钥目录保存 Agent 配置，任务用提交时的配置', async t => {
   const { api, admin, member, create, command, calls, work, read, queue } = await setup(t);
@@ -695,6 +702,49 @@ test('历史连线一次去重读取原图，按编号回填，不重复总结�
   await command(p, 'summary', { confirm: true }, 400);
   assert.equal((await api('budget')).imageCount, 3);
   assert.equal(queue.length, 0);
+});
+
+for(const failThird of [false,true])test('Sunburst 十张海报同时上传，按生成顺序选图，'+(failThird?'第三张超时仍保留后七张':'乱序完成不漏图'),async t=>{
+  const {mock,env,work,create,send,command,read,calls,api,queue}=await setup(t);
+  const model='gpt-image-2.6-sunburst';
+  mock.models.push(model);
+  mock.plan={...plan,shots:[{name:'主图',ratio:'3:1',prompt:'保留文字和背景'}]};
+  const output={model,quality:'max',size:'3840x1280',ratio:'3:1',complexity:'high'};
+  const poster=Buffer.alloc(892445);poster[0]=255;poster[1]=216;
+  mock.image=body=>Response.json({data:Array.from({length:body.n},(_,i)=>{poster[2]=i;return {b64_json:poster.toString('base64')};}),usage});
+  mock.recommend={items:[{number:1,note:'构图清楚'}]};
+  const project=await send(await create({imageModel:model}));
+  const upload=env.BUCKET.put.bind(env.BUCKET),finished=[];
+  let peak=0,uploading=0;
+  t.mock.method(env.BUCKET,'put',async(key,bytes,options)=>{
+    if(!key.startsWith('images/'))return upload(key,bytes,options);
+    const index=bytes[2];
+    peak=Math.max(peak,++uploading);
+    if(index===0)await new Promise(resolve=>setImmediate(resolve));
+    else await Promise.resolve();
+    uploading--;finished.push(index);
+    if(failThird&&index===2)throw Object.assign(new Error('模拟第三张保存超时'),{code:'image_save_timeout'});
+    return upload(key,bytes,options);
+  });
+  t.mock.method(console,'error',()=>{});
+  const run=await command(project,'generate',{scope:'main',counts:[10],outputs:[output],confirm:true});
+  assert.equal(run.run.jobs[0].count,10);
+  await work();
+  const saved=await read(project),batch=saved.shots[0].candidates;
+  assert.equal(peak,10);
+  assert.equal(finished.length,10);
+  assert.notEqual(finished[0],0);
+  assert.equal(batch.requested,10);
+  assert.equal(batch.returned,10);
+  const recorded=(await api('works')).works;
+  assert.deepEqual(recorded.map(w=>w.batchIndex),[0,1,2,3,4,5,6,7,8,9].filter(i=>!failThird||i!==2));
+  assert.deepEqual(batch.items.map(item=>item.id),recorded.map(w=>w.id));
+  assert.equal(queue.length,1);
+  await work();
+  assert.equal((await read(project)).shots[0].candidates.recommendations.length,1);
+  const generated=calls.filter(c=>c.url.includes('/images/'));
+  assert.equal(generated.length,1);assert.equal(generated[0].body.n,10);
+  assert.equal((await api('budget')).imageCount,10);
 });
 
 test('部分图片保存失败和超时恢复均保留整批已保存候选，不自动追加生图或重复用量', async t => {

@@ -107,7 +107,10 @@ function prepareAccountDraft(){
   draftOwner=apiSettings.user?.id||null;pendingDraft=null;draftNotice='';missingReferences=0;
   let saved;try{saved=JSON.parse(localStorage.getItem(STORAGE+':'+draftOwner));}catch{}
   state.defaultQuality=saved?.defaultQuality||'快速';quality=state.defaultQuality;
-  setModel(apiSettings.models.some(m=>m.id===saved?.selectedModel)?saved.selectedModel:apiSettings.defaultModel||apiSettings.models[0]?.id);
+  // 旧版首次打开也会保存当时的默认型号。跟随默认值更新，用户另选的型号仍按账户保留。
+  const previousDefault=saved?.defaultModel||'gpt-image-2.5-flare';
+  const preferred=saved?.selectedModel!==previousDefault&&apiSettings.models.some(m=>m.id===saved?.selectedModel);
+  setModel(preferred?saved.selectedModel:apiSettings.defaultModel||apiSettings.models[0]?.id);
   pendingDraft=draftStorage.read(draftOwner);draftBaseline=JSON.stringify(draftValues());
 }
 
@@ -122,7 +125,7 @@ const inviteAdmin=createInviteAdmin({request:apiRequest,esc,icon,toast,openDialo
 const community=createCommunity({request:apiRequest,esc,icon,toast,openDialog,closeDialog,rerender:(reason)=>{if(reason==='budget'&&route==='agent')return;if(apiSettings.authenticated&&!busy){if(reason==='budget'&&['create','edit'].includes(route))updateSizeSummary();else render();}},getUser:()=>apiSettings.user,getModels:()=>apiSettings.models,getWorks:()=>state.works,onAccount:session=>{invalidateHandoff();pendingHandoff=null;authEpoch++;apiSettings={...apiSettings,...session};render();},onReuse:reuseDescription});
 const factory=createPromptFactory({request:apiRequest,esc,icon,toast,rerender:()=>{if(apiSettings.authenticated&&route==='factory')renderFactory();},prepareImage:prepareFactoryImage,sourceData:async source=>(await editInput(source,null,3.6*1024*1024)).image,getModels:()=>apiSettings.models,getSelectedModel:()=>selectedModel,getTasks:()=>taskCenter.snapshot(),onTask:task=>{taskCenter.add(task);taskCenter.refresh();},onHandoff:useFactoryPrompt});
 const optimizer=createPromptOptimizer({request:apiRequest,esc,icon,toast,openDialog,closeDialog,getPrompt:()=>prompt,getVersion:()=>promptRevision,getContext:()=>({mode:route==='edit'?'edit':'generate',outputFormat}),setPrompt,onChange:syncPrompt});
-function persist(){if(!apiSettings.user?.id)return;try{localStorage.setItem(STORAGE+':'+apiSettings.user.id,JSON.stringify({defaultQuality:state.defaultQuality,selectedModel}));}catch{}}
+function persist(){if(!apiSettings.user?.id)return;try{localStorage.setItem(STORAGE+':'+apiSettings.user.id,JSON.stringify({defaultQuality:state.defaultQuality,defaultModel:apiSettings.defaultModel,selectedModel}));}catch{}}
 function current(){return state.works.find(w=>w.id===selectedId)||samples.find(w=>w.id===selectedId)||state.works[0]||samples[0];}
 function brand(){return '<a class="brand" href="#create" aria-label="Ghost Studio 创作工作台"><img src="assets/mark.svg" alt=""><strong>Ghost Studio</strong></a>';}
 const navigation=[['create','create','工作台'],['factory','edit','提示词工厂'],['library','grid','我的作品'],['square','image','分享广场'],['changelog','clock','更新日志'],['templates','layers','灵感模板'],['budget','clock','图片额度']];
@@ -257,8 +260,13 @@ function updatePreviewStatus(){
   const generating=!previewSource&&(busy||activeTask(task||{})),overlay=stage.querySelector('.loading-overlay');
   const empty=stage.querySelector('.preview-empty');if(empty)empty.hidden=generating;
   stage.setAttribute('aria-busy',String(generating));
-  if(generating&&!overlay)stage.insertAdjacentHTML('beforeend','<div class="loading-overlay" role="status"><div class="spinner" aria-hidden="true"></div><strong>正在生成中，请稍候</strong><p>完成后会自动保存，可继续编写下一组提示词。</p></div>');
-  else if(!generating)overlay?.remove();
+  if(generating){
+    if(!overlay)stage.insertAdjacentHTML('beforeend','<div class="loading-overlay" role="status"><div class="spinner" aria-hidden="true"></div><strong></strong><p></p></div>');
+    const status=overlay||stage.querySelector('.loading-overlay'),progress=busy&&latestSubmission?.progress;
+    const seconds=progress?Math.floor((Date.now()-latestSubmission.start)/1000):0;
+    status.querySelector('strong').textContent=progress||'正在生成中，请稍候';
+    status.querySelector('p').textContent=progress?(seconds?'已用 '+seconds+' 秒，请保持页面打开。':'提交完成前请保持页面打开。'):'完成后会自动保存，可继续编写下一组提示词。';
+  }else overlay?.remove();
   const error=document.getElementById('preview-error'),message=!busy&&task?.state==='failed'?`生成失败：${task.error||'请在任务中心查看原因。'}`:'';
   if(error){if(error.textContent!==message)error.textContent=message;error.hidden=!message;}
 }
@@ -517,14 +525,9 @@ async function refreshModels(){
 }
 function blobDataURL(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片无法读取。'));reader.readAsDataURL(blob);});}
 function loadImage(url){return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(new Error('原图加载失败，请重新选择图片。'));img.src=url;});}
-async function prepareAgentImage(file) {
-  const limit = 512 * 1024;
-  const data = await blobDataURL(file);
-  const original = await loadImage(data);
-  if (file.size <= limit) return data;
-  // 在浏览器端控制单张传输大小。优先保留海报上的小字和透明背景，先调编码质量再缩放。
-  const edge = Math.max(original.naturalWidth, original.naturalHeight);
-  let scale = data.length < MAX_REFERENCE_PAYLOAD ? 1 : Math.min(1, 2048 / edge);
+const REFERENCE_TARGET_BYTES = 512 * 1024;
+async function encodeReference(original, limit, scale, fallback) {
+  // 保留透明背景，先调编码质量，仍超出请求容量时再等比缩小。
   const canvas = document.createElement('canvas');
   for (let attempt = 0; attempt < 8; attempt++) {
     canvas.width = Math.max(1, Math.round(original.naturalWidth * scale));
@@ -533,40 +536,58 @@ async function prepareAgentImage(file) {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(original, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', attempt ? 0.88 : 0.94));
+    if (fallback && (!blob || blob.size >= fallback.blob.size)) return fallback;
     if (!blob) throw new Error('图片压缩失败，请换一张较小的图片。');
-    if (blob.size <= limit) return blobDataURL(blob);
+    if (blob.size <= limit) return {blob,width:canvas.width,height:canvas.height};
     // 不支持 WebP 编码的浏览器会返回 PNG，调节质量无效，直接按体积缩放。
     if (attempt || blob.type !== 'image/webp') scale *= Math.min(0.9, Math.sqrt(limit / blob.size) * 0.95);
   }
   throw new Error('参考图仍然过大，请换一张较小的图片。');
 }
+async function prepareAgentImage(file) {
+  const data = await blobDataURL(file);
+  const original = await loadImage(data);
+  if (file.size <= REFERENCE_TARGET_BYTES) return data;
+  const scale = data.length < MAX_REFERENCE_PAYLOAD ? 1 : Math.min(1, 2048 / Math.max(original.naturalWidth, original.naturalHeight));
+  const {blob} = await encodeReference(original, REFERENCE_TARGET_BYTES, scale);
+  return blobDataURL(blob);
+}
+async function prepareReferenceFile(file,original,payloadLimit){
+  // 给数据 URL 前缀留出空间。普通创作与反推有足够容量时，避免只为压到 512 KiB 而损失图像细节。
+  const limit=3*Math.floor((payloadLimit-24)/4);
+  const source={blob:file,width:original.naturalWidth,height:original.naturalHeight};
+  if(file.size<=Math.min(REFERENCE_TARGET_BYTES,limit))return source;
+  const scale=file.size*4/3<MAX_REFERENCE_PAYLOAD?1:Math.min(1,2048/Math.max(source.width,source.height));
+  return encodeReference(original,limit,scale,file.size<=limit?source:null);
+}
 async function editInput(src,selection,payloadLimit=MAX_REFERENCE_PAYLOAD){
-  let data;
-  if(src.startsWith('data:'))data=src;
-  else{const response=await fetch(src,{credentials:'same-origin'});if(!response.ok)throw new Error('原图无法读取，请重新选择。');data=await blobDataURL(await response.blob());}
-  if(!/^data:image\/(png|jpeg|webp);base64,/.test(data))throw new Error('参考图需要 PNG、JPEG 或 WebP 静态图片。');
-  const original=await loadImage(data);
-  let paint=null;
-  if(selection)paint=await loadImage(selection);
-  if(!selection&&data.length<payloadLimit)return {image:data};
+  const response=await fetch(src,{credentials:'same-origin'});
+  if(!response.ok)throw new Error('原图无法读取，请重新选择。');
+  const file=await response.blob();
+  if(!['image/png','image/jpeg','image/webp'].includes(file.type))throw new Error('参考图需要 PNG、JPEG 或 WebP 静态图片。');
+  const url=src.startsWith('blob:')||src.startsWith('data:')?src:await blobDataURL(file);
+  const original=await loadImage(url);
+  if(!selection){
+    const {blob}=await prepareReferenceFile(file,original,payloadLimit);
+    return {image:blob===file&&url.startsWith('data:')?url:await blobDataURL(blob)};
+  }
+  const paint=await loadImage(selection);
   let scale=Math.min(1,2048/Math.max(original.naturalWidth,original.naturalHeight));
   for(let attempt=0;attempt<9;attempt++){
     const width=Math.max(1,Math.round(original.naturalWidth*scale)),height=Math.max(1,Math.round(original.naturalHeight*scale));
     const source=document.createElement('canvas');source.width=width;source.height=height;source.getContext('2d').drawImage(original,0,0,width,height);
-    let maskData;
-    if(paint){
-      const mask=document.createElement('canvas');mask.width=width;mask.height=height;const ctx=mask.getContext('2d');ctx.drawImage(paint,0,0,width,height);
-      const pixels=ctx.getImageData(0,0,width,height);let selected=0;
-      for(let i=0;i<pixels.data.length;i+=4){const painted=pixels.data[i+3]>0;if(painted)selected++;pixels.data[i]=255;pixels.data[i+1]=255;pixels.data[i+2]=255;pixels.data[i+3]=painted?0:255;}
-      if(!selected)throw new Error('请先涂选想修改的区域，或选择整图修改。');
-      ctx.putImageData(pixels,0,0);maskData=mask.toDataURL('image/png');
-    }
+    const mask=document.createElement('canvas');mask.width=width;mask.height=height;const ctx=mask.getContext('2d');ctx.drawImage(paint,0,0,width,height);
+    const pixels=ctx.getImageData(0,0,width,height);let selected=0;
+    for(let i=0;i<pixels.data.length;i+=4){const painted=pixels.data[i+3]>0;if(painted)selected++;pixels.data[i]=255;pixels.data[i+1]=255;pixels.data[i+2]=255;pixels.data[i+3]=painted?0:255;}
+    if(!selected)throw new Error('请先涂选想修改的区域，或选择整图修改。');
+    ctx.putImageData(pixels,0,0);
+    const maskData=mask.toDataURL('image/png');
     let image=source.toDataURL('image/png');
-    if(image.length+(maskData?.length||0)>payloadLimit){
+    if(image.length+maskData.length>payloadLimit){
       const ctx=source.getContext('2d');ctx.globalCompositeOperation='destination-over';ctx.fillStyle='#ffffff';ctx.fillRect(0,0,width,height);
       image=source.toDataURL('image/jpeg',0.9);
     }
-    if(image.length+(maskData?.length||0)<payloadLimit)return {image,...(maskData?{mask:maskData}:{})};
+    if(image.length+maskData.length<=payloadLimit)return {image,mask:maskData};
     scale*=0.75;
   }
   throw new Error('图片仍然过大，请换一张较小的图片。');
@@ -588,19 +609,31 @@ async function generate(){
   if(taskCenter.snapshot().activeCount>=3){toast('已有 3 个任务执行中，完成一个后即可继续提交。');openTasks();return;}
   const epoch=authEpoch;
   invalidateHandoff();selectedId=null;previewSource=false;drawing=false;
-  latestSubmission={id:input.requestId,selection:null,referenceRevision};
+  const submission={id:input.requestId,selection:null,referenceRevision,start:Date.now()};
+  latestSubmission=submission;
   let submitted=false;
   const errorNode=document.getElementById('prompt-error');if(errorNode)errorNode.textContent='';
   busy=true;refreshPreview();updateTaskUI();
+  const timer=sources.length?setInterval(updatePreviewStatus,1000):null;
   try{
-    if(sources.length)Object.assign(input,await prepareReferences(sources,selection,editInput));
+    if(sources.length){
+      let index=0;
+      Object.assign(input,await prepareReferences(sources,selection,(src,mask,limit)=>{
+        submission.progress=`正在准备参考图 ${++index} / ${sources.length}`;
+        updatePreviewStatus();
+        return editInput(src,mask,limit);
+      }));
+      submission.progress='正在上传参考图并提交任务';
+      updatePreviewStatus();
+    }
     if(epoch!==authEpoch)return;
     submitted=true;
-    const data=await apiRequest('tasks',{method:'POST',body:JSON.stringify(input)});
+    const data=await apiRequest('tasks',{method:'POST',body:JSON.stringify(input),signal:sources.length?AbortSignal.timeout(120_000):undefined});
     taskCenter.add(data.task);taskCenter.refresh();
     toast(`已提交 ${input.count} ${input.outputFormat==='gif'?'段 GIF':'张图片'}，可以继续创作。进度见右上角任务中心。`);
   }catch(error){if(epoch===authEpoch){
     if(submitted&&!error.code){
+      if(sources.length){submission.progress='正在核对任务是否已提交';updatePreviewStatus();}
       await taskCenter.refresh();
       if(epoch!==authEpoch)return;
       const accepted=taskCenter.snapshot().tasks.find(task=>task.id===input.requestId);
@@ -611,7 +644,7 @@ async function generate(){
     const el=document.getElementById('prompt-error');if(el)el.textContent=message;toast(message);
     if(submitted&&error.code)taskCenter.refresh();
   }}
-  finally{if(epoch===authEpoch){busy=false;updateTaskUI();}}
+  finally{clearInterval(timer);if(epoch===authEpoch){busy=false;updateTaskUI();}}
 
 }
 async function toggleFavorite(id){
@@ -639,7 +672,7 @@ function taskButtonHTML(){const snapshot=taskCenter.snapshot();return `${icon('t
 
 function taskRowsHTML(){
   const snapshot=taskCenter.snapshot();
-  return `${snapshot.error?`<p class="error-inline" role="alert">${esc(snapshot.error)}</p>`:''}${!snapshot.tasks.length?`<div class="task-empty">${icon('create')}<h3>${snapshot.loading?'正在同步任务…':'暂时没有任务'}</h3><p>提交生图或反推任务后，就可以在这里查看进度。</p></div>`:snapshot.tasks.map(task=>`<article class="task-row"><div class="task-row-heading"><span class="task-state ${activeTask(task)?'is-running':task.state==='failed'?'is-failed':'is-done'}">${activeTask(task)?'<i class="task-dot"></i>':icon(task.state==='done'?'check':'close')}${taskLabel(task)}</span><span class="small muted">${task.kind==='agent'?'Agent 创作 · '+esc(task.progress):task.kind==='analysis'?'图片反推':task.count+(task.outputFormat==='gif'?' 段 GIF':' 张图片')}</span></div><h3>${esc(task.prompt||'图片生成任务')}</h3><p class="task-model">${esc(task.model||'历史任务')}</p>${task.error?`<p class="task-error">${esc(task.error)}</p>`:''}${task.notice?`<p class="small muted">${esc(task.notice)}</p>`:''}<div class="task-row-footer"><time>${task.started?esc(new Date(task.started).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})):''}</time>${task.projectId?`<button class="text-btn" data-action="task-results" data-id="${task.id}">查看项目 ${icon('arrow')}</button>`:task.analysisId?`<button class="text-btn" data-action="task-results" data-id="${task.id}">查看提示词 ${icon('arrow')}</button>`:task.workIds.length?`<button class="text-btn" id="task-result-${task.id}" data-action="task-results" data-id="${task.id}">查看 ${task.workIds.length} 张结果 ${icon('arrow')}</button>`:task.canCancel?`<button class="text-btn" data-action="task-cancel" data-id="${task.id}">停止反推</button>`:activeTask(task)?'<span>刷新页面后仍可查看</span>':''}</div></article>`).join('')}`;
+  return `${snapshot.error?`<p class="error-inline" role="alert">${esc(snapshot.error)}</p>`:''}${!snapshot.tasks.length?`<div class="task-empty">${icon('create')}<h3>${snapshot.loading?'正在同步任务…':'暂时没有任务'}</h3><p>提交生图或反推任务后，就可以在这里查看进度。</p></div>`:snapshot.tasks.map(task=>`<article class="task-row"><div class="task-row-heading"><span class="task-state ${activeTask(task)?'is-running':task.state==='failed'?'is-failed':'is-done'}">${activeTask(task)?'<i class="task-dot"></i>':icon(task.state==='done'?'check':'close')}${taskLabel(task)}</span><span class="small muted">${task.kind==='agent'?'Agent 创作 · 步骤 '+esc(task.progress):task.kind==='analysis'?'图片反推':task.count+(task.outputFormat==='gif'?' 段 GIF':' 张图片')}</span></div><h3>${esc(task.prompt||'图片生成任务')}</h3><p class="task-model">${esc(task.model||'历史任务')}</p>${task.error?`<p class="task-error">${esc(task.error)}</p>`:''}${task.notice?`<p class="small muted">${esc(task.notice)}</p>`:''}<div class="task-row-footer"><time>${task.started?esc(new Date(task.started).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})):''}</time>${task.projectId?`<button class="text-btn" data-action="task-results" data-id="${task.id}">查看项目 ${icon('arrow')}</button>`:task.analysisId?`<button class="text-btn" data-action="task-results" data-id="${task.id}">查看提示词 ${icon('arrow')}</button>`:task.workIds.length?`<button class="text-btn" id="task-result-${task.id}" data-action="task-results" data-id="${task.id}">查看 ${task.workIds.length} 张结果 ${icon('arrow')}</button>`:task.canCancel?`<button class="text-btn" data-action="task-cancel" data-id="${task.id}">停止反推</button>`:activeTask(task)?'<span>刷新页面后仍可查看</span>':''}</div></article>`).join('')}`;
 }
 function updateTaskUI(){
   if(!apiSettings.authenticated)return;
@@ -712,9 +745,11 @@ async function prepareFactoryImage(file){
   const url=URL.createObjectURL(file);
   try{
     const img=await loadImage(url);if(img.naturalWidth>32768||img.naturalHeight>32768)throw new Error('原图尺寸过大，请缩小后上传。');
-    const prepared=await editInput(url,null,3.6*1024*1024),normalized=await loadImage(prepared.image);
-    const blob=await (await fetch(prepared.image)).blob();URL.revokeObjectURL(url);
-    return {image:URL.createObjectURL(blob),ownedURL:true,dataURL:prepared.image,width:normalized.naturalWidth,height:normalized.naturalHeight,name:file.name,mime:blob.type,fileBytes:blob.size};
+    const {blob,width,height}=await prepareReferenceFile(file,img,3.6*1024*1024);
+    const dataURL=await blobDataURL(blob);
+    const image=blob===file?url:URL.createObjectURL(blob);
+    if(blob!==file)URL.revokeObjectURL(url);
+    return {image,ownedURL:true,dataURL,width,height,name:file.name,mime:blob.type,fileBytes:blob.size};
   }catch(error){URL.revokeObjectURL(url);throw error;}
 }
 function useFactoryPrompt(value){

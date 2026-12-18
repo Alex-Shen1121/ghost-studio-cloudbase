@@ -1,5 +1,6 @@
 import { supportsGif } from './media-options.mjs';
 
+export const DEFAULT_IMAGE_MODEL = 'gpt-image-2.6-sunburst';
 export const MAX_IMAGE_COUNT = 10;
 export function countError(count) { return Number.isInteger(count) && count >= 1 && count <= MAX_IMAGE_COUNT ? '' : `每次可以生成 1–${MAX_IMAGE_COUNT} 张图片，请填写整数。`; }
 

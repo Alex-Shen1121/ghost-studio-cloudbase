@@ -1,5 +1,5 @@
 import { outputEstimate } from './pricing.mjs';
-import { ratioOf } from './image-options.mjs';
+import { DEFAULT_IMAGE_MODEL, ratioOf } from './image-options.mjs';
 
 export const AGENT_DEFAULTS = { model: 'gpt-6.2-sol', effort: 'medium' };
 export const REFERENCE_ROLES = ['主体', '场景', '色彩', '构图', '风格'];
@@ -24,7 +24,7 @@ export const needsReview = shot => {
   return version && !version.review && !version.accepted;
 };
 export function defaultImageOptions(models, preferred) {
-  const model = models.find(row => row.id === 'gpt-image-2.6-flare') || models.find(row => row.id === preferred) || models[0];
+  const model = models.find(row => row.id === DEFAULT_IMAGE_MODEL) || models.find(row => row.id === preferred) || models[0];
   return { imageModel: model?.id || '', quality: model?.qualities.includes('high') ? 'high' : model?.qualities[0], autoReview: false };
 }
 export function outputDefaults(shot, settings, version) {

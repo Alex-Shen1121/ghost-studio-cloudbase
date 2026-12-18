@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { MAX_PROMPT_LENGTH, MAX_ANALYSIS_SECTION_LENGTH, analysisPrompt } from '../public/prompt-format.mjs';
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
@@ -83,25 +84,47 @@ export function decodeReference(image){
   return {bytes,mime:'image/'+match[1]};
 }
 function validateInput(input){
-  if(!ID.test(input.requestId||''))throw new ApiError(400,'invalid_request_id','请求标识不正确。');
-  const {bytes,mime}=decodeReference(input.image);
+  if(typeof input.requestId!=='string'||!ID.test(input.requestId))throw new ApiError(400,'invalid_request_id','请求标识不正确。');
   if(![input.width,input.height].every(value=>Number.isInteger(value)&&value>=1&&value<=32768))throw new ApiError(400,'invalid_dimensions','图片尺寸不正确。');
   for(const [key,max] of [['goal',500],['constraints',800]])if(input[key]!==undefined&&(typeof input[key]!=='string'||input[key].length>max))throw new ApiError(400,'invalid_analysis_notes','补充要求过长，请精简后再试。');
-  return {bytes,mime,width:input.width,height:input.height,name:typeof input.name==='string'?input.name.slice(0,160):'上传的原图',fileBytes:bytes.length};
+  if(input.checksum!==undefined&&(typeof input.checksum!=='string'||!/^[a-f0-9]{64}$/.test(input.checksum)||input.image!==undefined))throw new ApiError(400,'invalid_image','原图校验信息无效。');
 }
-export async function submitAnalysis(env,owner,input){
-  const source=validateInput(input),previous=await readTask(env.BUCKET,owner,input.requestId);
+export async function submitAnalysis(env,owner,input,timing={}){
+  validateInput(input);
+  const direct=input.checksum!==undefined;
+  let bytes,mime;
+  if(!direct)({bytes,mime}=decodeReference(input.image));
+  const previous=await readTask(env.BUCKET,owner,input.requestId);
   if(previous){if(previous.kind!=='analysis')throw new ApiError(409,'duplicate_request','这个请求标识已被其他任务使用。');return {task:publicTask(previous),reused:true};}
   if(typeof env.waitUntil!=='function')throw new ApiError(503,'tasks_unavailable','后台任务服务尚未就绪。');
   const config=await factoryConfig(env);if(!analysisEfforts(config.model).includes(config.effort))throw new ApiError(503,'invalid_factory_config','反推配置不可用，请联系管理员。');
   // 先同步原有任务，避免锁到期但模型仍在执行时创建第二次付费请求。
   const listing=await analysisTasks(env,owner);
   if(listing.tasks.some(task=>task.kind==='analysis'&&isActiveTask(task)))throw new ApiError(429,'analysis_busy','已有一个图片反推正在执行，请完成或取消后再提交。');
+  const key=`analysis-images/${owner}/${input.requestId}`;
+  // 只有通过首次验图的字节才能启动反推。校验值绑定账户和任务，图片路径不由浏览器提供。
+  const checksum=(mime,bytes)=>createHmac('sha256',env.SESSION_SECRET)
+    .update(JSON.stringify(['analysis-image',owner,input.requestId,mime])).update(bytes).digest('hex');
+  if(direct){
+    const start=Date.now(),file=await env.BUCKET.get(key);
+    if(!file)throw new ApiError(404,'reference_not_received','存储端未收到直传图片。');
+    mime=file.httpMetadata.contentType;
+    bytes=Buffer.from(await new Response(file.body).arrayBuffer());
+    if(checksum(mime,bytes)!==input.checksum)throw new ApiError(400,'invalid_image','原图校验失败，请重新选择图片。');
+    timing.oss_verify=Date.now()-start;
+    input={...input,image:`data:${mime};base64,${bytes.toString('base64')}`};
+  }else if(input.preferDirect===true&&env.BUCKET.signReferenceUpload&&bytes.length>=64*1024){
+    const upload=await env.BUCKET.signReferenceUpload(key,mime,bytes.length);
+    return {upload,checksum:checksum(mime,bytes)};
+  }
+  const metadata={mime,width:input.width,height:input.height,name:typeof input.name==='string'?input.name.slice(0,160):'上传的原图',fileBytes:bytes.length};
   const release=await reserveTask(env.BUCKET,owner,input.requestId,{kind:'analysis',lifetime:ANALYSIS_LIFETIME}),started=Date.now();
-  const {bytes,...metadata}=source;
   const task={id:input.requestId,kind:'analysis',analysisMode:'background',leaseToken:release.token,state:'queued',started,expires:started+TASK_LIFETIME,model:config.model,effort:config.effort,count:0,notes:{goal:input.goal?.trim()||'',constraints:input.constraints?.trim()||''},prompt:input.goal?.trim()||'从原图反推提示词',source:metadata};
   try{
-    await env.BUCKET.put(`analysis-images/${owner}/${task.id}`,bytes,{httpMetadata:{contentType:source.mime}});
+    if(!direct){
+      await env.BUCKET.put(key,bytes,{httpMetadata:{contentType:mime}});
+      timing.oss_write=Date.now()-started;
+    }
     if(!await writeTask(env.BUCKET,owner,task,{onlyIf:{etagDoesNotMatch:'*'},requireFeed:true}))throw new ApiError(409,'duplicate_request','这个分析任务已提交。');
   }catch(error){
     if(error.code!=='duplicate_request')await writeTask(env.BUCKET,owner,{...task,state:'failed',completed:Date.now(),message:'分析尚未开始，未调用模型。请稍后重试。'}).catch(()=>{});

@@ -3,7 +3,7 @@ import { agentBusy, currentVersion, defaultImageOptions, estimateShots, findVers
 import { mountParameters } from './agent-parameters.mjs';
 import { MAX_IMAGE_COUNT } from './image-options.mjs';
 import { downloadArchive, downloadName } from './bulk-actions.mjs';
-import { referenceFilesError } from './media-options.mjs';
+import { referenceFilesError, finishReferenceUpload } from './media-options.mjs';
 import { MAX_PROMPT_LENGTH } from './prompt-format.mjs';
 
 const views = [['A', '对话画布', '画布', 'graph'], ['B', '套图总览', '套图', 'grid'], ['C', '单图精修', '精修', 'compare']];
@@ -85,11 +85,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   const quality = code => getConfig().qualityNames?.[code] || code;
   const total = () => project.fees.chat + project.fees.image + project.fees.review + (project.fees.recommend || 0) + (project.fees.summary || 0);
   const estimate = shots => {
+    const jobs = agentBusy(project) ? project.run.jobs.filter(job => job.kind === 'image') : [];
     const costs = shots.map(shot => {
-      const output = outputDefaults(shot, project.settings);
+      const job = jobs.find(row => row.index === at(shot));
+      if (jobs.length && !job) return 0;
+      const output = job?.output || outputDefaults(shot, project.settings);
       const selectedModel = getConfig().models.find(row => row.id === output.model);
       const price = estimateShots([output], selectedModel, output.quality);
-      return price == null ? null : price * (shot.plannedCount || 1);
+      return price == null ? null : price * (job?.count || shot.plannedCount || 1);
     });
     return money(costs.every(Number.isFinite) ? costs.reduce((sum, cost) => sum + cost, 0) : null);
   };
@@ -108,13 +111,20 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       if (run.stopped) return '已停止后续任务，等待在途结果';
       if (run.action === 'message') return '正在整理创作方案…';
       const jobs = run.jobs.filter(job => ['queued', 'running'].includes(job.state));
-      if (jobs.some(job => job.kind === 'recommend')) return jobs.some(job => job.kind === 'image') ? '正在生成和推荐候选图…' : 'AI 正在比较候选图…';
-      if (run.action === 'reroll') return `正在用原提示词生成 ${run.jobs[0].count} 张候选图…`;
+      if (jobs.some(job => job.kind === 'image')) {
+        const images = run.jobs.filter(job => job.kind === 'image');
+        const count = images.reduce((total, job) => total + (job.count || 1), 0);
+        if (images.length > 1) return `正在生成 · 本批共 ${count} 张`;
+        if (run.action === 'reroll') return `正在用原提示词生成 ${count} 张候选图…`;
+        if (count > 1) return `正在生成 ${count} 张候选图…`;
+        return run.action === 'edit' ? '正在生成新版本…' : '正在生成 1 张图片…';
+      }
+      if (jobs.some(job => job.kind === 'recommend')) return 'AI 正在比较候选图…';
       if (jobs.some(job => job.kind === 'summary')) return 'AI 正在总结画面变化…';
-      if (run.action === 'edit') return '正在生成新版本…';
-      const drawing = jobs.some(job => job.kind === 'image');
-      return (drawing ? '正在生成' : '正在质检') + ' · ' + project.activity.progress;
+      return '正在质检…';
     }
+    const partial = project.shots.find(shot => shot.candidates && shot.candidates.items.length < shot.candidates.requested)?.candidates;
+    if (partial) return `已保存 ${partial.items.length} / ${partial.requested} 张候选图`;
     if (awaiting() >= 0) return project.shots.filter(shot => shot.candidates).length + ' 组候选待选择';
     if (run?.stopped) return '已停止后续任务';
     if (project.activity?.state === 'failed') return '部分任务未完成';
@@ -251,31 +261,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       report();
       let saved = await post({ image, preferDirect: true });
       if (saved?.upload && token === epoch) {
-        const { upload, checksum } = saved;
         phase = '正在直传参考图';
         report();
-        const body = new FormData();
-        for (const [name, value] of Object.entries(upload.fields)) body.append(name, value);
         file = await (await fetch(image)).blob();
-        body.append('file', file, 'reference');
-        // 跨站表单不读取 OSS 响应。无论上传是否断线，都由站内核对已保存的内容。
-        try {
-          await fetch(upload.url, { method: 'POST', body, mode: 'no-cors', credentials: 'omit',
-            referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(30_000) });
-          phase = '正在校验参考图';
-        } catch {
-          phase = '直传连接中断，正在核对参考图';
-        }
+        saved = await finishReferenceUpload(saved, {
+          file, image, post, isCurrent: () => token === epoch,
+          report: value => { phase = value; report(); },
+        });
         if (token !== epoch) return;
-        report();
-        try {
-          saved = await post({ checksum });
-        } catch (error) {
-          if (error.code !== 'reference_not_received' || token !== epoch) throw error;
-          phase = '直传未到达，正在经服务器上传';
-          report();
-          saved = await post({ image });
-        }
       }
       return confirmed(saved);
     } catch (error) {
@@ -433,7 +426,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       const job = project.run?.jobs.find(item => item.kind === 'image' && item.index === at(shot));
       const running = ['queued', 'running', 'blocked'].includes(job?.state);
       return `<span class="placeholder ${running ? 'active' : shot.error ? 'failed' : ''}">${ic(running ? 'spinner' : shot.error ? 'warn' : 'image', 22)}
-        <span>${running ? ({ blocked: '等待主图', queued: '排队中', running: '生成中' })[job.state] : shot.error ? '未完成' : '待生成'}</span></span>`;
+        <span>${running ? ({ blocked: '等待主图', queued: '排队中', running: '生成中' })[job.state] + (job.count > 1 ? ` · ${job.count} 张候选图` : '') : shot.error ? '未完成' : '待生成'}</span></span>`;
     }
     return `<span class="photo" style="--ar:${imageRatio(shot, version).replace(':', '/')}"><img draggable="false" src="${workUrl(version.id)}" alt="${esc(shot.name)}"></span>`;
   }
@@ -636,7 +629,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const stage = mosaic ? `<div class="grid-scroll scroll"><div class="gallery compactgrid count${nodes.length}">${items}</div></div>` :
       `<div class="space dots"><div class="world"><svg width="100%" height="100%" class="wires" aria-hidden="true"></svg>${items}${notes}</div></div>`;
     return `<div class="workspace A ${full ? 'focus' : ''}">${talk()}<section class="canvas"><div class="paneltop canvashead ${nodes.length > 3 || mosaic ? 'many' : ''}">
-      <h2>${preview ? '创作预览' : `创作画布<span class="counttext">${project.shots.length} 张${count > project.shots.length ? ' · ' + count + ' 个版本' : ''}</span>`}</h2>
+      <h2>${preview ? '创作预览' : `创作画布<span class="counttext">${project.shots.length} 个节点${count > project.shots.length ? ' · ' + count + ' 个版本' : ''}</span>`}</h2>
       <div class="grow"></div>${preview ? btn('settings', '生成设置', 'adjust', 'quiet') : tools}</div>
       ${preview ? planStage() : stage + rail() + footer()}</section></div>`;
   }
@@ -907,7 +900,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         <p class="tiny">${running ? '推荐完成后会自动显示理由，不改变你的勾选。' : recommendations.length ? '推荐只作参考，最终由你选择。' : limit ? `可请 ${esc(modelName(config.model))} 推荐至多 ${limit} 张，按对话模型实际用量计费。` : '至少有 3 张候选图时可使用 AI 推荐。'}</p></div>
         ${running ? ic('spinner', 18, 'rose') : recommendations.length ? btn('usePicks', '勾选推荐', 'ai', 'small', attr(i)) : limit ? btn('recommend', failed ? '重新推荐' : 'AI 推荐', 'ai', 'small rose', `${attr(i)} ${disabled()}`) : ''}</div>
       ${failed ? `<p class="bad">${esc(job.error)} 可手动选图，再次推荐会重新计费。</p>` : ''}
-      ${items.length < batch.requested ? `<p class="amber">请求 ${batch.requested} 张，已保存 ${items.length} 张。没有自动补做，请核对用量。</p>` : ''}
+      ${items.length < batch.requested ? `<p class="amber">请求 ${batch.requested} 张，${batch.returned ? '模型返回 ' + batch.returned + ' 张，' : ''}已保存 ${items.length} 张。没有自动补做，请核对用量。</p>` : ''}
       <div class="pick-grid" style="--count:${Math.min(5, items.length)}">${items.map((item, j) => {
         const match = recommendations.find(rec => rec.id === item.id);
         return `<div class="pick-card"><button class="pick-image" data-act="togglePick" ${attr(i)} data-v="${item.id}" aria-label="候选图 ${j + 1}" aria-pressed="false">

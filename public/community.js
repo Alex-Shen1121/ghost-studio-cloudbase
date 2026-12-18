@@ -1,7 +1,7 @@
 import { imageFailureHTML } from './image-feedback.mjs';
 import { animationSummary } from './media-options.mjs';
 import { outputEstimate, formatBytes, PRICING_DATE, PRICING_SOURCE } from './pricing.mjs';
-import { sizePresets } from './image-options.mjs';
+import { DEFAULT_IMAGE_MODEL, sizePresets } from './image-options.mjs';
 
 export function createCommunity({ request, esc, icon, toast, openDialog, closeDialog, rerender, getUser, getModels, getWorks, onAccount, onReuse }) {
   let state = { posts: [], cursor: null, loaded: false, loading: false, error: '', budget: null, budgetLoading: false, model: '', ratio: '3:2', complexity: 'high' };
@@ -49,7 +49,7 @@ export function createCommunity({ request, esc, icon, toast, openDialog, closeDi
   }
   function budgetHTML() {
     const b = state.budget, models = getModels();
-    const model = models.find(m => m.id === state.model) || models.find(m => m.id === 'gpt-image-2.6-flare') || models[0];
+    const model = models.find(m => m.id === state.model) || models.find(m => m.id === DEFAULT_IMAGE_MODEL) || models[0];
     if (model) { state.model = model.id; if (!model.ratios.includes(state.ratio)) state.ratio = model.ratios[0]; }
     const qualities = model?.qualities || [], labels = { low: '快速', medium: '标准', high: '精细', xhigh: '极精细', max: '最高' };
     const presets = model ? sizePresets(model, state.ratio) : [];

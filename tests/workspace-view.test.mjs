@@ -55,6 +55,22 @@ function editPixels(w,axis,value){const field=w.document.querySelector(`[data-di
 function dimensionsShown(w){return [w.document.querySelector('#width-main').valueAsNumber,w.document.querySelector('#height-main').valueAsNumber];}
 function stepPixels(w,axis,direction){const field=w.document.querySelector(`[data-dimension=${axis}]`);if(direction>0)field.stepUp();else field.stepDown();editPixels(w,axis,field.valueAsNumber);}
 
+test('普通创作旧默认自动切换到 Sunburst，保留另选的型号，新建时恢复默认',async t=>{
+  const sunburst='gpt-image-2.6-sunburst',old='gpt-image-2.5-flare';
+  const key='yingjian-live-v1:'+user.id;
+  const handler=path=>path==='/api/config'?Response.json({enabled:true,models:[...models,old,sunburst].map(m=>typeof m==='string'?options.modelCapabilities(m):m),defaultModel:sunburst}):null;
+  const first=setup(t,{handler,storage:{[key]:JSON.stringify({selectedModel:old})}});
+  await until(()=>first.w.document.querySelector('.workspace'));
+  assert.equal(first.app.getState().selectedModel,sunburst);
+  const field=first.w.document.querySelector('#image-model');
+  field.value=old;field.dispatchEvent(new first.w.Event('change',{bubbles:true}));
+  const again=setup(t,{handler,storage:{[key]:first.w.localStorage.getItem(key)}});
+  await until(()=>again.w.document.querySelector('.workspace'));
+  assert.equal(again.app.getState().selectedModel,old);
+  again.w.document.querySelector('[data-action=new]').click();
+  assert.equal(again.app.getState().selectedModel,sunburst);
+});
+
 test('首张参考图自动填写原始尺寸，锁定后宽高联动，解除锁定可独立修改',async t=>{
   const {w,calls}=setup(t,{imageSizes:{'原图.png':{width:1600,height:1200}}});
   await until(()=>w.document.querySelector('.workspace'));await uploadReference(w,'原图.png');
@@ -287,6 +303,31 @@ test('参考图准备失败显示真实原因且不提交，后续成功提交�
   app.getState().references.length=0;await app.generate();
   assert.equal(w.document.querySelector('#prompt-error').textContent,'');
   assert.equal(calls.filter(row=>row.init.method==='POST').length,1);
+});
+
+test('普通创作区分参考图准备、上传和后台生成，慢网只提交一次',async t=>{
+  const rows=[];
+  let prepared,accepted;
+  const {w,app,calls}=setup(t,{handler:async(path,init)=>{
+    if(path==='/api/tasks'&&init.method==='POST'){
+      const input=JSON.parse(init.body),task={id:input.requestId,state:'running',started:Date.now(),workIds:[]};
+      assert.equal(input.images.length,2);
+      return new Promise(resolve=>accepted=()=>{rows.push(task);resolve(Response.json({task}));});
+    }
+    if(path==='/api/tasks')return Response.json({tasks:rows});
+  }});
+  await until(()=>w.document.querySelector('.workspace'));await app.taskCenter.refresh();
+  app.getState().references.push({url:'blob:图1'},{url:'blob:图2'});
+  w.editInput=async src=>src==='blob:图1'?{image:'主图'}:new Promise(resolve=>prepared=()=>resolve({image:'参考图'}));
+  const pending=app.generate(),label=()=>w.document.querySelector('.loading-overlay strong')?.textContent;
+  await until(()=>prepared);
+  assert.match(label(),/正在准备参考图 2 \/ 2/);
+  prepared();await until(()=>accepted);
+  assert.match(label(),/上传参考图/);
+  await app.generate();
+  assert.equal(calls.filter(call=>call.init.method==='POST').length,1);
+  accepted();await pending;
+  assert.match(label(),/正在生成/);
 });
 
 test('第一张异步生成完成后自动显示结果，刷新作品列表不覆盖正在输入的提示词',async t=>{
@@ -1164,7 +1205,7 @@ test('对话画布同时显示历史版本，选图不改变采用状态，确�
   assert.equal(find('.world').querySelectorAll('.node').length, 3);
   assert.equal(find('.wires').querySelectorAll('g').length, 2);
   assert.equal(find('.node.chosen').dataset.v, versions[2].id);
-  assert.match(find('.counttext').textContent, /1 张.*3 个版本/);
+  assert.equal(find('.counttext').textContent, '1 个节点 · 3 个版本');
   find('.node').click();
   assert.match(find('.quote').textContent, /V1/);
   assert.equal(find('.node.chosen').dataset.v, versions[0].id);
@@ -1350,10 +1391,10 @@ test('默认同词抽卡自动展示推荐，不点推荐按钮、不自动勾�
   assert.deepEqual(posts.map(item => item.action), ['reroll']);
 });
 
-async function parameterStudio(t, shots) {
+async function parameterStudio(t, shots, extra={}) {
   const id = 'agent-parameter-project', posts = [];
   const project = { id, title: '海报', shots, messages: [{ role: 'user', text: '测试' }], planVersion: 1,
-    revision: 'initial', refs: [], settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+    revision: 'initial', refs: [], settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 }, ...extra };
   const { w } = setup(t, { handler: (path, init) => {
     if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
     if (path !== '/api/agent/' + id) return;
@@ -1374,6 +1415,32 @@ async function parameterStudio(t, shots) {
   };
   return { find, control, change, posts };
 }
+
+test('一组十张候选在生成时按确认数量和画质计预估，不把两个步骤显示成两张图片',async t=>{
+  const shot={name:'海报',prompt:'保留标题',ratio:'3:1',versions:[]};
+  const output={model:models[0].id,quality:'max',size:'3840x1280',ratio:'3:1'};
+  const {find}=await parameterStudio(t,[shot],{
+    activity:{state:'running',progress:'0/2'},
+    run:{action:'generate',config:{model:'gpt-6.2-sol'},jobs:[
+      {kind:'image',index:0,state:'running',count:10,output},
+      {kind:'recommend',index:0,state:'blocked'},
+    ]},
+  });
+  for(const selector of ['.activity','.planline','.placeholder']){
+    assert.match(find(selector).textContent,/10 张候选图/);
+    assert.doesNotMatch(find(selector).textContent,/0\/2/);
+  }
+  assert.equal(find('.counttext').textContent,'1 个节点');
+  assert.equal(find('.cost-line strong').textContent,'$'+(pricing.outputEstimate(output.model,output.size,output.quality).usd*10).toFixed(2));
+});
+
+test('部分候选保存失败时区分请求张数、模型返回和已保存张数',async t=>{
+  const candidates={id:'partial-batch',requested:10,returned:10,items:works.slice(0,2)};
+  const {find}=await parameterStudio(t,[{name:'海报',ratio:'3:2',versions:[],candidates}]);
+  assert.match(find('.planline').textContent,/已保存 2 \/ 10 张候选图/);
+  find('.batch-node').click();
+  assert.match(find('.pick-panel .amber').textContent,/请求 10 张，模型返回 10 张，已保存 2 张。没有自动补做/);
+});
 
 test('Agent 套图确认分别设定横竖、档位和模型，预估与本次提交数量一致，主图多选时保留后续参数', async t => {
   const shots = ['4:5', '1:1', '3:2'].map((ratio, i) => ({ name: '图片' + i, prompt: '描述', ratio, versions: [] }));
@@ -1799,6 +1866,41 @@ test('Agent 大图压缩保留小图原文件，优先保留海报宽高，必�
   assert.ok(encodings[0].quality > encodings[1].quality);
   assert.ok(draws[2][0] < 2158);
   assert.ok(Math.abs(draws[2][0] / draws[2][1] - 2158 / 729) < 0.01);
+});
+
+test('普通创作与反推共用大图编码，预览维持原尺寸，小图保留字节，多图按总预算缩放',async t=>{
+  const {w}=setup(t,{imageSizes:{'海报.png':{width:2158,height:729},'小图.png':{width:42,height:30}}});
+  await until(()=>w.document.querySelector('.workspace'));
+  const large=new w.File([new Uint8Array(2627632)],'海报.png',{type:'image/png'});
+  const small=new w.File(['original'],'小图.png',{type:'image/png'});
+  const fileURLs=new Map(),revoked=[];
+  w.URL.createObjectURL=file=>{const url='blob:'+(file.name||'压缩图');fileURLs.set(url,file);return url;};
+  w.URL.revokeObjectURL=url=>{fileURLs.delete(url);revoked.push(url);};
+  w.fetch=async url=>({ok:true,blob:async()=>fileURLs.get(url)});
+  const draws=[];
+  w.HTMLCanvasElement.prototype.getContext=()=>({drawImage:(_src,_x,_y,width,height)=>draws.push([width,height])});
+  w.HTMLCanvasElement.prototype.toBlob=function(done,type,quality){
+    assert.equal(type,'image/webp');
+    done(new w.Blob([new Uint8Array(this.width===2158?430864:140000)],{type}));
+  };
+  const src=w.URL.createObjectURL(large);
+  const prepared=await w.editInput(src,null);
+  assert.equal(Buffer.from(prepared.image.split(',')[1],'base64').length,430864);
+  assert.ok(prepared.image.startsWith('data:image/webp;base64,'));
+  const poster=await w.prepareFactoryImage(large);
+  assert.equal(poster.dataURL,prepared.image);
+  assert.deepEqual([poster.width,poster.height,poster.fileBytes,poster.mime],[2158,729,430864,'image/webp']);
+  assert.deepEqual(draws,[[2158,729],[2158,729]]);
+  assert.deepEqual(revoked,[src]);
+  const original=await w.prepareFactoryImage(small);
+  assert.equal(original.image,'blob:小图.png');
+  assert.equal(original.dataURL,'data:image/png;base64,'+w.btoa('original'));
+  assert.equal((await w.editInput(original.image,null)).image,original.dataURL);
+  assert.equal(draws.length,2);
+  const perImage=Math.floor(media.MAX_REFERENCE_PAYLOAD/16);
+  assert.ok((await w.editInput(w.URL.createObjectURL(large),null,perImage)).image.length<=perImage);
+  assert.ok(draws.at(-1)[0]<2158);
+  assert.ok(Math.abs(draws.at(-1)[0]/draws.at(-1)[1]-2158/729)<0.01);
 });
 
 test('Agent 参考图直传使用私有表单，浏览器只在站内核对完成后显示缩略图', async t => {

@@ -105,6 +105,22 @@ test('较大图片分块上传，失败后使用同一上传编号续传已完�
   assert.equal(attempts, 2);
 });
 
+test('每个分块按图片保存的剩余时间调整超时，合并成功后不再触发超时',async t=>{
+  let now=10_000;
+  t.mock.method(Date,'now',()=>now);
+  const storage=createOssStorage({env,client:{
+    getBucketACL:async()=>({acl:'private'}),
+    multipartUpload:async(_,bytes,options)=>{
+      assert.equal(options.timeout,60000);
+      now+=73_000;await options.progress(0.25,{uploadId:'mock',doneParts:[{number:1}]});
+      assert.equal(options.timeout,17000);
+      now+=17000;await options.progress(1,null);
+      return {res:{headers:{etag:'saved'}}};
+    },
+  }});
+  await storage.put('images/user/large',Buffer.alloc(892445),{deadline:now+90_000,httpMetadata:{contentType:'image/jpeg'}});
+});
+
 test('分块上传确认使用内容摘要，合并响应丢失不覆盖已保存文件，失败时清理分块', async () => {
   const bytes = Buffer.alloc(900000, 5), checkpoint = { uploadId: 'upload-two', doneParts: [] };
   let saved = true, aborted = 0, attempts = 0;
@@ -177,6 +193,10 @@ test('OSS 直传表单仅允许短时写入指定的私有参考图，锁定路�
     assert.ok(policy.conditions.some(c => c[key] === value));
   }
   assert.ok(policy.conditions.some(c => c[0] === 'content-length-range' && c[1] === 430864 && c[2] === 430864));
+  const analysis = storage.signReferenceUpload('analysis-images/test-user/task-one', 'image/jpeg', 128000);
+  assert.equal(analysis.fields.key, 'ghost-studio/analysis-images/test-user/task-one');
+  assert.equal(analysis.fields['x-oss-object-acl'], 'private');
+  assert.equal(analysis.fields['x-oss-forbid-overwrite'], 'true');
   for (const key of ['agent-images/a/../b', 'images/a/b', 'agent-images/one']) {
     await assert.rejects(async () => storage.signReferenceUpload(key, 'image/png', 128));
   }

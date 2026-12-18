@@ -4,6 +4,7 @@ import { resolve, extname } from 'node:path';
 import { accountHistoryFixture } from './account-history-fixture.mjs';
 import { factoryFixture } from './factory-fixture.mjs';
 import { capabilities } from '../server/api.mjs';
+import { DEFAULT_IMAGE_MODEL } from '../public/image-options.mjs';
 
 // 本地布局检查用夹具，不连接 OpenAI，也不提供真实生成接口。
 const root=resolve(import.meta.dirname,'../public');
@@ -41,7 +42,7 @@ const server=createServer(async(req,res)=>{
     if(url.pathname==='/api/session'&&process.argv.includes('--checking'))await new Promise(resolve=>setTimeout(resolve,15000));
     if(url.pathname==='/api/tasks')return res.end(JSON.stringify({tasks:process.argv.includes('--tasks')?Array.from({length:3},(_,i)=>({id:'preview-task-000'+i,state:i===0?'saving':'running',started:Date.now()-60000*(i+1),prompt:['粉色建筑，柔和日落光线与宁静的海面。','钴蓝色花瓶，玻璃折射与两枝马蹄莲。','白色陶瓷杯，干净的商业摄影背景。'][i],model:'gpt-image-2.6-sunburst',count:i+1,outputFormat:'jpeg',workIds:[],error:null})):(process.argv.includes('--factory-running')||process.argv.includes('--factory-filled')?[{...analysis,analysis:undefined,source:undefined}]:[]),maxActive:3}));
     if(url.pathname==='/api/session')return res.end(JSON.stringify({authenticated:!process.argv.includes('--locked'),user:demoUser,role:process.argv.includes('--admin')?'admin':'member'}));
-    if(url.pathname==='/api/config')return res.end(JSON.stringify({enabled:true,role:process.argv.includes('--admin')?'admin':'member',models,defaultModel:'gpt-image-2.5-flare'}));
+    if(url.pathname==='/api/config')return res.end(JSON.stringify({enabled:true,role:process.argv.includes('--admin')?'admin':'member',models,defaultModel:DEFAULT_IMAGE_MODEL}));
     if(url.pathname==='/api/admin/invites')return res.end(JSON.stringify({revision:'preview',invites:[{id:'preview-invite-0001',code:'YJ-PREVIEW-FRIEND',label:'布局示例 · 朋友',enabled:true,createdAt:Date.now(),boundAccounts:[{id:'preview-new-user-0001',username:'friend_one',displayName:'朋友示例一'}]},{id:'preview-invite-0002',code:'YJ-PREVIEW-AVAILABLE',label:'布局示例 · 尚未使用',enabled:true,createdAt:Date.now(),boundAccounts:[]},{id:'preview-invite-0003',code:'YJ-PREVIEW-DISABLED',label:'布局示例 · 暂不开放',enabled:false,createdAt:Date.now(),boundAccounts:[]}]}));
     if(url.pathname==='/api/admin/accounts/'+accountHistoryFixture.account.id+'/history')return res.end(JSON.stringify(imageErrorPreview?{...accountHistoryFixture,works:accountHistoryFixture.works.map((row,i)=>i<3?{...row,image:'/api/preview-assets/'+i,mime:i===1?'image/gif':row.mime}:row)}:accountHistoryFixture));
     if(url.pathname==='/api/admin/accounts'){
