@@ -43,3 +43,17 @@ export function fitDimensions(width, height, model, { aspect = { width, height }
   if (!fitted) return null;
   return { ...fitted, ratio: ratioOf(`${fitted.width}x${fitted.height}`), adjusted: fitted.width !== width || fitted.height !== height };
 }
+
+export function dimensionLimits(model, lockedAspect) {
+  const { step, maxEdge, minPixels, maxPixels } = model.limits;
+  if (lockedAspect) {
+    const [w, h] = ratioOf(`${lockedAspect.width}x${lockedAspect.height}`).split(':').map(Number), unit = w * h;
+    const minScale = Math.ceil(Math.sqrt(minPixels / unit) / step) * step;
+    const maxScale = Math.floor(Math.min(maxEdge / Math.max(w, h), Math.sqrt(maxPixels / unit)) / step) * step;
+    if (minScale <= maxScale) return {
+      width: { min: w * minScale, max: w * maxScale, step: w * step },
+      height: { min: h * minScale, max: h * maxScale, step: h * step },
+    };
+  }
+  return { width: { min: step, max: maxEdge, step }, height: { min: step, max: maxEdge, step } };
+}

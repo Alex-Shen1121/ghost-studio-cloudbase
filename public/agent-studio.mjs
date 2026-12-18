@@ -1,5 +1,6 @@
 import { canvasNodes, createCanvas } from './agent-canvas.mjs';
-import { agentBusy, currentVersion, defaultImageOptions, estimateShots, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, recommendationLimit, REFERENCE_ROLES, shotStatus, versionNumber } from './agent-options.mjs';
+import { agentBusy, currentVersion, defaultImageOptions, estimateShots, findVersion, imageRatio, MAX_AGENT_REFS, missingSummaries, needsReview, outputDefaults, recommendationLimit, REFERENCE_ROLES, shotStatus, versionNumber } from './agent-options.mjs';
+import { mountParameters } from './agent-parameters.mjs';
 import { MAX_IMAGE_COUNT } from './image-options.mjs';
 import { downloadArchive, downloadName } from './bulk-actions.mjs';
 import { referenceFilesError } from './media-options.mjs';
@@ -74,7 +75,16 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   const model = () => getConfig().models.find(row => row.id === project.settings.imageModel);
   const quality = code => getConfig().qualityNames?.[code] || code;
   const total = () => project.fees.chat + project.fees.image + project.fees.review + (project.fees.recommend || 0) + (project.fees.summary || 0);
-  const estimate = shots => money(estimateShots(shots, model(), project.settings.quality));
+  const estimate = shots => {
+    const costs = shots.map(shot => {
+      const output = outputDefaults(shot, project.settings);
+      const selectedModel = getConfig().models.find(row => row.id === output.model);
+      const price = estimateShots([output], selectedModel, output.quality);
+      return price == null ? null : price * (shot.plannedCount || 1);
+    });
+    return money(costs.every(Number.isFinite) ? costs.reduce((sum, cost) => sum + cost, 0) : null);
+  };
+  const sizeLabel = (shot, version) => imageRatio(shot, version) + (version?.size ? ' · ' + version.size.replace('x', ' × ') : '');
   const completed = () => project.shots.filter(shot => shot.current);
   const missing = () => project.shots.filter(shot => !shot.current && !shot.candidates);
   const awaiting = () => project.shots.findIndex(shot => shot.candidates);
@@ -311,7 +321,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       return `<span class="placeholder ${running ? 'active' : shot.error ? 'failed' : ''}">${ic(running ? 'spinner' : shot.error ? 'warn' : 'image', 22)}
         <span>${running ? ({ blocked: '等待主图', queued: '排队中', running: '生成中' })[job.state] : shot.error ? '未完成' : '待生成'}</span></span>`;
     }
-    return `<span class="photo" style="--ar:${shot.ratio.replace(':', '/')}"><img draggable="false" src="${workUrl(version.id)}" alt="${esc(shot.name)}"></span>`;
+    return `<span class="photo" style="--ar:${imageRatio(shot, version).replace(':', '/')}"><img draggable="false" src="${workUrl(version.id)}" alt="${esc(shot.name)}"></span>`;
   }
   function marker(shot) {
     const region = currentVersion(shot)?.review?.region;
@@ -384,7 +394,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     }
     return messages + `<section class="assistant">${done}${project.shots.length ? `<button class="planline" data-act="plan">${ic('plan')}<strong>创作计划</strong><div class="grow"></div>${progressText()} ${ic('right',13)}</button>` : ''}
       ${feedback}${!completed().length && awaiting() < 0 && project.shots.length ? `<div class="inlineplan">${project.shots.map((shot, i) =>
-        `<button data-act="prompt" ${attr(i)}><span class="idx">${i + 1}</span><span class="ellipsis">${esc(shot.name)}</span><small>${shot.ratio}</small>${ic('edit',14)}</button>`).join('')}</div>
+        `<button data-act="prompt" ${attr(i)}><span class="idx">${i + 1}</span><span class="ellipsis">${esc(shot.name)}</span><small>${imageRatio(shot)}</small>${ic('edit',14)}</button>`).join('')}</div>
       <div class="cost-line"><span>图片输出预估</span><strong>${estimate(project.shots)}</strong></div>` : ''}
       ${actions()}</section>`;
   }
@@ -409,7 +419,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <div class="planintro"><div><h2>确认创作计划</h2><p>${project.shots.length > 1 ? '先生成主视觉，再用它作为其他画面的参考。' : '确认提示词、尺寸和画质后再生成。'}</p></div>${btn('plan', '调整计划', 'edit', 'small')}</div>
       <div class="plan-grid">${project.shots.map((shot, i) =>
         `<button class="story" data-act="prompt" ${attr(i)}><div class="story-title"><b>${i + 1}</b><strong>${esc(shot.name)}</strong>${ic('edit', 15)}</div>
-        <p>${esc(shot.prompt)}</p><div class="meta"><span>${shot.ratio} · ${esc(quality(project.settings.quality))}画质</span><span>${i ? '参考主视觉' : project.refs.length ? project.refs.length + ' 张参考图' : '文字生图'}</span></div></button>`).join('')}</div>
+        <p>${esc(shot.prompt)}</p><div class="meta"><span>${imageRatio(shot)} · ${esc(quality(shot.plannedOutput?.quality || project.settings.quality))}画质</span><span>${i ? '参考主视觉' : project.refs.length ? project.refs.length + ' 张参考图' : '文字生图'}</span></div></button>`).join('')}</div>
       <div class="plan-price"><label class="checkline"><input type="checkbox" id="auto" ${project.settings.autoReview ? 'checked' : ''} ${disabled()}>套图生成后自动质检</label><div>输出预估 <b>${estimate(project.shots)}</b></div></div>
       <div class="mobileOnly">${actions()}</div></section>`;
   }
@@ -427,7 +437,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (shot.candidates) return `<div class="${board ? 'selection-tools' : 'canvas-foot'}"><strong class="ellipsis">${esc(shot.name)}</strong><div class="grow"></div>${choose(selected)}</div>`;
     const other = v && v.id !== shot.current ? v.id : shot.pending;
     return `<div class="${board ? 'selection-tools' : 'canvas-foot'}"><div class="picked"><div><strong class="ellipsis">${esc(shot.name)}</strong>${versionTag(shot, v?.id)}</div>
-      ${board ? '' : `<small>${shot.ratio} · ${esc(quality(v?.quality || project.settings.quality))}画质<span> · ${esc(modelName(v?.model || project.settings.imageModel))}</span></small>`}</div>
+      ${board ? '' : `<small>${sizeLabel(shot, v)} · ${esc(quality(v?.quality || project.settings.quality))}画质<span> · ${esc(modelName(v?.model || project.settings.imageModel))}</span></small>`}</div>
       ${btn('prompt', '<span>提示词</span>', 'file', 'quiet sm', `aria-label="提示词" ${v ? 'data-v="' + v.id + '"' : ''}`)}
       ${v ? `${board ? btn('quote', '<span>引用</span>', 'at', 'quiet sm', 'aria-label="引用"') : ''}
         ${btn('versions', '<span>版本</span>', 'versions', 'quiet sm', 'aria-label="版本记录"')}
@@ -542,8 +552,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         `<button data-act="inspect" data-v="${id}" class="${inspector === id ? 'current' : ''}">${ic(icon,16)}${title}</button>`).join('')}</div>
       ${inspector === 'talk' || mobile.matches ? talk() : `<div class="scroll inspectbody">${inspector === 'review' ? report(shot) : versions(shot)}</div>`}</section></div>`;
   }
-  function aspect(shot) {
-    const [width, height] = shot.ratio.split(':').map(Number);
+  function aspect(shot, version) {
+    const [width, height] = imageRatio(shot, version).split(':').map(Number);
     return width / height;
   }
 
@@ -554,7 +564,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const editor = root.activeElement?.id === 'words' && $('#words');
     const range = editor && [editor.selectionStart, editor.selectionEnd];
     const preview = !completed().length && awaiting() < 0 && !project.run?.jobs.some(job => job.kind === 'image' && job.state !== 'done');
-    const nodes = layout === 'A' && !preview ? canvasNodes(project.shots) : [];
+    const nodes = layout === 'A' && !preview ? canvasNodes(project.shots, project.run?.jobs) : [];
     canvas.detach();
     app.className = 'mobile-' + mobilePane + (full ? ' maximized' : '');
     app.innerHTML = header() + (issue ? `<div class="notice" role="alert">${esc(issue)}${btn('sync', '刷新项目', '', 'link')}${ib('dismiss', '关闭提示', 'close')}</div>` : '') +
@@ -590,14 +600,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       ${available ? '' : '<p class="bad">当前生图模型不可用，请重新选择。</p>'}
       ${field('imageModel', '生图模型', models.map(row => row.id), imageModel, modelName)}
       <div id="qualityField">${field('quality', '生成画质', (available || models[0])?.qualities || [], selectedQuality, quality)}</div>
-      ${checkOption()}<p class="tiny">只影响后续任务。每张质检按实际用量计费，发现问题后由你决定是否修复。</p>
+      ${checkOption()}<p class="tiny">首次生成默认使用这些设置。修改和抽卡沿用所选版本，确认时可单独调整画幅、分辨率和画质。</p>
     </div>`, close() + btn('saveSettings', '保存设置', '', 'primary', !models.length ? 'disabled' : disabled()));
   }
 
   function plan() {
     show('plan', '创作计划', `<p class="muted">${esc(project.title)} · 计划第 ${project.planVersion} 版</p><div class="rowlist">
       ${project.shots.map((shot, i) => `<button data-act="prompt" ${attr(i)} class="plan-row">${shot.current ? picture(shot) : `<span class="idx">${i + 1}</span>`}
-        <span class="plan-row-text"><strong>${esc(shot.name)}</strong><small>${shot.ratio} · ${i ? '参考主视觉' : project.refs.length ? '参考上传素材' : '文字生图'}</small></span>
+        <span class="plan-row-text"><strong>${esc(shot.name)}</strong><small>${imageRatio(shot)} · ${i ? '参考主视觉' : project.refs.length ? '参考上传素材' : '文字生图'}</small></span>
         ${flag(shot, true)}${ic('right', 14)}</button>`).join('')}</div>
       <div class="row between">${esc(modelName(project.settings.imageModel))} · ${esc(quality(project.settings.quality))}画质 ${btn('settings','生成设置','adjust','link')}</div>
       <p class="tiny">${missing().length ? '还有 ' + missing().length + ' 张未完成，图片输出预估 ' + estimate(missing()) + '。' : '点击图片可以查看当前版本的提示词。'}</p>`,
@@ -608,7 +618,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const shot = project.shots[i], v = id ? findVersion(shot, id) : currentVersion(shot), canEdit = !v && !busy();
     if (shot.candidates && !v) return showCandidates(i);
     const body = `<div class="form"><div class="source-head">${v ? picture(shot, v) : `<span class="idx">${i + 1}</span>`}
-      <div><h3>${esc(shot.name)} ${versionTag(shot, v?.id)}</h3><p>${shot.ratio} · ${esc(modelName(v?.model || project.settings.imageModel))} · ${esc(quality(v?.quality || project.settings.quality))}画质</p></div>${v?.id === shot.current ? flag(shot, true) : ''}</div>
+      <div><h3>${esc(shot.name)} ${versionTag(shot, v?.id)}</h3><p>${sizeLabel(shot, v)} · ${esc(modelName(v?.model || project.settings.imageModel))} · ${esc(quality(v?.quality || project.settings.quality))}画质</p></div>${v?.id === shot.current ? flag(shot, true) : ''}</div>
       ${canEdit ? `<label class="field">图片名称<input id="shotName" maxlength="40" value="${esc(shot.name)}"></label>` : ''}
       <label class="field">${v ? '版本提示词' : '画面提示词'}<textarea rows="7" id="shotPrompt" maxlength="${MAX_PROMPT_LENGTH}" ${canEdit ? '' : 'readonly'}>${esc(v?.prompt || shot.prompt)}</textarea></label>
       ${canEdit ? field('ratio', '画幅', model()?.ratios || [shot.ratio], shot.ratio) : ''}
@@ -617,41 +627,42 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       (canEdit ? btn('saveShot','保存修改','','primary',attr(i)) : btn('quote','引用这张图片','at','primary',attr(i) + (v ? ` data-v="${v.id}"` : ''))));
   }
 
-  function countInput(i, count = 1) {
-    return `<select class="output-count" ${attr(i)} aria-label="第 ${i + 1} 个节点生成数量">${Array.from({ length: MAX_IMAGE_COUNT }, (_, j) =>
-      `<option value="${j + 1}" ${count === j + 1 ? 'selected' : ''}>${j + 1} 张</option>`).join('')}</select>`;
-  }
-  function refreshEstimate() {
-    const fields = [...dialog.querySelectorAll('.output-count')];
-    const mainFirst = fields.length > 1 && fields[0].dataset.i === '0' && Number(fields[0].value) > 1;
-    const limits = (mainFirst ? fields.slice(0, 1) : fields).map(field => recommendationLimit(Number(field.value))).filter(Boolean);
-    $('#recommendOption').hidden = !limits.length;
-    $('#recommendHint').textContent = limits.length === 1 ? `最多推荐 ${limits[0]} 张，按对话模型实际用量另计。` :
-      `按节点分别推荐，最多为各组张数的三分之一，按对话模型实际用量另计。`;
-    if (dialog.dataset.kind === 'reroll') {
-      const field = fields[0], submit = dialog.querySelector('[data-act="runReroll"]');
-      const version = findVersion(project.shots[field.dataset.i], submit.dataset.v);
-      const originalModel = getConfig().models.find(row => row.id === version.model);
-      $('#outputCost').textContent = money(estimateShots(Array(Number(field.value)).fill(version), originalModel, version.quality));
-      submit.textContent = '确认抽 ' + field.value + ' 张';
-      return;
-    }
-    const editing = dialog.dataset.kind === 'edit';
-    const output = [];
-    fields.forEach((field, i) => {
-      const deferred = mainFirst && i > 0;
-      field.parentElement.classList.toggle('later', deferred);
-      if (!deferred) output.push(...Array(Number(field.value)).fill(project.shots[field.dataset.i]));
+  let confirmation;
+  const outputFooter = '<div class="output-price"><small>图片输出预估 · <span id="outputTotal"></span></small><strong id="outputCost" aria-live="polite"></strong></div>';
+  function setupParameters(items, version) {
+    const kind = dialog.dataset.kind;
+    const entries = items.map(shot => ({
+      index: at(shot), name: shot.name, defaults: outputDefaults(shot, project.settings, version),
+      count: kind === 'reroll' ? 3 : kind === 'edit' ? 1 : shot.plannedCount ?? 1,
+    }));
+    const context = { models: getConfig().models, modelName, qualityName: quality, money, esc };
+    mountParameters($('#imageParameters'), entries, context, rows => {
+      const current = rows.filter(row => !row.deferred);
+      const mainFirst = current.length !== rows.length;
+      const limits = current.map(row => recommendationLimit(row.count)).filter(Boolean);
+      $('#recommendOption').hidden = !limits.length;
+      $('#recommendHint').textContent = limits.length === 1 ? `最多推荐 ${limits[0]} 张，按对话模型实际用量另计。` :
+        '按节点分别推荐，最多为各组张数的三分之一，按对话模型实际用量另计。';
+      const summary = $('#summaryOption');
+      if (summary) summary.hidden = !current.some(row => (kind === 'edit' || row.index > 0) && row.count === 1);
+      const hint = $('#countHint');
+      if (hint) hint.textContent = mainFirst ? '先选定主图，再确认其余节点。本次只计算主图费用。' :
+        current.some(row => row.count > 1) ? '多张结果可勾选保留，所有生成结果均计入用量。' :
+          kind === 'edit' ? '原版本会保留，新图生成后可对比选择。' : '每个节点可生成 1–10 张。';
+      const count = current.reduce((sum, row) => sum + row.count, 0);
+      const total = current.every(row => row.cost != null) ? current.reduce((sum, row) => sum + row.cost, 0) : null;
+      $('#outputTotal').textContent = count + ' 张';
+      $('#outputCost').textContent = money(total);
+      const submit = dialog.querySelector('.modal-foot .primary');
+      submit.textContent = (mainFirst ? '先生成主图 ' : kind === 'reroll' ? '确认抽 ' : '确认生成 ') + count + ' 张';
+      submit.disabled = busy() || rows.some(row => row.error);
+      const outputs = project.shots.map(() => null), counts = project.shots.map(() => 1);
+      for (const row of rows) {
+        outputs[row.index] = row.output;
+        counts[row.index] = row.count;
+      }
+      confirmation = { outputs, ...(kind === 'confirm' ? { counts } : { count }) };
     });
-    $('#outputCost').textContent = estimate(output);
-    $('#outputTotal').textContent = output.length + ' 张';
-    $('#countHint').textContent = mainFirst ? '先选定主图，再单独确认其余节点。下方只计算本次主图用量。' :
-      fields.some(field => Number(field.value) > 1) ? '多张结果可勾选保留。所有生成结果均计入用量。' :
-        editing ? '新图会保留为独立版本，可与当前版本对比。' : '每个节点可生成 1–10 张。';
-    const submit = dialog.querySelector('[data-act="run"],[data-act="runEdit"]');
-    submit.textContent = (mainFirst ? '先生成主图 ' : '确认生成 ') + output.length + ' 张';
-    const summary = $('#summaryOption');
-    if (summary) summary.hidden = !fields.some((field, i) => (!mainFirst || !i) && (editing || Number(field.dataset.i) > 0) && field.value === '1');
   }
   const recommendOption = '<div id="recommendOption" hidden><label class="checkline"><input type="checkbox" id="autoRecommend" checked>生成后由 AI 自动推荐</label><p class="tiny" id="recommendHint"></p></div>';
   const summaryOption = () => '<div id="summaryOption"><label class="checkline"><input type="checkbox" id="autoSummary" checked>AI 对比前后图片，生成连线摘要</label><p class="tiny">按对话模型实际用量另计。多张候选在选留时确认。</p></div>';
@@ -664,16 +675,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (scope === 'one' && index > 0 && !project.shots[0].current) return toast('请先完成主视觉。');
     show('confirm', scope === 'main' ? '先生成主视觉' : completed().length ? '确认补充生成' : '确认生成', `<div class="form">
       <p>${scope === 'main' ? '本次只生成主图。确认画面后，再决定是否制作其他图片。' : completed().length ? '只提交以下未完成项，成功图片会保留。' : items.length > 1 ? '先生成主视觉，再使用主图作为参考制作衍生图。' : '将根据已确认的提示词制作这张图。'}</p>
-      <div class="confirm-items">${items.map(item => `<div><span>${at(item) + 1}　${esc(item.name)}<small class="shot-spec">${item.ratio} · ${esc(model()?.sizes[item.ratio] || '尺寸不可用')} · 单张 ${estimate([item])}</small></span>${countInput(at(item), item.plannedCount)}</div>`).join('')}</div>
+      <div id="imageParameters"></div>
       <p class="tiny" id="countHint"></p>${recommendOption}
       ${items.some(item => item.error) ? '<p class="bad">上次请求可能已经计费，请先核对我的作品与项目用量。补做会作为新请求计费。</p>' : ''}
-      <div class="lineprice"><span>${esc(modelName(project.settings.imageModel))} · ${esc(quality(project.settings.quality))}画质</span><b id="outputTotal"></b></div>
       ${project.settings.autoReview && scope !== 'main' ? '<p class="tiny">自动质检已开启，每个节点只检查采用的图片，选留后开始检查。</p>' : ''}
       ${items.some(item => at(item) > 0) ? summaryOption() : ''}
-      <div class="sum"><span>本次图片输出预估</span><strong id="outputCost"></strong></div>
       <p class="tiny">估算不含输入、对话和质检费用，按模型实际用量计费。</p></div>`,
-    close() + btn('run', '确认生成', '', 'primary', `data-v="${scope}" ${attr(index)} ${disabled()}`));
-    refreshEstimate();
+    outputFooter + close() + btn('run', '确认生成', '', 'primary', `data-v="${scope}" ${attr(index)} ${disabled()}`), 'generation-modal');
+    setupParameters(items);
   }
   function showCheck(indexes) {
     if (!indexes.length) return;
@@ -699,20 +708,17 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const base = version.inputs ? version.inputs.source : version.parentId;
     const parent = project.shots.find(item => findVersion(item, base));
     const refCount = version.inputs?.refs.length ?? project.refs.length;
-    const available = getConfig().models.some(row => row.id === version.model);
     show('reroll', '同词抽卡', `<div class="form">
       <div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, source)}</h3>
-        <p>${esc(modelName(version.model))} · ${version.ratio} · ${esc(quality(version.quality))}画质</p></div></div>
-      <label class="field">原提示词<textarea id="originalPrompt" rows="4" readonly>${esc(version.prompt)}</textarea></label>
+        <p>${esc(modelName(version.model))} · ${sizeLabel(shot, version)} · ${esc(quality(version.quality))}画质</p></div></div>
+      <details class="source-prompt"><summary>查看原提示词</summary><label class="field"><textarea id="originalPrompt" aria-label="原提示词" rows="4" readonly>${esc(version.prompt)}</textarea></label></details>
       <p class="tiny">${parent ? '复用底图「' + esc(parent.name) + '」V' + versionNumber(parent, base) : '不添加底图'}${refCount ? '，沿用 ' + refCount + ' 张上传参考图' : ''}。每张使用完全相同的提示词，结果由你挑选。</p>
       ${!version.inputs && refCount ? '<p class="amber">旧版本没有保存参考图清单，将使用当前项目的上传参考图。</p>' : ''}
       ${version.inputs?.removed ? '<p class="amber">已移除的参考图不会重新带入。</p>' : ''}
-      ${available ? '' : '<p class="bad">原生图模型当前不可用，无法原样抽卡。</p>'}
-      <div class="lineprice"><span>抽卡数量</span>${countInput(i, 3)}</div>${recommendOption}
-      <div class="sum"><span>图片输出预估</span><strong id="outputCost"></strong></div>
+      <div id="imageParameters"></div>${recommendOption}
       <p class="tiny">所有生成结果均计入用量，输入费用另计。保留前不会切换当前版本。</p></div>`,
-    close() + btn('runReroll', '确认抽卡', '', 'primary', `${attr(i)} data-v="${source}" ${available ? disabled() : 'disabled'}`));
-    refreshEstimate();
+    outputFooter + close() + btn('runReroll', '确认抽卡', '', 'primary', `${attr(i)} data-v="${source}" ${disabled()}`), 'generation-modal');
+    setupParameters([shot], version);
   }
 
   function edit(i, instruction = '', source) {
@@ -723,15 +729,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (!version) return toast('找不到所选版本，请刷新项目。');
     selected = i;
     show('edit', '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
-        <p>${shot.ratio} · ${esc(quality(project.settings.quality))}画质 · ${esc(modelName(project.settings.imageModel))}</p></div></div>
-      <label class="field">修改要求<textarea rows="5" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
-      <div class="lineprice"><span>生成数量</span>${countInput(i)}</div>
+        <p>原图 ${sizeLabel(shot, version)} · ${esc(quality(version.quality))}画质 · ${esc(modelName(version.model))}</p></div></div>
+      <label class="field">修改要求<textarea rows="3" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
+      <div id="imageParameters"></div>
       <p class="tiny" id="countHint"></p>${recommendOption}${summaryOption()}
-      <div class="sum"><span><b id="outputTotal"></b> · 图片输出预估</span><strong id="outputCost"></strong></div>
       ${shot.error ? '<p class="bad">上次请求可能已经计费，请核对作品和用量后再确认。</p>' : ''}
       <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成，采用前仍使用 V${versionNumber(shot, shot.current)}。所有旧版都会保留，输入费用另计。</p></div>`,
-    close() + btn('runEdit', '确认生成', '', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`));
-    refreshEstimate();
+    outputFooter + close() + btn('runEdit', '确认生成', '', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`), 'generation-modal');
+    setupParameters([shot], version);
   }
 
   function showCandidates(i) {
@@ -799,7 +804,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const shot = project.shots[i];
     if (!shot.current) return promptEditor(i);
     const version = id ? findVersion(shot, id) : picked(shot);
-    show('enlarge', shot.name + ' · V' + (shot.versions.indexOf(version) + 1), `<div class="lightbox dots"><div class="lightimage" style="--ratio:${aspect(shot)}">${picture(shot, version)}${version.id === shot.current ? marker(shot) : ''}</div></div>`,
+    show('enlarge', shot.name + ' · V' + (shot.versions.indexOf(version) + 1), `<div class="lightbox dots"><div class="lightimage" style="--ratio:${aspect(shot, version)}">${picture(shot, version)}${version.id === shot.current ? marker(shot) : ''}</div></div>`,
       btn('versions','版本记录','versions','quiet', attr(i)) + btn('quote','引用修改','at','',`${attr(i)} data-v="${version.id}"`) +
       btn('download','下载原图','download','primary', `${attr(i)} data-v="${version.id}"`), 'large-modal');
   }
@@ -809,11 +814,11 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     compareId = other.id;
     selected = i;
     const from = '当前 · V' + (shot.versions.indexOf(original) + 1), to = 'V' + (shot.versions.indexOf(other) + 1);
-    const tile = (version, title) => `<div class="compare-tile">${picture(shot, version)}<span class="versioncaption">${title}</span></div>`;
+    const tile = (version, title) => `<div class="compare-tile" style="--ratio:${aspect(shot, version)}">${picture(shot, version)}<span class="versioncaption">${title} · ${sizeLabel(shot, version)}</span></div>`;
     const parent = versionNumber(shot, other.parentId);
     show('compare', '版本对比 · ' + shot.name, `<div class="compare-head"><div class="compare-note">${parent ? '基于 V' + parent + ' · ' : ''}${esc(other.instruction || '初次生成')}</div><div class="choice">
       ${btn('sideBySide', '并排', 'grid', compareMode === 'split' ? 'current' : '')}${btn('slider', '滑动', 'compare', compareMode === 'slider' ? 'current' : '')}</div></div>
-      <div class="compare-stage dots" style="--ratio:${aspect(shot)}">${compareMode === 'split' ?
+      <div class="compare-stage dots" style="--ratio:${aspect(shot, other)}">${compareMode === 'split' ?
         `<div class="before-and-after">${tile(original, from)}${tile(other, to)}</div>` :
         `<div class="scrub"><div class="scrubinner">${picture(shot, other)}<div class="over">${picture(shot, original)}</div>
         <span class="splitter"><b>${ic('left',11)}${ic('right',11)}</b></span><span class="edge">${from}</span><span class="edge after">${to}</span>
@@ -998,16 +1003,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         button.textContent = '已复制';
         return;
       case 'generate': return confirmImages(v, i);
-      case 'run': {
-        const counts = project.shots.map(() => 1);
-        for (const field of dialog.querySelectorAll('.output-count')) counts[field.dataset.i] = Number(field.value);
-        return command('generate', { scope: v, index: i, counts, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
-      }
+      case 'run': return command('generate', { scope: v, index: i, ...confirmation, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
       case 'candidates': return showCandidates(i);
       case 'inspectPick': {
         const item = shot.candidates.items.find(item => item.id === v);
         return show('inspectPick', '候选图 ' + (shot.candidates.items.indexOf(item) + 1),
-          `<div class="lightbox dots"><div class="lightimage" style="--ratio:${aspect(shot)}">${picture(shot, item)}</div></div>`,
+          `<div class="lightbox dots"><div class="lightimage" style="--ratio:${aspect(shot, item)}">${picture(shot, item)}</div></div>`,
           btn('candidates', '返回选图', 'left', '', attr(i)) + btn('togglePick', selections.get(shot.candidates.id).ids.has(v) ? '取消勾选' : '勾选这张', 'check', 'primary', `${attr(i)} data-v="${v}"`), 'large-modal');
       }
       case 'togglePick':
@@ -1065,9 +1066,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'fix': return edit(i, currentVersion(shot).review.suggestion, shot.current);
       case 'edit': return edit(i, '', v);
       case 'reroll': return reroll(i, v);
-      case 'runReroll': return command('reroll', { index: i, source: v, count: Number($('.output-count').value), autoRecommend: $('#autoRecommend').checked, confirm: true });
+      case 'runReroll': return command('reroll', { index: i, source: v, ...confirmation, autoRecommend: $('#autoRecommend').checked, confirm: true });
       case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value,
-        count: Number($('.output-count').value), autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
+        ...confirmation, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
       case 'compare': compareMode = 'split'; return compare(i, v);
       case 'sideBySide':
       case 'slider': compareMode = act === 'slider' ? 'slider' : 'split'; return compare(i, compareId);
@@ -1122,7 +1123,6 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       }
     });
     root.addEventListener('change', ({ target }) => {
-      if (target.matches('.output-count')) refreshEstimate();
       if (target.id === 'primaryPick' || target.id === 'pickSummary') {
         const choice = selections.get(project.shots[target.dataset.i].candidates.id);
         if (target.id === 'primaryPick') choice.current = target.value;

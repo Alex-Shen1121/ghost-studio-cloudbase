@@ -12,8 +12,8 @@ import { compareWorks, workSelection, stepWork } from './work-selection.mjs';
 import { createCommunity } from './community.js';
 import { formatBytes } from './pricing.mjs';
 import { enhanceSelects, closeSelectMenu } from './select-menu.mjs';
-import { sizePresets, sizeError, dimensions, ratioOf, isExperimental, countError, MAX_IMAGE_COUNT } from './image-options.mjs';
-import { fitDimensions } from './image-dimensions.mjs';
+import { commonRatios, ratioProfiles, sizePresets, sizeError, dimensions, ratioOf, isExperimental, countError, MAX_IMAGE_COUNT } from './image-options.mjs';
+import { dimensionLimits, fitDimensions } from './image-dimensions.mjs';
 import { createInviteAdmin } from './admin.js';
 /* Ghost Studio 图片工作台：账号与邀请码校验、图像 API 与作品存储均由服务端处理。 */
 const icons = {
@@ -141,16 +141,6 @@ function selectedCapability(){return apiSettings.models.find(model=>model.id===s
 function requestedSize(){if(outputFormat==='gif')return 'auto';const model=selectedCapability();if(!model)return '';if(ratio==='custom')return `${customWidth}x${customHeight}`;return (sizePresets(model,ratio).find(item=>item.id===resolution)||sizePresets(model,ratio)[0])?.size||'';}
 function prettySize(size){return size==='auto'?'自动尺寸':size?.replace('x',' × ')||'—';}
 function aspectText(){return lockedAspect?ratioOf(`${lockedAspect.width}x${lockedAspect.height}`):'';}
-function dimensionInputs(model){
-  const {step,maxEdge,minPixels,maxPixels}=model.limits;
-  if(dimensionLock&&lockedAspect){
-    const [w,h]=aspectText().split(':').map(Number),unit=w*h;
-    const minScale=Math.ceil(Math.sqrt(minPixels/unit)/step)*step;
-    const maxScale=Math.floor(Math.min(maxEdge/Math.max(w,h),Math.sqrt(maxPixels/unit))/step)*step;
-    if(minScale<=maxScale)return {width:{min:w*minScale,max:w*maxScale,step:w*step},height:{min:h*minScale,max:h*maxScale,step:h*step}};
-  }
-  return {width:{min:step,max:maxEdge,step},height:{min:step,max:maxEdge,step}};
-}
 function closestRatio(width,height,model){return model.ratios.reduce((best,value)=>Math.abs(Math.log(Number(value.split(':')[0])/Number(value.split(':')[1])/(width/height)))<Math.abs(Math.log(Number(best.split(':')[0])/Number(best.split(':')[1])/(width/height)))?value:best,model.ratios[0]);}
 function stopFollowingReference(){dimensionRevision++;dimensionFromReference=false;dimensionLoading=false;dimensionNote='';}
 function setDimensionValues({width,height},lock=true){
@@ -174,8 +164,8 @@ function restoreSizeChoice(value,resolutionId='standard',size=null){
   ratio=lastRatio=model?.ratios.includes(value)?value:model?.ratios[0]||'3:2';
   resolution=model&&sizePresets(model,ratio).some(item=>item.id===resolutionId)?resolutionId:'standard';
 }
-function dimensionControls(context,model){const fields=dimensionInputs(model);return `<div class="dimensions-fields"><div><label for="width-${context}" class="setting-label">宽度 · 像素</label><input class="select-control" type="number" id="width-${context}" data-dimension="width" min="${fields.width.min}" max="${fields.width.max}" step="${fields.width.step}" value="${Number.isFinite(customWidth)?customWidth:''}" inputmode="numeric"></div><span class="dimension-cross">×</span><div><label for="height-${context}" class="setting-label">高度 · 像素</label><input class="select-control" type="number" id="height-${context}" data-dimension="height" min="${fields.height.min}" max="${fields.height.max}" step="${fields.height.step}" value="${Number.isFinite(customHeight)?customHeight:''}" inputmode="numeric"></div></div><div class="dimension-tools"><label class="dimension-lock"><input type="checkbox" id="dimension-lock-${context}" data-dimension-lock aria-label="锁定比例" ${dimensionLock?'checked':''}><span>锁定比例</span><small data-locked-aspect>${dimensionLock?esc(aspectText()):''}</small></label>${references[0]?.width>0&&references[0]?.height>0?'<button class="text-btn" type="button" data-action="reference-size">使用原图尺寸</button>':''}</div><p class="dimension-rules">宽高为 ${model.limits.step} 的倍数，长短边比例不超过 ${model.limits.maxRatio}:1。${dimensionLock?'锁定时，完成输入后自动适配。':'解锁时请分别填写合规的宽高。'}</p>`;}
-function syncDimensionInputs(){const model=selectedCapability(),fields=model?.customSize?dimensionInputs(model):null;document.querySelectorAll('[data-dimension]').forEach(el=>{const value=el.dataset.dimension==='width'?customWidth:customHeight;const text=Number.isFinite(value)?String(value):'';if(el.value!==text)el.value=text;if(fields){const {min,max,step}=fields[el.dataset.dimension];el.min=String(min);el.max=String(max);el.step=String(step);}});document.querySelectorAll('[data-locked-aspect]').forEach(el=>el.textContent=dimensionLock?aspectText():'');document.querySelectorAll('[data-dimension-note]').forEach(el=>{el.textContent=dimensionNote;el.hidden=!dimensionNote||outputFormat==='gif';});}
+function dimensionControls(context,model){const fields=dimensionLimits(model, dimensionLock && lockedAspect);return `<div class="dimensions-fields"><div><label for="width-${context}" class="setting-label">宽度 · 像素</label><input class="select-control" type="number" id="width-${context}" data-dimension="width" min="${fields.width.min}" max="${fields.width.max}" step="${fields.width.step}" value="${Number.isFinite(customWidth)?customWidth:''}" inputmode="numeric"></div><span class="dimension-cross">×</span><div><label for="height-${context}" class="setting-label">高度 · 像素</label><input class="select-control" type="number" id="height-${context}" data-dimension="height" min="${fields.height.min}" max="${fields.height.max}" step="${fields.height.step}" value="${Number.isFinite(customHeight)?customHeight:''}" inputmode="numeric"></div></div><div class="dimension-tools"><label class="dimension-lock"><input type="checkbox" id="dimension-lock-${context}" data-dimension-lock aria-label="锁定比例" ${dimensionLock?'checked':''}><span>锁定比例</span><small data-locked-aspect>${dimensionLock?esc(aspectText()):''}</small></label>${references[0]?.width>0&&references[0]?.height>0?'<button class="text-btn" type="button" data-action="reference-size">使用原图尺寸</button>':''}</div><p class="dimension-rules">宽高为 ${model.limits.step} 的倍数，长短边比例不超过 ${model.limits.maxRatio}:1。${dimensionLock?'锁定时，完成输入后自动适配。':'解锁时请分别填写合规的宽高。'}</p>`;}
+function syncDimensionInputs(){const model=selectedCapability(),fields=model?.customSize?dimensionLimits(model, dimensionLock && lockedAspect):null;document.querySelectorAll('[data-dimension]').forEach(el=>{const value=el.dataset.dimension==='width'?customWidth:customHeight;const text=Number.isFinite(value)?String(value):'';if(el.value!==text)el.value=text;if(fields){const {min,max,step}=fields[el.dataset.dimension];el.min=String(min);el.max=String(max);el.step=String(step);}});document.querySelectorAll('[data-locked-aspect]').forEach(el=>el.textContent=dimensionLock?aspectText():'');document.querySelectorAll('[data-dimension-note]').forEach(el=>{el.textContent=dimensionNote;el.hidden=!dimensionNote||outputFormat==='gif';});}
 function applyPrimaryDimensions(){
   const source=references[0],model=selectedCapability();
   if(!source||outputFormat==='gif'||!model)return;
@@ -222,14 +212,6 @@ function toggleDimensionLock(checked){
 }
 function currentSizeError(){const model=selectedCapability();return outputFormat==='gif'?gifError(frameCount,frameDurationMs):model?sizeError(requestedSize(),model):'';}
 function sizeSummary(){if(outputFormat==='gif')return gifError(frameCount,frameDurationMs)||`自动尺寸 · ${frameCount} 帧 · 约 ${Math.round(frameDurationMs/10)*10*frameCount/1000} 秒`;const model=selectedCapability(),size=requestedSize();if(!model)return '先选择图像模型';const error=sizeError(size,model);return error||`${prettySize(size)} 像素 · ${ratio==='custom'?ratioOf(size):ratio}${isExperimental(size,model)?' · 实验尺寸':''}`;}
-const ratioProfiles={
-  '1:1':['方形','头像、商品图'],'3:2':['横向照片','摄影、文章配图'],'2:3':['竖向照片','人像、海报'],
-  '4:5':['社交封面','图文、社交分享'],'16:9':['横向宽屏','视频封面、幻灯片'],'9:16':['手机竖屏','壁纸、短视频封面'],
-  '4:3':['日常配图','网页、演示配图'],'3:4':['竖版封面','笔记、杂志页'],'5:4':['横版展示','商品、印刷'],
-  '2:1':['宽幅横图','横幅、双栏配图'],'1:2':['长竖图','展架、竖向广告'],'21:9':['电影宽屏','影视感场景'],
-  '9:21':['窄屏壁纸','长屏手机'],'3:1':['全景横幅','网站横幅'],'1:3':['细长竖图','长条装饰']
-};
-const commonRatios=['1:1','3:2','2:3','4:5','16:9','9:16'];
 const ratioLabels={'1:1':'方形','3:2':'横向','2:3':'竖向','4:5':'社交','16:9':'宽屏','9:16':'手机'};
 function ratioCard(value,context){const [name,use]=ratioProfiles[value]||[value,'自定义构图'];const [w,h]=value.split(':').map(Number);return `<button class="ratio-card" id="ratio-${context}-${value.replace(':','-')}" data-option="ratio" data-value="${value}" aria-pressed="${ratio===value||(ratio==='custom'&&dimensionLock&&aspectText()===value)}" aria-label="${value}，${name}，适合${use}"><span class="ratio-visual" aria-hidden="true"><i style="width:${Math.round(27*w/Math.max(w,h))}px;height:${Math.round(27*h/Math.max(w,h))}px"></i></span><span class="ratio-copy"><strong>${value}</strong><small>${ratioLabels[value]||name}</small></span></button>`;}
 function presetRatio(){const model=selectedCapability();if(!model)return '1:1';if(ratio!=='custom'&&model.ratios.includes(ratio))return ratio;if(customWidth>0&&customHeight>0){const match=model.ratios.find(value=>{const [w,h]=value.split(':').map(Number);return customWidth*h===customHeight*w;});if(match)return match;}return model.ratios.includes(lastRatio)?lastRatio:model.ratios[0];}

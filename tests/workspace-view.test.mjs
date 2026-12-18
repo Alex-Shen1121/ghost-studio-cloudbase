@@ -1349,3 +1349,157 @@ test('默认同词抽卡自动展示推荐，不点推荐按钮、不自动勾�
   assert.equal(find('.node.chosen').dataset.v, shot.current);
   assert.deepEqual(posts.map(item => item.action), ['reroll']);
 });
+
+async function parameterStudio(t, shots) {
+  const id = 'agent-parameter-project', posts = [];
+  const project = { id, title: '海报', shots, messages: [{ role: 'user', text: '测试' }], planVersion: 1,
+    revision: 'initial', refs: [], settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+  const { w } = setup(t, { handler: (path, init) => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path !== '/api/agent/' + id) return;
+    if (init.method === 'POST') posts.push(JSON.parse(init.body));
+    return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => w.document.querySelector('[data-action=agent-open]'));
+  w.document.querySelector('[data-action=agent-open]').click();
+  const find = selector => w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => find('.canvas'));
+  const control = name => [...find('#imageParameters').querySelectorAll('.output-row')].find(panel => !panel.hidden)
+    .querySelector(`[data-output="${name}"]`);
+  const change = (el, value, event = 'change') => {
+    if (typeof value === 'boolean') el.checked = value;
+    else el.value = value;
+    el.dispatchEvent(new w.Event(event, { bubbles: true }));
+  };
+  return { find, control, change, posts };
+}
+
+test('Agent 套图确认分别设定横竖、档位和模型，预估与本次提交数量一致，主图多选时保留后续参数', async t => {
+  const shots = ['4:5', '1:1', '3:2'].map((ratio, i) => ({ name: '图片' + i, prompt: '描述', ratio, versions: [] }));
+  const { find, control, change, posts } = await parameterStudio(t, shots);
+  find('.assistant [data-act=generate][data-v=all]').click();
+  assert.equal(find('.output-tabs').children.length, 3);
+  assert.equal(control('resolution').value, 'standard');
+  find('[data-frame="16:9"]').click();
+  change(control('resolution'), 'ultra');
+  change(control('quality'), 'medium');
+  change(control('complexity'), 'low');
+  change(control('count'), '3');
+  assert.match(find('#recommendHint').textContent, /1 张/);
+  assert.match(find('.output-note').textContent, /实验尺寸/);
+  assert.equal(find('#outputTotal').textContent, '3 张');
+  const amount = pricing.outputEstimate(models[0].id, '3840x2160', 'medium').usd * 3;
+  assert.equal(find('#outputCost').textContent, '$' + amount.toFixed(2));
+  find('[data-output-tab="1"]').click();
+  change(control('model'), models[1].id);
+  assert.equal(control('complexity'), null);
+  assert.equal(control('resolution').disabled, true);
+  assert.equal(control('ratio'), null);
+  assert.equal(control('model').closest('.output-row').querySelectorAll('[data-frame]').length, 3);
+  change(control('quality'), 'low');
+  find('[data-output-tab="2"]').click();
+  change(control('ratio'), '21:9');
+  change(control('resolution'), 'high');
+  change(control('count'), '6');
+  assert.equal(find('#outputCost').textContent, '$' + amount.toFixed(2));
+  assert.match(find('[data-output-tab="2"]').textContent, /下一步.*2016 × 864/);
+  find('[data-output-tab="0"]').click();
+  assert.equal(control('resolution').value, 'ultra');
+  assert.equal(control('complexity').value, 'low');
+  assert.equal(posts.length, 0);
+  find('[data-act=run]').click();
+  await until(() => posts.length === 1);
+  assert.deepEqual(posts[0].counts, [3, 1, 6]);
+  assert.deepEqual(posts[0].outputs, [
+    { model: models[0].id, ratio: '16:9', size: '3840x2160', quality: 'medium', complexity: 'low' },
+    { model: models[1].id, ratio: '1:1', size: '1024x1024', quality: 'low' },
+    { model: models[0].id, ratio: '21:9', size: '2016x864', quality: 'high', complexity: 'high' },
+  ]);
+  assert.equal(posts[0].autoRecommend, true);
+  assert.equal(posts[0].summarize, false);
+});
+
+test('Agent 历史版抽卡继承参数，锁定比例双向联动，输入错误禁止提交，恢复初始参数不改原图', async t => {
+  const v1 = { ...works[0], ratio: '16:9', size: '2048x1152', complexity: 'low', quality: 'medium' };
+  const v2 = { ...works[1], ratio: '4:5', size: '1024x1280', quality: 'high', parentId: v1.id };
+  const { find, control, change, posts } = await parameterStudio(t, [
+    { name: '海报', ratio: '4:5', versions: [v1, v2], current: v2.id, prompt: '海报' },
+  ]);
+  find('.node').click();
+  assert.match(find('.canvas-foot .picked').textContent, /16:9.*2048 × 1152/);
+  find('.canvas-foot [data-act=reroll]').click();
+  assert.equal(control('quality').value, 'medium');
+  assert.equal(control('complexity').value, 'low');
+  assert.equal(control('resolution').value, 'high');
+  assert.equal(find('#originalPrompt').value, v1.prompt);
+  const width = () => find('[data-dimension=width]'), height = () => find('[data-dimension=height]');
+  change(control('resolution'), 'custom');
+  assert.equal(control('lock').checked, true);
+  change(width(), '2560', 'input');
+  assert.equal(height().value, '1440');
+  change(height(), '2160');
+  assert.equal(width().value, '3840');
+  change(control('lock'), false);
+  const submit = find('[data-act=runReroll]');
+  change(height(), '2011', 'input');
+  assert.equal(submit.disabled, true);
+  assert.match(find('.output-note').textContent, /16 的倍数/);
+  submit.click();
+  assert.equal(posts.length, 0);
+  change(height(), '-1');
+  find('[data-frame="16:9"]').click();
+  assert.equal(height().value, '2160');
+  change(control('lock'), false);
+  change(width(), '1600');
+  change(height(), '1200');
+  assert.equal(control('ratio').value, '4:3');
+  assert.match(control('resolution').textContent, /2048 × 1536/);
+  change(control('resolution'), 'high');
+  assert.match(control('resolution').selectedOptions[0].textContent, /2048 × 1536/);
+  assert.equal(control('ratio').value, '4:3');
+  find('[data-output-reset]').click();
+  assert.equal(width(), null);
+  assert.equal(control('resolution').value, 'high');
+  assert.equal(submit.disabled, false);
+  change(control('resolution'), 'custom');
+  change(control('lock'), false);
+  change(height(), '1408');
+  change(control('count'), '4');
+  assert.equal(width().value, '2048');
+  assert.match(find('.output-note').textContent, /16:11/);
+  submit.click();
+  await until(() => posts.length === 1);
+  assert.deepEqual(posts[0].outputs[0], { model: v1.model, quality: v1.quality, size: '2048x1408', ratio: 'custom', complexity: 'low' });
+  assert.equal(posts[0].count, 4);
+  assert.equal(posts[0].source, v1.id);
+  assert.equal(posts[0].action, 'reroll');
+  assert.equal(posts[0].prompt, undefined);
+});
+
+test('Agent 精修继承自定义尺寸，切换固定尺寸模型后不提交旧思考强度，保留修改文字', async t => {
+  const version = { ...works[0], ratio: '7:5', size: '1792x1280', customSize: true, quality: 'max', complexity: 'medium' };
+  const { find, control, change, posts } = await parameterStudio(t, [
+    { name: '活动海报', ratio: '1:1', versions: [version], current: version.id, prompt: '主视觉' },
+  ]);
+  find('.canvas-foot [data-act=more]').click();
+  find('dialog [data-act=edit]').click();
+  assert.equal(control('resolution').value, 'custom');
+  assert.equal(find('[data-dimension=width]').value, '1792');
+  assert.equal(control('quality').value, 'max');
+  assert.equal(control('complexity').value, 'medium');
+  find('#instruction').value = '保留标题，降低亮度';
+  change(control('model'), models[1].id);
+  assert.equal(control('complexity'), null);
+  assert.equal(find('[data-dimension=width]'), null);
+  assert.equal(control('quality').value, 'high');
+  assert.equal(control('resolution').disabled, true);
+  find('[data-frame="2:3"]').click();
+  change(control('count'), '2');
+  find('[data-act=runEdit]').click();
+  await until(() => posts.length === 1);
+  assert.equal(posts[0].instruction, '保留标题，降低亮度');
+  assert.deepEqual(posts[0].outputs[0], { model: models[1].id, quality: 'high', size: '1024x1536', ratio: '2:3' });
+  assert.equal(posts[0].count, 2);
+  assert.equal(posts[0].action, 'edit');
+});

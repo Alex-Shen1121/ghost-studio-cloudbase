@@ -4,7 +4,8 @@ import { activeApiKey } from './provider.mjs';
 import { readTask, TASK_LIFETIME } from './tasks.mjs';
 import { agentConfig, askAgent, readAgentImage, validateShot } from './agent-model.mjs';
 import { countError, MAX_IMAGE_COUNT, modelCapabilities } from '../public/image-options.mjs';
-import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, recommendationLimit, REFERENCE_ROLES } from '../public/agent-options.mjs';
+import { imageOutput } from './image-output.mjs';
+import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, outputDefaults, recommendationLimit, REFERENCE_ROLES } from '../public/agent-options.mjs';
 
 const projectKey = (owner, id) => `projects/${owner}/${id}.json`;
 const uuid = () => crypto.randomUUID();
@@ -116,8 +117,8 @@ function applyResult(project, job, result) {
     const original = project.run.action === 'reroll' ? findVersion(shot, job.source) : null;
     const refs = original?.inputs?.refs ?? project.refs.map(ref => ref.id);
     // 画布连线指向抽卡起点。实际传给生图服务的底图单独保留，连续抽卡也沿用同一输入。
-    const items = result.map(({ id, timestamp, model, qualityCode, prompt, ratio, size, parentId, mime }) =>
-      ({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, mime, parentId: original?.id ?? parentId,
+    const items = result.map(({ id, timestamp, model, qualityCode, prompt, ratio, size, customSize, complexity, parentId, mime }) =>
+      ({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, customSize, complexity, mime, parentId: original?.id ?? parentId,
         inputs: { source: parentId, refs, ...(original?.inputs?.removed ? { removed: true } : {}) },
         instruction: job.instruction || original?.instruction || '', ...(original ? { reroll: true } : {}) }));
     if (job.count > 1 || original) {
@@ -201,9 +202,9 @@ async function generateShot(env, owner, project, job, generateImage) {
     source && !job.instruction ? '图 1 是已确认的主视觉，延续主体、材质、光线与风格，按上述要求重新构图。' : '',
     ...project.refs.map((ref, i) => `图 ${i + (source ? 2 : 1)} 用于参考${ref.role}。`),
   ].filter(Boolean).join('\n');
+  // 升级前已入队的任务还没有输出参数快照。
   return generateImage(env, owner, {
-    requestId: job.id, model: original?.model ?? project.settings.imageModel, quality: original?.quality ?? project.settings.quality,
-    ratio: original?.ratio ?? shot.ratio, size: original?.size,
+    requestId: job.id, ...(job.output ?? outputDefaults(shot, project.settings, original)),
     mode: images.length ? 'edit' : 'generate', prompt, count: job.count ?? 1, parentId: source,
   }, { images, projectId: project.id, title: shot.name });
 }
@@ -260,7 +261,7 @@ function options(input, models, shots) {
   return { imageModel: model.id, quality: input.quality, autoReview: input.autoReview === true };
 }
 
-async function startRun(env, session, project, input) {
+async function startRun(env, session, project, input, getModels) {
   const { action, index } = input, shot = project.shots[index];
   const jobs = [];
   const add = (kind, position, blocked = false, details) => {
@@ -279,6 +280,16 @@ async function startRun(env, session, project, input) {
     add('chat', index, false, { source });
   } else {
     if (input.confirm !== true) throw invalid('请先确认本次任务。');
+    const models = ['generate', 'edit', 'reroll'].includes(action) ? await getModels() : [];
+    if (input.outputs !== undefined && (!Array.isArray(input.outputs) || input.outputs.length !== project.shots.length)) {
+      throw invalid('请按创作计划设置每张图的输出参数。');
+    }
+    const outputFor = (i, version) => {
+      const values = input.outputs === undefined ? outputDefaults(project.shots[i], project.settings, version) : input.outputs[i];
+      const model = models.find(item => item.id === values?.model);
+      if (!model) throw invalid(`第 ${i + 1} 张的生图模型不可用，请重新选择。`);
+      return imageOutput(values, model);
+    };
     if (action === 'generate') {
       if (!['main', 'all', 'one'].includes(input.scope)) throw invalid('请选择本次要生成的图片。');
       const counts = input.counts === undefined ? project.shots.map(() => input.count === undefined ? 1 : input.count) : input.counts;
@@ -289,14 +300,17 @@ async function startRun(env, session, project, input) {
       const autoReview = project.settings.autoReview && input.scope !== 'main';
       project.shots.forEach((item, i) => {
         if (item.current || item.candidates || (input.scope === 'main' && i !== 0) || (input.scope === 'one' && i !== index)) return;
+        const output = outputFor(i);
         // 多张主图须先选定底图，衍生图的数量留到下一次确认，不提前计费。
         if (i > 0 && !main.current && counts[0] > 1) {
           item.plannedCount = counts[i];
+          item.plannedOutput = output;
           return;
         }
         delete item.plannedCount;
+        delete item.plannedOutput;
         item.error = '';
-        add('image', i, i > 0 && !main.current, { count: counts[i], autoReview });
+        add('image', i, i > 0 && !main.current, { count: counts[i], autoReview, output });
       });
       if (!jobs.length) throw invalid('所选图片已经完成，未重复生成。');
       if (autoReview) {
@@ -312,8 +326,8 @@ async function startRun(env, session, project, input) {
       if (countError(count)) throw invalid(countError(count));
       if (action === 'edit' && (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > 4000)) throw invalid('请填写 1 到 4000 字的修改要求。');
       shot.error = '';
-      add('image', index, false, { source: original.id, count,
-        ...(action === 'reroll' ? { model: original.model } : { instruction: input.instruction.trim() }) });
+      add('image', index, false, { source: original.id, count, output: outputFor(index, original),
+        ...(action === 'edit' ? { instruction: input.instruction.trim() } : {}) });
     } else if (action === 'recommend' || action === 'keep') {
       const batch = shot?.candidates;
       if (!batch || batch.id !== input.batchId) throw conflict();
@@ -364,7 +378,7 @@ async function startRun(env, session, project, input) {
     reroll: '同词抽卡', recommend: '候选图推荐', keep: '处理保留的图片', summary: '总结画面变化' }[action];
   project.run = { jobs, authVersion: session.user.version, config: { model, effort }, action, stopped: false };
   project.activity = { id: uuid(), kind: 'agent', projectId: project.id, started: now(), prompt: project.title + ' · ' + label,
-    model: jobs[0].kind === 'image' ? jobs[0].model ?? project.settings.imageModel : model };
+    model: jobs[0].output?.model ?? model };
   advance(project);
   return jobs.filter(job => job.state === 'queued');
 }
@@ -454,6 +468,7 @@ export async function agentRequest(env, session, id, input, getModels) {
     }
     case 'shot':
       if (!shot || shot.current || shot.candidates) throw invalid('只能修改尚未生成的计划项。');
+      if (shot.ratio !== input.ratio) delete shot.plannedOutput;
       Object.assign(shot, validateShot(input, modelCapabilities(project.settings.imageModel).ratios), { error: '' });
       project.planVersion++;
       break;
@@ -471,7 +486,7 @@ export async function agentRequest(env, session, id, input, getModels) {
       break;
     }
     default:
-      jobs = await startRun(env, session, project, input);
+      jobs = await startRun(env, session, project, input, getModels);
   }
   project.requests.push(input.requestId);
   const saved = await save(bucket, owner, project, revision);

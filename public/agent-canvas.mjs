@@ -1,3 +1,5 @@
+import { imageRatio } from './agent-options.mjs';
+
 // 坐标以画布中心为基准。各画面按真实宽高比装入不同大小的区域，保留标题空间。
 export function positionShots(shots, width, height) {
   const count = shots.length, cx = width / 2, cy = height / 2 + 12;
@@ -28,14 +30,14 @@ export function positionShots(shots, width, height) {
 }
 
 // 每个版本对应一个节点。只有未出图的计划项使用占位节点。
-export function canvasNodes(shots) {
+export function canvasNodes(shots, jobs = []) {
   return shots.flatMap((shot, index) => {
     const nodes = shot.versions.map((version, order) => ({
-      shot, index, version, order, ratio: shot.ratio, key: version.id, parentId: version.parentId,
+      shot, index, version, order, ratio: version.ratio || shot.ratio, key: version.id, parentId: version.parentId,
     }));
-    const batch = shot.candidates;
+    const batch = shot.candidates, output = jobs.find(job => job.kind === 'image' && job.index === index)?.output;
     if (batch || !nodes.length) nodes.push({
-      shot, index, batch, order: nodes.length, ratio: shot.ratio, key: batch?.id || 'plan-' + index,
+      shot, index, batch, order: nodes.length, ratio: imageRatio(shot, null, output), key: batch?.id || 'plan-' + index,
       parentId: batch ? batch.items[0].parentId : index ? shots[0].current || 'plan-0' : null,
     });
     return nodes;

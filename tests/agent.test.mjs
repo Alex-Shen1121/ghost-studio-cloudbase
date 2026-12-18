@@ -552,7 +552,9 @@ test('每节点 1–10 张，主图先选再衍生，AI 推荐不超过实际候
   await command(p, 'generate', { ...generate, counts: [1, 11, 1, 1] }, 400);
   assert.equal(queue.length, 0);
   mock.image = body => Response.json({ data: Array.from({ length: body.n }, () => ({ b64_json: photo })), usage });
-  await command(p, 'generate', { ...generate, counts: [10, 3, 2, 1], autoRecommend: false });
+  const outputs = p.shots.map(shot => ({ model: imageModel, quality: 'high', ratio: shot.ratio }));
+  outputs[1] = { model: imageModel, quality: 'medium', ratio: '21:9', size: '2016x864', complexity: 'low' };
+  await command(p, 'generate', { ...generate, counts: [10, 3, 2, 1], outputs, autoRecommend: false });
   assert.equal(queue.length, 1);
   const job = queue.shift();
   await work(job);
@@ -565,6 +567,8 @@ test('每节点 1–10 张，主图先选再衍生，AI 推荐不超过实际候
   assert.equal(shotStatus(p.shots[0]), '待选图');
   assert.equal(p.shots[0].versions.length, 0);
   assert.equal(p.shots[1].plannedCount, 3);
+  assert.deepEqual(p.shots[1].plannedOutput, outputs[1]);
+  assert.equal(canvasNodes(p.shots)[1].ratio, '21:9');
   assert.equal((await api('budget')).imageCount, 10);
   await command(p, 'generate', generate, 400);
   const target = { index: 0, batchId: batch.id, confirm: true };
@@ -601,6 +605,8 @@ test('每节点 1–10 张，主图先选再衍生，AI 推荐不超过实际候
   await Promise.all(queue.splice(0).map(work));
   p = await read(p);
   assert.equal(p.shots[1].candidates.recommendations[0].id, p.shots[1].candidates.items[1].id);
+  assert.equal(p.shots[1].plannedOutput, undefined);
+  assert.ok(p.shots[1].candidates.items.every(item => item.size === '2016x864' && item.complexity === 'low' && item.quality === 'medium'));
   assert.equal(p.shots[2].candidates.recommendations, undefined);
   assert.equal(p.shots[3].versions[0].changeSummary, '改为海报构图');
   assert.equal(p.shots[3].versions[0].parentId, ids[2]);
@@ -917,4 +923,87 @@ test('多节点各自自动推荐，失败或停止时保留已生成候选，�
   assert.equal(p.run.jobs.find(item => item.kind === 'recommend' && item.index === 2).state, 'skipped');
   assert.equal(calls.filter(call => call.body.text?.format.name === 'agent_recommend').length, 1);
   assert.equal(queue.length, 0);
+});
+
+test('Agent 逐节点确认生图参数，入队前拒绝错误组合，工作线程按确认尺寸和模型出图', async t => {
+  const { create, send, command, read, work, calls, queue, api } = await setup(t);
+  let p = await send(await create());
+  const outputs = [
+    { model: imageModel, quality: 'xhigh', ratio: '16:9', size: '3840x2160', complexity: 'low' },
+    { model: 'gpt-image-1.5', quality: 'medium', ratio: '1:1', size: '1024x1024' },
+    { model: imageModel, quality: 'low', ratio: 'custom', size: '1600x1200', complexity: 'medium' },
+    { model: imageModel, quality: 'high', ratio: '2:3', size: '1344x2016', complexity: 'high' },
+  ];
+  const generate = { scope: 'all', confirm: true };
+  for (const invalid of [
+    { model: 'unknown-model' }, { model: 'gpt-6.2-sol' }, { size: '1024x1024' }, { ratio: 'auto' }, { quality: 'highest' },
+    { complexity: 'xhigh' }, { ratio: 'custom', size: '1001x1024' }, { ratio: 'custom', size: '3824x3824' },
+    { ...outputs[1], complexity: 'high' }, { ...outputs[1], ratio: 'custom' },
+  ]) {
+    await command(p, 'generate', { ...generate, outputs: [{ ...outputs[0], ...invalid }, ...outputs.slice(1)] }, 400);
+  }
+  await command(p, 'generate', { ...generate, outputs: [outputs[0]] }, 400);
+  await command(p, 'generate', { ...generate, outputs: [outputs[0], null, ...outputs.slice(2)] }, 400);
+  assert.equal(queue.length, 0);
+  assert.equal((await read(p)).revision, p.revision);
+  const queued = await command(p, 'generate', { ...generate, outputs });
+  assert.deepEqual(queued.run.jobs.map(j => j.output), outputs);
+  assert.deepEqual(canvasNodes(queued.shots, queued.run.jobs).map(node => node.ratio), ['16:9', '1:1', '4:3', '2:3']);
+  await work();
+  while (queue.length) await work();
+  p = await read(p);
+  assert.equal(p.activity.state, 'done');
+  assert.deepEqual(p.settings, settings);
+  const requests = calls.filter(c => c.url.includes('/images/')).map(c => c.body);
+  assert.equal(requests.length, 4);
+  outputs.forEach((expected, i) => {
+    const { model, quality, size, complexity } = expected, payload = requests[i];
+    assert.deepEqual([payload.model, payload.size, payload.quality, payload.complexity], [model, size, quality, complexity]);
+    const v = p.shots[i].versions[0];
+    assert.deepEqual([v.model, v.size, v.quality, v.complexity], [model, size, quality, complexity ?? null]);
+  });
+  assert.equal(p.shots[2].versions[0].customSize, true);
+  assert.deepEqual(canvasNodes(p.shots).map(node => node.ratio), ['16:9', '1:1', '4:3', '2:3']);
+  assert.equal((await api('budget')).imageCount, 4);
+});
+
+test('修改和抽卡继承所选历史版本，切换画幅只作用于本批，原提示词和底图不变', async t => {
+  const { create, send, command, read, work, calls, queue } = await setup(t);
+  let p = await send(await create());
+  const first = { model: imageModel, quality: 'max', ratio: 'custom', size: '1600x1200', complexity: 'low' };
+  await command(p, 'generate', { scope: 'main', confirm: true, outputs: [first, null, null, null] });
+  await work();
+  p = await read(p);
+  const v1 = p.shots[0].versions[0];
+  await command(p, 'edit', { source: v1.id, index: 0, instruction: '调暖', confirm: true });
+  await work();
+  const editPayload = calls.at(-1).body;
+  assert.deepEqual([editPayload.size, editPayload.quality, editPayload.complexity], [first.size, first.quality, first.complexity]);
+  p = await read(p);
+  const v2 = p.shots[0].versions[1];
+  const overrides = { model: 'gpt-image-1.5', quality: 'medium', ratio: '2:3', size: '1024x1536' };
+  const reroll = { source: v2.id, index: 0, count: 2, confirm: true };
+  await command(p, 'reroll', { ...reroll, outputs: [{ ...overrides, complexity: 'low' }, null, null, null] }, 400);
+  assert.equal(queue.length, 0);
+  await command(p, 'reroll', { ...reroll, outputs: [overrides, null, null, null] });
+  await work();
+  const payload = calls.at(-1).body;
+  assert.equal(payload.prompt, editPayload.prompt);
+  assert.ok(payload.images[0].image_url === editPayload.images[0].image_url);
+  assert.deepEqual([payload.model, payload.size, payload.quality, payload.complexity, payload.n], [overrides.model, overrides.size, overrides.quality, undefined, 2]);
+  p = await read(p);
+  const batch = p.shots[0].candidates, third = batch.items[0];
+  assert.equal(third.ratio, '2:3');
+  assert.equal(canvasNodes(p.shots).find(n => n.batch).ratio, '2:3');
+  p = await command(p, 'keep', { batchId: batch.id, index: 0, workIds: [third.id], current: third.id, confirm: true });
+  assert.deepEqual(p.shots[0].versions.slice(0, 2), [v1, v2]);
+  assert.deepEqual(canvasNodes(p.shots).filter(n => n.index === 0).map(n => n.ratio), ['4:3', '4:3', '2:3']);
+  const landscape = { model: imageModel, ratio: '16:9', quality: 'low', size: '2048x1152', complexity: 'medium' };
+  await command(p, 'edit', { source: v1.id, index: 0, instruction: '换背景', outputs: [landscape, null, null, null], confirm: true });
+  await work();
+  p = await read(p);
+  assert.equal(p.shots[0].versions[3].size, landscape.size);
+  assert.equal(p.shots[0].versions[3].parentId, v1.id);
+  assert.equal(p.shots[0].current, third.id);
+  assert.equal(p.shots[0].versions[3].complexity, 'medium');
 });

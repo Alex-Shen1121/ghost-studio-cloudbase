@@ -2,17 +2,18 @@ import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 import { ApiError, safeErrorDetails } from './errors.mjs';
 import { changeInvites, inviteOverview } from './invites.mjs';
 import { activeApiKey, providerInfo, saveProvider } from './provider.mjs';
-import { modelCapabilities, sizeError, ratioOf, dimensions, countError } from '../public/image-options.mjs';
+import { modelCapabilities, ratioOf, countError } from '../public/image-options.mjs';
 import { readAccountSession, authenticate, logoutAccount, updateAccount, publicAccount, setAccountEnabled } from './accounts.mjs';
 import { listPosts, shareWork, unshareWork, squareAsset, sharedIds } from './square.mjs';
 import { budgetInfo, saveBudget, probeBilling, recordUsage } from './budget.mjs';
 import { accountStatistics, retainWorkHistory } from './account-stats.mjs';
 import { accountHistory, accountImage } from './account-history.mjs';
 import { compareWorks } from '../public/work-selection.mjs';
-import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
+import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, supportsGif } from '../public/media-options.mjs';
 import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset, analysisTasks, cancelAnalysis } from './prompt-factory.mjs';
 import { optimizerAdmin, optimizePrompt } from './prompt-optimizer.mjs';
 import { agentAdmin } from './agent-model.mjs';
+import { imageOutput } from './image-output.mjs';
 import { agentRequest } from './agent.mjs';
 import { gifInfo } from './gif.mjs';
 import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
@@ -117,16 +118,7 @@ export function imagePayload(input, model, owner) {
   if (countError(input.count)) throw new ApiError(400, 'invalid_count', countError(input.count));
   const outputFormat = input.outputFormat ?? 'jpeg', gif = outputFormat === 'gif';
   if (!['jpeg', 'gif'].includes(outputFormat) || (gif && !supportsGif(model.id))) throw new ApiError(400, 'invalid_format', '所选模型不支持这个输出格式，GIF 需要 GPT Image 2.6。');
-  if (!gif && !model.ratios.includes(input.ratio) && !(model.customSize && input.ratio === 'custom')) throw new ApiError(400, 'invalid_ratio', '所选模型不支持这个比例。');
-  const size = gif ? 'auto' : input.size === undefined ? model.sizes[input.ratio] : input.size;
-  if (gif && input.size !== undefined && input.size !== 'auto') throw new ApiError(400, 'invalid_size', 'GIF 请使用自动尺寸，由模型按帧数和数量选择合适的分辨率。');
-  const error = gif ? gifError(input.frameCount ?? GIF_DEFAULTS.frameCount, input.frameDurationMs ?? GIF_DEFAULTS.frameDurationMs) : sizeError(size, model);
-  if (error) throw new ApiError(400, gif ? 'invalid_animation' : 'invalid_size', error);
-  if (!gif && input.ratio !== 'custom') {
-    const [a, b] = input.ratio.split(':').map(Number), value = dimensions(size);
-    if (value.width * b !== value.height * a) throw new ApiError(400, 'invalid_size', '图片尺寸与所选比例不一致。');
-  }
-  if (!model.qualities.includes(input.quality)) throw new ApiError(400, 'invalid_quality', '所选模型不支持这个画质。');
+  const { size, complexity } = imageOutput(input, model, gif);
   if (!['generate', 'edit'].includes(input.mode)) throw new ApiError(400, 'invalid_mode', '请选择生图或编辑模式。');
   if (input.images !== undefined && (!Array.isArray(input.images) || input.images.length > MAX_REFERENCE_IMAGES || input.image !== undefined)) throw new ApiError(400, 'invalid_references', `参考图格式不正确，最多支持 ${MAX_REFERENCE_IMAGES} 张。`);
   const images = input.images ?? (input.image ? [input.image] : []);
@@ -140,8 +132,7 @@ export function imagePayload(input, model, owner) {
   const payload = { model: model.id, prompt: input.prompt.trim(), n: input.count, size, quality: input.quality, output_format: outputFormat, safety_identifier: owner };
   if (gif) { payload.frame_count = input.frameCount ?? GIF_DEFAULTS.frameCount; payload.frame_duration_ms = Math.round((input.frameDurationMs ?? GIF_DEFAULTS.frameDurationMs) / 10) * 10; }
   else payload.output_compression = 90;
-  if (input.complexity !== undefined && (!model.complexities?.includes(input.complexity))) throw new ApiError(400, 'invalid_complexity', '所选模型不支持这个思考强度。');
-  if (model.complexities?.length) payload.complexity = input.complexity || 'high';
+  if (complexity) payload.complexity = complexity;
   if (references.length) payload.images = references;
   if (mask) payload.mask = mask;
   return payload;

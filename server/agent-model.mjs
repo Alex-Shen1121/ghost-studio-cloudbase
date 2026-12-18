@@ -1,7 +1,7 @@
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
 import { analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE } from '../public/factory-options.mjs';
-import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion, findVersion, recommendationLimit, versionNumber } from '../public/agent-options.mjs';
+import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion, findVersion, imageRatio, recommendationLimit, versionNumber } from '../public/agent-options.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 
@@ -138,8 +138,11 @@ function agentInput(project, job) {
         version: source ? versionNumber(project.shots[index], source) : null,
         reference: reference ? project.refs.findIndex(ref => ref.id === reference) + 1 : null,
       })),
-      plan: project.shots.map((item, i) => ({ number: i + 1, name: item.name, ratio: item.ratio, prompt: item.prompt,
-        lastEdit: (item === shot ? target : currentVersion(item))?.instruction || '', generated: !!item.current })),
+      plan: project.shots.map((item, i) => {
+        const version = item === shot ? target : currentVersion(item);
+        return { number: i + 1, name: item.name, ratio: imageRatio(item, version), prompt: item.prompt,
+          lastEdit: version?.instruction || '', generated: !!item.current };
+      }),
       selected: shot ? job.index + 1 : null,
     }),
   };

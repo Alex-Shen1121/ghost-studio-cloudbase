@@ -1005,3 +1005,71 @@ button[disabled]{pointer-events:none}
   .canvas-foot [data-act=download]{display:none}
   .pick-options .grow{display:none}
 }
+
+/* 生成、修改和同词抽卡共用参数面板。 */
+.generation-modal{width:min(590px,calc(100% - 28px));max-height:94dvh}
+.generation-modal .form{gap:13px}
+.generation-modal .modal-core{padding:16px 22px}
+.generation-modal .modal-foot{padding:12px 22px;background:#fff}
+.generation-modal .source-head>.photo{width:40px}
+.generation-modal .source-head{gap:12px}
+.generation-modal .source-head p{margin-top:2px}
+.generation-modal .tiny{margin:0}
+.generation-modal .source-prompt{color:var(--sub);font-size:13px}
+.generation-modal summary{cursor:pointer;color:var(--pink);width:fit-content}
+.generation-modal .source-prompt textarea{margin-top:8px}
+.generation-modal .field textarea{min-height:66px;padding:8px 10px}
+.output-price{display:flex;flex-direction:column;align-items:flex-start;margin-right:auto;min-width:0}
+.output-price small{font-size:12px;color:var(--sub)}
+.output-price strong{font-size:17px;line-height:1.35;font-variant-numeric:tabular-nums}
+.output-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-bottom:15px}
+.output-tabs button{min-width:0;padding:8px 10px;display:flex;gap:2px;flex-direction:column;text-align:left;border-radius:8px;border:1px solid var(--line);font-weight:550}
+.output-tabs button span{font-size:13px;max-width:100%}
+.output-tabs button small{font-size:12px;color:var(--sub);font-weight:400}
+.output-row:not([hidden]){display:grid;gap:11px;border-top:1px solid var(--light);padding-top:12px}
+.output-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--sub);font-size:13px;font-weight:500}
+.output-heading strong{font-size:14px}
+.output-heading .link{min-height:20px}
+.output-models,.output-size,.output-dimensions{display:flex;gap:12px;align-items:flex-end}
+.output-row label:not(.checkline){display:flex;flex-direction:column;font-size:13px;color:var(--sub);gap:5px;min-width:0;flex:1}
+.output-models label.output-model,.output-size label:first-child{flex:2.25}
+.output-row select,.output-row input[type=number]{appearance:auto;min-width:0;width:100%;border:1px solid #dce0e7;background:white;font:inherit;font-size:14px;color:var(--ink);border-radius:7px;padding:0 9px;min-height:38px;font-variant-numeric:tabular-nums}
+.output-row select{cursor:pointer;white-space:nowrap;text-overflow:ellipsis}
+.output-row select:disabled{background:var(--paper);color:var(--sub);cursor:default;opacity:1}
+.output-row .output-heading select{width:auto;max-width:158px;color:var(--sub);font-size:12px;min-height:26px;padding:0 4px;border-color:transparent;background:transparent;text-align:right}
+.output-row .output-heading select.active{color:var(--pink);background:var(--blush)}
+.output-aspects{display:grid;gap:5px}
+.output-ratios{display:grid;grid-auto-columns:1fr;grid-auto-flow:column;gap:7px}
+.output-ratios button{display:flex;align-items:center;justify-content:center;gap:6px;color:var(--sub);height:42px;border:1px solid #dce0e7;border-radius:7px;font-size:13px;font-weight:500}
+.output-ratios button span{display:grid;place-items:center;width:21px;height:21px}
+.output-ratios i{display:block;border-radius:2px;border:1.5px solid currentColor}
+.output-tabs button:hover,.output-ratios button:hover{border-color:#cf8da9}
+.output-tabs [aria-pressed=true],.output-ratios [aria-pressed=true]{color:var(--pink);border-color:var(--pink);background:var(--blush)}
+.output-tabs .invalid small{color:#b9233e}
+.output-dimensions>span{line-height:38px;color:var(--quiet)}
+.output-dimensions .checkline{height:38px;flex:none}
+.output-note{font-size:12px;color:var(--sub);line-height:1.55;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.output-note.bad{color:#b9233e}
+.scrubinner .over>.photo{height:100%}
+@media(max-width:570px){
+  .generation-modal{width:calc(100% - 16px)}
+  .generation-modal .modal-core{padding:12px 15px}
+  .generation-modal .modal-foot{padding:10px 14px;gap:6px}
+  .generation-modal .modal-foot .btn{padding:0 10px;font-size:13px}
+  .generation-modal .form{gap:10px}
+  .output-models{flex-wrap:wrap;gap:9px}
+  .output-models label.output-model{flex:1 0 100%}
+  .output-size,.output-dimensions{gap:7px}
+  .output-row select,.output-row input[type=number]{font-size:14px;padding:0 6px}
+  .output-ratios{gap:4px}
+  .output-ratios button{flex-direction:column;gap:3px;font-size:12px;height:52px}
+  .output-price small,.output-tabs button small{font-size:11px}
+  .output-price strong{font-size:15px}
+  .output-tabs button{padding:7px}
+  .output-dimensions .checkline{font-size:12px;gap:5px}
+}
+@media(max-width:355px){
+  .generation-modal .modal-foot .btn{padding:0 7px;font-size:12px}
+  .generation-modal .modal-foot{padding:9px 10px}
+  .output-size label:first-child{flex:2.6}
+}
