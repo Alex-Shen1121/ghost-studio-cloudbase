@@ -89,7 +89,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       if (run.stopped) return '已停止后续任务，等待在途结果';
       if (run.action === 'message') return '正在整理创作方案…';
       const jobs = run.jobs.filter(job => ['queued', 'running'].includes(job.state));
-      if (run.action === 'recommend') return 'AI 正在比较候选图…';
+      if (jobs.some(job => job.kind === 'recommend')) return jobs.some(job => job.kind === 'image') ? '正在生成和推荐候选图…' : 'AI 正在比较候选图…';
       if (run.action === 'reroll') return `正在用原提示词生成 ${run.jobs[0].count} 张候选图…`;
       if (jobs.some(job => job.kind === 'summary')) return 'AI 正在总结画面变化…';
       if (run.action === 'edit') return '正在生成新版本…';
@@ -196,9 +196,10 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         const i = Number(dialog.dataset.index);
         if (next.shots[i]?.candidates) showCandidates(i);
         else dialog.close();
-      } else if (!dialog.open && !draft.text && !agentBusy(project)) {
-        if (awaiting() >= 0 && agentBusy(old) && ['generate', 'edit', 'reroll'].includes(next.run.action)) showCandidates(awaiting());
-        else if (candidate >= 0 && layout !== 'A') compare(candidate, next.shots[candidate].pending);
+      } else if (!dialog.open && !draft.text) {
+        const arrived = next.shots.findIndex((shot, i) => shot.candidates && shot.candidates.id !== old.shots[i]?.candidates?.id);
+        if (arrived >= 0) showCandidates(arrived);
+        else if (!agentBusy(project) && candidate >= 0 && layout !== 'A') compare(candidate, next.shots[candidate].pending);
       }
     }).catch(error => { if (token === epoch) { issue = error.message; paint(); } })
       .finally(() => { if (token === epoch) syncing = false; });
@@ -622,6 +623,11 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
   function refreshEstimate() {
     const fields = [...dialog.querySelectorAll('.output-count')];
+    const mainFirst = fields.length > 1 && fields[0].dataset.i === '0' && Number(fields[0].value) > 1;
+    const limits = (mainFirst ? fields.slice(0, 1) : fields).map(field => recommendationLimit(Number(field.value))).filter(Boolean);
+    $('#recommendOption').hidden = !limits.length;
+    $('#recommendHint').textContent = limits.length === 1 ? `最多推荐 ${limits[0]} 张，按对话模型实际用量另计。` :
+      `按节点分别推荐，最多为各组张数的三分之一，按对话模型实际用量另计。`;
     if (dialog.dataset.kind === 'reroll') {
       const field = fields[0], submit = dialog.querySelector('[data-act="runReroll"]');
       const version = findVersion(project.shots[field.dataset.i], submit.dataset.v);
@@ -631,7 +637,6 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       return;
     }
     const editing = dialog.dataset.kind === 'edit';
-    const mainFirst = !editing && fields.length > 1 && fields[0].dataset.i === '0' && Number(fields[0].value) > 1;
     const output = [];
     fields.forEach((field, i) => {
       const deferred = mainFirst && i > 0;
@@ -641,13 +646,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     $('#outputCost').textContent = estimate(output);
     $('#outputTotal').textContent = output.length + ' 张';
     $('#countHint').textContent = mainFirst ? '先选定主图，再单独确认其余节点。下方只计算本次主图用量。' :
-      fields.some(field => Number(field.value) > 1) ? '多张结果可勾选保留，也可先请 AI 推荐。所有生成结果均计入用量。' :
+      fields.some(field => Number(field.value) > 1) ? '多张结果可勾选保留。所有生成结果均计入用量。' :
         editing ? '新图会保留为独立版本，可与当前版本对比。' : '每个节点可生成 1–10 张。';
     const submit = dialog.querySelector('[data-act="run"],[data-act="runEdit"]');
     submit.textContent = (mainFirst ? '先生成主图 ' : '确认生成 ') + output.length + ' 张';
     const summary = $('#summaryOption');
     if (summary) summary.hidden = !fields.some((field, i) => (!mainFirst || !i) && (editing || Number(field.dataset.i) > 0) && field.value === '1');
   }
+  const recommendOption = '<div id="recommendOption" hidden><label class="checkline"><input type="checkbox" id="autoRecommend" checked>生成后由 AI 自动推荐</label><p class="tiny" id="recommendHint"></p></div>';
   const summaryOption = () => '<div id="summaryOption"><label class="checkline"><input type="checkbox" id="autoSummary" checked>AI 对比前后图片，生成连线摘要</label><p class="tiny">按对话模型实际用量另计。多张候选在选留时确认。</p></div>';
   const summarize = () => !!$('#autoSummary')?.checked && !$('#summaryOption').hidden;
 
@@ -659,7 +665,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     show('confirm', scope === 'main' ? '先生成主视觉' : completed().length ? '确认补充生成' : '确认生成', `<div class="form">
       <p>${scope === 'main' ? '本次只生成主图。确认画面后，再决定是否制作其他图片。' : completed().length ? '只提交以下未完成项，成功图片会保留。' : items.length > 1 ? '先生成主视觉，再使用主图作为参考制作衍生图。' : '将根据已确认的提示词制作这张图。'}</p>
       <div class="confirm-items">${items.map(item => `<div><span>${at(item) + 1}　${esc(item.name)}<small class="shot-spec">${item.ratio} · ${esc(model()?.sizes[item.ratio] || '尺寸不可用')} · 单张 ${estimate([item])}</small></span>${countInput(at(item), item.plannedCount)}</div>`).join('')}</div>
-      <p class="tiny" id="countHint"></p>
+      <p class="tiny" id="countHint"></p>${recommendOption}
       ${items.some(item => item.error) ? '<p class="bad">上次请求可能已经计费，请先核对我的作品与项目用量。补做会作为新请求计费。</p>' : ''}
       <div class="lineprice"><span>${esc(modelName(project.settings.imageModel))} · ${esc(quality(project.settings.quality))}画质</span><b id="outputTotal"></b></div>
       ${project.settings.autoReview && scope !== 'main' ? '<p class="tiny">自动质检已开启，每个节点只检查采用的图片，选留后开始检查。</p>' : ''}
@@ -702,7 +708,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       ${!version.inputs && refCount ? '<p class="amber">旧版本没有保存参考图清单，将使用当前项目的上传参考图。</p>' : ''}
       ${version.inputs?.removed ? '<p class="amber">已移除的参考图不会重新带入。</p>' : ''}
       ${available ? '' : '<p class="bad">原生图模型当前不可用，无法原样抽卡。</p>'}
-      <div class="lineprice"><span>抽卡数量</span>${countInput(i, 3)}</div>
+      <div class="lineprice"><span>抽卡数量</span>${countInput(i, 3)}</div>${recommendOption}
       <div class="sum"><span>图片输出预估</span><strong id="outputCost"></strong></div>
       <p class="tiny">所有生成结果均计入用量，输入费用另计。保留前不会切换当前版本。</p></div>`,
     close() + btn('runReroll', '确认抽卡', '', 'primary', `${attr(i)} data-v="${source}" ${available ? disabled() : 'disabled'}`));
@@ -720,7 +726,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         <p>${shot.ratio} · ${esc(quality(project.settings.quality))}画质 · ${esc(modelName(project.settings.imageModel))}</p></div></div>
       <label class="field">修改要求<textarea rows="5" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
       <div class="lineprice"><span>生成数量</span>${countInput(i)}</div>
-      <p class="tiny" id="countHint"></p>${summaryOption()}
+      <p class="tiny" id="countHint"></p>${recommendOption}${summaryOption()}
       <div class="sum"><span><b id="outputTotal"></b> · 图片输出预估</span><strong id="outputCost"></strong></div>
       ${shot.error ? '<p class="bad">上次请求可能已经计费，请核对作品和用量后再确认。</p>' : ''}
       <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成，采用前仍使用 V${versionNumber(shot, shot.current)}。所有旧版都会保留，输入费用另计。</p></div>`,
@@ -732,14 +738,15 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const shot = project.shots[i], batch = shot.candidates;
     const { items, recommendations = [] } = batch, limit = recommendationLimit(items.length);
     if (!selections.has(batch.id)) selections.set(batch.id, { ids: new Set(), current: shot.current, summarize: true });
-    const running = agentBusy(project) && project.run.action === 'recommend' && project.run.jobs[0].index === i;
-    const failed = project.activity?.state === 'failed' && project.run.action === 'recommend' && project.run.jobs[0].index === i;
+    const job = project.run?.jobs.find(job => job.kind === 'recommend' && job.index === i);
+    const running = ['queued', 'running', 'blocked'].includes(job?.state);
+    const failed = job?.state === 'failed';
     dialog.dataset.index = i;
     show('candidates', shot.name + ' · ' + items.length + ' 张候选图', `<div class="pick-panel">
       <div class="pick-intro"><div><h3>${running ? 'AI 正在比较候选图…' : recommendations.length ? 'AI 推荐了 ' + recommendations.length + ' 张' : '勾选要加入画布的图片'}</h3>
-        <p class="tiny">${recommendations.length ? '推荐只作参考，最终由你选择。' : limit ? `可请 ${esc(modelName(config.model))} 推荐至多 ${limit} 张，按对话模型实际用量计费。` : '至少有 3 张候选图时可使用 AI 推荐。'}</p></div>
-        ${recommendations.length ? btn('usePicks', '勾选推荐', 'ai', 'small', attr(i)) : limit ? btn('recommend', 'AI 推荐', running ? 'spinner' : 'ai', 'small rose', `${attr(i)} ${disabled()}`) : ''}</div>
-      ${failed ? `<p class="bad">${esc(project.activity.message)} 可手动选图，再次推荐会重新计费。</p>` : ''}
+        <p class="tiny">${running ? '推荐完成后会自动显示理由，不改变你的勾选。' : recommendations.length ? '推荐只作参考，最终由你选择。' : limit ? `可请 ${esc(modelName(config.model))} 推荐至多 ${limit} 张，按对话模型实际用量计费。` : '至少有 3 张候选图时可使用 AI 推荐。'}</p></div>
+        ${running ? ic('spinner', 18, 'rose') : recommendations.length ? btn('usePicks', '勾选推荐', 'ai', 'small', attr(i)) : limit ? btn('recommend', failed ? '重新推荐' : 'AI 推荐', 'ai', 'small rose', `${attr(i)} ${disabled()}`) : ''}</div>
+      ${failed ? `<p class="bad">${esc(job.error)} 可手动选图，再次推荐会重新计费。</p>` : ''}
       ${items.length < batch.requested ? `<p class="amber">请求 ${batch.requested} 张，已保存 ${items.length} 张。没有自动补做，请核对用量。</p>` : ''}
       <div class="pick-grid" style="--count:${Math.min(5, items.length)}">${items.map((item, j) => {
         const match = recommendations.find(rec => rec.id === item.id);
@@ -994,7 +1001,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'run': {
         const counts = project.shots.map(() => 1);
         for (const field of dialog.querySelectorAll('.output-count')) counts[field.dataset.i] = Number(field.value);
-        return command('generate', { scope: v, index: i, counts, summarize: summarize(), confirm: true });
+        return command('generate', { scope: v, index: i, counts, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
       }
       case 'candidates': return showCandidates(i);
       case 'inspectPick': {
@@ -1058,9 +1065,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'fix': return edit(i, currentVersion(shot).review.suggestion, shot.current);
       case 'edit': return edit(i, '', v);
       case 'reroll': return reroll(i, v);
-      case 'runReroll': return command('reroll', { index: i, source: v, count: Number($('.output-count').value), confirm: true });
+      case 'runReroll': return command('reroll', { index: i, source: v, count: Number($('.output-count').value), autoRecommend: $('#autoRecommend').checked, confirm: true });
       case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value,
-        count: Number($('.output-count').value), summarize: summarize(), confirm: true });
+        count: Number($('.output-count').value), autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
       case 'compare': compareMode = 'split'; return compare(i, v);
       case 'sideBySide':
       case 'slider': compareMode = act === 'slider' ? 'slider' : 'split'; return compare(i, compareId);

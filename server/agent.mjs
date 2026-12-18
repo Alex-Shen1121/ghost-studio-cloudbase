@@ -53,14 +53,22 @@ function advance(project) {
   const images = jobs.filter(job => job.kind === 'image');
   const ready = [];
   for (const job of jobs.filter(item => item.state === 'blocked')) {
-    if (job.kind !== 'image' && images.some(active)) continue;
-    if (job.kind === 'image' && images.some(item => item.index === 0 && active(item))) continue;
-    const source = project.shots[job.kind === 'image' ? 0 : job.index];
-    if (job.kind === 'summary') {
+    // 推荐只等待本节点的成图。批次可能只保存了部分结果，按实际张数决定是否调用模型。
+    if (job.kind === 'recommend') {
+      if (images.some(item => item.index === job.index && active(item))) continue;
+      const batch = project.shots[job.index].candidates;
+      if (!batch || !recommendationLimit(batch.items.length)) { job.state = 'skipped'; continue; }
+    } else if (job.kind === 'summary') {
+      if (images.some(active)) continue;
       job.targets = images.filter(image => image.state === 'done' && image.count === 1)
         .map(image => project.shots[image.index].versions.at(-1)).filter(version => version.parentId).map(version => version.id);
+      if (!job.targets.length) { job.state = 'skipped'; continue; }
+    } else {
+      if (job.kind === 'review' && images.some(active)) continue;
+      if (job.kind === 'image' && images.some(item => item.index === 0 && active(item))) continue;
+      if (!project.shots[job.kind === 'image' ? 0 : job.index].current) { job.state = 'skipped'; continue; }
     }
-    if (stopped || (job.kind === 'summary' ? !job.targets.length : !source.current)) { job.state = 'skipped'; continue; }
+    if (stopped) { job.state = 'skipped'; continue; }
     job.state = 'queued';
     job.expires = now() + queuedTime;
     ready.push(job);
@@ -342,6 +350,11 @@ async function startRun(env, session, project, input) {
         add('review', i);
       }
     } else throw invalid('不支持此操作。');
+    if (input.autoRecommend !== false) {
+      for (const image of jobs.filter(job => job.kind === 'image' && recommendationLimit(job.count))) {
+        add('recommend', image.index, true);
+      }
+    }
     if (action !== 'reroll' && input.summarize === true && jobs.some(job => job.kind === 'image' && job.count === 1 && (job.source || job.index > 0))) {
       add('summary', null, true);
     }

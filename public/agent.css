@@ -931,7 +931,7 @@ button[disabled]{pointer-events:none}
 .output-count{min-width:80px}
 .confirm-items .later{color:var(--sub)}
 .confirm-items .later .shot-spec::before{content:"下一步 · ";color:var(--pink)}
-#summaryOption p{margin:2px 0 0 24px}
+#summaryOption p,#recommendHint{margin:2px 0 0 24px}
 .batch-node .imagebox{box-shadow:4px 4px 0 #fff,6px 6px 0 #d8dee6,10px 10px 0 #fff,12px 12px 0 #d8dee6}
 .pick-badge{display:flex;align-items:center;gap:4px;position:absolute;bottom:8px;left:50%;transform:translateX(-50%);padding:5px 9px;border-radius:6px;font-size:12px;background:#222936e6;color:white;white-space:nowrap}
 .pick-modal{width:min(1110px,94vw)}

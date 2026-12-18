@@ -1256,14 +1256,23 @@ test('节点候选数量联动预估，AI 推荐与手动勾选独立，连线�
   assert.equal(find('#instruction'), null);
   const count = find('.output-count'), cost = find('#outputCost').textContent;
   assert.equal(count.options.length, 10);
+  assert.equal(find('#autoRecommend').checked, true);
+  assert.match(find('#recommendHint').textContent, /最多推荐 1 张/);
+  count.value = '2';
+  count.dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.equal(find('#recommendOption').hidden, true);
   count.value = '10';
   count.dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.equal(find('#recommendOption').hidden, false);
+  assert.match(find('#recommendHint').textContent, /最多推荐 3 张/);
+  find('#autoRecommend').click();
   assert.notEqual(find('#outputCost').textContent, cost);
   assert.equal(find('[data-act=runReroll]').textContent, '确认抽 10 张');
   assert.equal(posts.length, 0);
   action('runReroll');
   await until(() => find('.batch-node'));
   assert.equal(posts[0].count, 10);
+  assert.equal(posts[0].autoRecommend, false);
   assert.equal(posts[0].source, versions[0].id);
   assert.equal(posts[0].instruction, undefined);
   assert.equal(posts[0].prompt, undefined);
@@ -1290,4 +1299,53 @@ test('节点候选数量联动预估，AI 推荐与手动勾选独立，连线�
   assert.equal(posts[2].current, items[1].id);
   assert.equal(find('.node.chosen').dataset.v, items[1].id);
   assert.equal(find('.world').querySelectorAll('.edge-note.unsummarized').length, 4);
+});
+
+test('默认同词抽卡自动展示推荐，不点推荐按钮、不自动勾选或采用', async t => {
+  const id = 'project-auto-picks', posts = [];
+  const shot = { name: '主图', current: works[0].id, ratio: '3:2', prompt: '海报', versions: [{ ...works[0], quality: 'high' }] };
+  const project = { id, title: '自动选图', shots: [shot], messages: [{ role: 'user', text: '海报' }], planVersion: 1,
+    revision: 'old', refs: [], settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+  const { w, app } = setup(t, { handler: (path, init) => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path === '/api/tasks' && project.activity) return Response.json({ tasks: [{ ...project.activity, revision: project.revision }] });
+    if (path !== '/api/agent/' + id) return;
+    if (init.method === 'POST') {
+      posts.push(JSON.parse(init.body));
+      project.run = { action: 'reroll', config: { model: 'gpt-6.2-sol' }, jobs: [
+        { index: 0, kind: 'image', state: 'running', count: 3 }, { index: 0, kind: 'recommend', state: 'blocked' },
+      ] };
+      project.activity = { id: 'auto-select', projectId: id, kind: 'agent', state: 'running', started: 1 };
+      project.revision = 'image';
+    }
+    return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => w.document.querySelector('[data-action=agent-open]'));
+  w.document.querySelector('[data-action=agent-open]').click();
+  const find = selector => w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => find('.node'));
+  find('.canvas-foot [data-act=reroll]').click();
+  assert.equal(find('#autoRecommend').checked, true);
+  find('[data-act=runReroll]').click();
+  await until(() => find('.activity'));
+  assert.equal(posts[0].autoRecommend, true);
+  shot.candidates = { id: 'auto-3', requested: 3, items: works.slice(1) };
+  project.run.jobs[0].state = 'done';
+  project.run.jobs[1].state = 'running';
+  project.revision = 'picking';
+  await app.taskCenter.refresh();
+  await until(() => find('dialog[open] .pick-intro'));
+  assert.match(find('.pick-intro').textContent, /正在比较/);
+  assert.equal(find('[data-act=recommend]'), null);
+  assert.equal(find('[data-act=keep]').disabled, true);
+  shot.candidates.recommendations = [{ id: works[1].id, reason: '主体清晰' }];
+  project.activity.state = project.run.jobs[1].state = 'done';
+  project.revision = 'picked';
+  await app.taskCenter.refresh();
+  await until(() => find('dialog[open] .pick-reason'));
+  assert.equal(find('.pick-reason').textContent, '主体清晰');
+  assert.equal(find('.pick-image[aria-pressed=true]'), null);
+  assert.equal(find('.node.chosen').dataset.v, shot.current);
+  assert.deepEqual(posts.map(item => item.action), ['reroll']);
 });
