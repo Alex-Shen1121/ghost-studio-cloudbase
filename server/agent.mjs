@@ -105,9 +105,14 @@ function applyResult(project, job, result) {
     target.review = { ...result, ...project.run.config, time: now() };
     target.accepted = false;
   } else {
+    const original = project.run.action === 'reroll' ? findVersion(shot, job.source) : null;
+    const refs = original?.inputs?.refs ?? project.refs.map(ref => ref.id);
+    // 画布连线指向抽卡起点。实际传给生图服务的底图单独保留，连续抽卡也沿用同一输入。
     const items = result.map(({ id, timestamp, model, qualityCode, prompt, ratio, size, parentId, mime }) =>
-      ({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, mime, parentId, instruction: job.instruction || '' }));
-    if (job.count > 1) {
+      ({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, mime, parentId: original?.id ?? parentId,
+        inputs: { source: parentId, refs, ...(original?.inputs?.removed ? { removed: true } : {}) },
+        instruction: job.instruction || original?.instruction || '', ...(original ? { reroll: true } : {}) }));
+    if (job.count > 1 || original) {
       shot.candidates = { id: job.id, requested: job.count, items, autoReview: job.autoReview === true };
     } else {
       shot.versions.push(items[0]);
@@ -174,19 +179,23 @@ async function recover(env, owner, project) {
 
 async function generateShot(env, owner, project, job, generateImage) {
   const shot = project.shots[job.index];
+  const original = project.run.action === 'reroll' ? findVersion(shot, job.source) : null;
   // 已入队的旧精修任务没有 source，仍沿用提交时的当前版本。
-  const source = job.instruction ? job.source ?? shot.current : job.index > 0 ? project.shots[0].current : null;
+  const source = original ? (original.inputs ? original.inputs.source : original.parentId) :
+    job.instruction ? job.source ?? shot.current : job.index > 0 ? project.shots[0].current : null;
+  const refs = original?.inputs?.refs ?? project.refs.map(ref => ref.id);
   const images = await Promise.all([
     ...(source ? [readAgentImage(env.BUCKET, owner, source)] : []),
-    ...project.refs.map(ref => readAgentImage(env.BUCKET, owner, ref.id, true)),
+    ...refs.map(id => readAgentImage(env.BUCKET, owner, id, true)),
   ]);
-  const prompt = [
+  const prompt = original ? original.prompt : [
     job.instruction ? `在图 1 的基础上进行局部修改，只改指定部分，其余保持不变。\n${job.instruction}` : shot.prompt,
     source && !job.instruction ? '图 1 是已确认的主视觉，延续主体、材质、光线与风格，按上述要求重新构图。' : '',
     ...project.refs.map((ref, i) => `图 ${i + (source ? 2 : 1)} 用于参考${ref.role}。`),
   ].filter(Boolean).join('\n');
   return generateImage(env, owner, {
-    requestId: job.id, model: project.settings.imageModel, quality: project.settings.quality, ratio: shot.ratio,
+    requestId: job.id, model: original?.model ?? project.settings.imageModel, quality: original?.quality ?? project.settings.quality,
+    ratio: original?.ratio ?? shot.ratio, size: original?.size,
     mode: images.length ? 'edit' : 'generate', prompt, count: job.count ?? 1, parentId: source,
   }, { images, projectId: project.id, title: shot.name });
 }
@@ -287,14 +296,16 @@ async function startRun(env, session, project, input) {
           if (jobs.some(job => job.index === i && job.count === 1) || (input.scope === 'all' && needsReview(item))) add('review', i, true);
         });
       }
-    } else if (action === 'edit') {
-      if (!findVersion(shot, input.source)) throw conflict();
+    } else if (action === 'edit' || action === 'reroll') {
+      const original = findVersion(shot, input.source);
+      if (!original) throw conflict();
       if (shot.candidates) throw invalid('请先处理这个节点的候选图。');
       const count = input.count === undefined ? 1 : input.count;
       if (countError(count)) throw invalid(countError(count));
-      if (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > 4000) throw invalid('请填写 1 到 4000 字的修改要求。');
+      if (action === 'edit' && (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > 4000)) throw invalid('请填写 1 到 4000 字的修改要求。');
       shot.error = '';
-      add('image', index, false, { instruction: input.instruction.trim(), source: input.source, count });
+      add('image', index, false, { source: original.id, count,
+        ...(action === 'reroll' ? { model: original.model } : { instruction: input.instruction.trim() }) });
     } else if (action === 'recommend' || action === 'keep') {
       const batch = shot?.candidates;
       if (!batch || batch.id !== input.batchId) throw conflict();
@@ -331,16 +342,16 @@ async function startRun(env, session, project, input) {
         add('review', i);
       }
     } else throw invalid('不支持此操作。');
-    if (input.summarize === true && jobs.some(job => job.kind === 'image' && job.count === 1 && (job.source || job.index > 0))) {
+    if (action !== 'reroll' && input.summarize === true && jobs.some(job => job.kind === 'image' && job.count === 1 && (job.source || job.index > 0))) {
       add('summary', null, true);
     }
   }
   const { model, effort } = await agentConfig(env);
   const label = { message: '对话与规划', generate: '生成套图', edit: '单图精修', review: '图片质检',
-    recommend: '候选图推荐', keep: '处理保留的图片', summary: '总结画面变化' }[action];
+    reroll: '同词抽卡', recommend: '候选图推荐', keep: '处理保留的图片', summary: '总结画面变化' }[action];
   project.run = { jobs, authVersion: session.user.version, config: { model, effort }, action, stopped: false };
   project.activity = { id: uuid(), kind: 'agent', projectId: project.id, started: now(), prompt: project.title + ' · ' + label,
-    model: jobs[0].kind === 'image' ? project.settings.imageModel : model };
+    model: jobs[0].kind === 'image' ? jobs[0].model ?? project.settings.imageModel : model };
   advance(project);
   return jobs.filter(job => job.state === 'queued');
 }
@@ -416,6 +427,14 @@ export async function agentRequest(env, session, id, input, getModels) {
         for (const item of project.messages) {
           if (item.refs) item.refs = item.refs.filter(ref => ref.id !== reference.id);
           if (item.reference === reference.id) delete item.reference;
+        }
+        for (const item of project.shots) {
+          for (const version of [...item.versions, ...(item.candidates?.items || [])]) {
+            if (version.inputs?.refs.includes(reference.id)) {
+              version.inputs.refs = version.inputs.refs.filter(id => id !== reference.id);
+              version.inputs.removed = true;
+            }
+          }
         }
       }
       break;

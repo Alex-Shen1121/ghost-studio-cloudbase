@@ -90,6 +90,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       if (run.action === 'message') return '正在整理创作方案…';
       const jobs = run.jobs.filter(job => ['queued', 'running'].includes(job.state));
       if (run.action === 'recommend') return 'AI 正在比较候选图…';
+      if (run.action === 'reroll') return `正在用原提示词生成 ${run.jobs[0].count} 张候选图…`;
       if (jobs.some(job => job.kind === 'summary')) return 'AI 正在总结画面变化…';
       if (run.action === 'edit') return '正在生成新版本…';
       const drawing = jobs.some(job => job.kind === 'image');
@@ -196,7 +197,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         if (next.shots[i]?.candidates) showCandidates(i);
         else dialog.close();
       } else if (!dialog.open && !draft.text && !agentBusy(project)) {
-        if (awaiting() >= 0 && agentBusy(old) && ['generate', 'edit'].includes(next.run.action)) showCandidates(awaiting());
+        if (awaiting() >= 0 && agentBusy(old) && ['generate', 'edit', 'reroll'].includes(next.run.action)) showCandidates(awaiting());
         else if (candidate >= 0 && layout !== 'A') compare(candidate, next.shots[candidate].pending);
       }
     }).catch(error => { if (token === epoch) { issue = error.message; paint(); } })
@@ -237,7 +238,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         showRefs = false;
         if (layout === 'B') drawer = true;
       }
-      if (action === 'version' || action === 'edit') {
+      if (action === 'version' || action === 'edit' || action === 'reroll') {
         pickedId = action === 'version' ? args.workId : args.source;
         if (!draft.text && draft.index === args.index) draft.index = draft.source = null;
       }
@@ -248,7 +249,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         if (!draft.text && draft.index === args.index) draft.index = draft.source = null;
         canvas.fit();
       }
-      if (action === 'generate' || action === 'edit') { mobilePane = 'canvas'; drawer = false; }
+      if (['generate', 'edit', 'reroll'].includes(action)) { mobilePane = 'canvas'; drawer = false; }
       if (dialog.open) dialog.close();
       if (newActivity || action === 'stop') {
         taskCenter.add({ ...project.activity, workIds: [], count: 0, revision: project.revision });
@@ -432,7 +433,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         ${other && !board ? btn('compare', '<span>对比</span>', 'compare', 'quiet sm', `aria-label="对比版本" data-v="${other}"`) :
           btn('review', '<span>质检</span>', 'scan', 'quiet sm', 'aria-label="AI 质检"')}
         <span class="vline"></span>${ib('download', '下载选中图片', 'download', '', 17, `data-v="${v.id}"`)}${ib('more', '更多图片操作', 'more')}
-        ${board ? '' : btn('variants', '生成候选', '', 'sm branch variants', `data-v="${v.id}" ${disabled()}`) +
+        ${board ? '' : btn('reroll', '同词抽卡', '', 'sm branch', `data-v="${v.id}" title="原样复用这个版本的提示词" ${disabled()}`) +
           btn('quote', '继续修改', 'at', 'primary sm branch', `data-v="${v.id}" title="引用 V${versionNumber(shot, v.id)} 继续对话"`)}` :
         btn('generate', shot.error ? '单独补做' : '生成这张', '', 'small', `data-v="one" ${attr(selected)} ${disabled()}`)}</div>`;
   }
@@ -451,7 +452,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <span class="imagebox">${picture(shot, batch.items[0])}<span class="pick-badge">${ic('grid', 14)}选图</span></span></button>`;
     const chosen = index === selected && version?.id === picked(shot)?.id;
     const parent = versionNumber(shot, parentId);
-    const title = project.shots.length > 1 ? shot.name : parent ? '基于 V' + parent : order ? shot.name : '初次生成';
+    const title = project.shots.length > 1 ? shot.name : version?.reroll ? '同词抽卡 · V' + parent : parent ? '基于 V' + parent : order ? shot.name : '初次生成';
     const state = !version || shot.versions.length === 1 ? flag(shot) :
       version.id === shot.current ? '<span class="node-status">使用中</span>' :
       version.id === shot.pending ? '<span class="node-status pending">待确认</span>' : '';
@@ -517,9 +518,10 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     return `<div class="version-pane"><p>选择版本对比或查看原图，切换版本会保留所有成图。</p>
       ${shot.versions.map((v, i) => `<div class="history-version">
         <button data-act="enlarge" data-v="${v.id}">${picture(shot, v)}<span><strong>V${i + 1} ${v.id === shot.current ? '<em>使用中</em>' : v.id === shot.pending ? '<em>待确认</em>' : ''}</strong>
-        <small>${esc(v.instruction || '初次生成')}</small><small>${formatTime(v.timestamp)}</small></span></button>
+        <small>${v.reroll ? '同词抽卡 · V' + versionNumber(shot, v.parentId) : esc(v.instruction || '初次生成')}</small><small>${formatTime(v.timestamp)}</small></span></button>
         ${v.id !== shot.current ? btn('compare', '对比', 'compare', 'small', `data-v="${v.id}"`) : ''}</div>`).reverse().join('')}
-      <div class="actions">${source ? btn('edit', '基于 V' + versionNumber(shot, source.id) + ' 创建新版本', 'edit', 'primary', `data-v="${source.id}" ${disabled()}`) : ''}</div></div>`;
+      <div class="actions">${source ? btn('reroll', '同词抽卡', '', '', `data-v="${source.id}" ${disabled()}`) +
+        btn('edit', '基于 V' + versionNumber(shot, source.id) + ' 创建新版本', 'edit', 'primary', `data-v="${source.id}" ${disabled()}`) : ''}</div></div>`;
   }
   function detailLayout(preview) {
     if (preview) return `<div class="workspace C"><section class="precision"><div class="bigwork">
@@ -620,6 +622,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
   function refreshEstimate() {
     const fields = [...dialog.querySelectorAll('.output-count')];
+    if (dialog.dataset.kind === 'reroll') {
+      const field = fields[0], submit = dialog.querySelector('[data-act="runReroll"]');
+      const version = findVersion(project.shots[field.dataset.i], submit.dataset.v);
+      const originalModel = getConfig().models.find(row => row.id === version.model);
+      $('#outputCost').textContent = money(estimateShots(Array(Number(field.value)).fill(version), originalModel, version.quality));
+      submit.textContent = '确认抽 ' + field.value + ' 张';
+      return;
+    }
     const editing = dialog.dataset.kind === 'edit';
     const mainFirst = !editing && fields.length > 1 && fields[0].dataset.i === '0' && Number(fields[0].value) > 1;
     const output = [];
@@ -677,17 +687,39 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (tab === 'versions') show('versions', shot.name + ' · 版本记录', versions(shot));
     else show('review', 'AI 质检 · ' + shot.name, `<div class="report-flex"><div class="review-canvas dots"><div class="review-image" style="--ratio:${aspect(shot)}">${picture(shot)}${marker(shot)}</div></div><div class="review-text">${report(shot)}</div></div>`, '', 'review-modal');
   }
-  function edit(i, instruction = '', source, count = 1) {
+  function reroll(i, source) {
+    const shot = project.shots[i], version = findVersion(shot, source);
+    if (shot.candidates) return showCandidates(i);
+    const base = version.inputs ? version.inputs.source : version.parentId;
+    const parent = project.shots.find(item => findVersion(item, base));
+    const refCount = version.inputs?.refs.length ?? project.refs.length;
+    const available = getConfig().models.some(row => row.id === version.model);
+    show('reroll', '同词抽卡', `<div class="form">
+      <div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, source)}</h3>
+        <p>${esc(modelName(version.model))} · ${version.ratio} · ${esc(quality(version.quality))}画质</p></div></div>
+      <label class="field">原提示词<textarea id="originalPrompt" rows="4" readonly>${esc(version.prompt)}</textarea></label>
+      <p class="tiny">${parent ? '复用底图「' + esc(parent.name) + '」V' + versionNumber(parent, base) : '不添加底图'}${refCount ? '，沿用 ' + refCount + ' 张上传参考图' : ''}。每张使用完全相同的提示词，结果由你挑选。</p>
+      ${!version.inputs && refCount ? '<p class="amber">旧版本没有保存参考图清单，将使用当前项目的上传参考图。</p>' : ''}
+      ${version.inputs?.removed ? '<p class="amber">已移除的参考图不会重新带入。</p>' : ''}
+      ${available ? '' : '<p class="bad">原生图模型当前不可用，无法原样抽卡。</p>'}
+      <div class="lineprice"><span>抽卡数量</span>${countInput(i, 3)}</div>
+      <div class="sum"><span>图片输出预估</span><strong id="outputCost"></strong></div>
+      <p class="tiny">所有生成结果均计入用量，输入费用另计。保留前不会切换当前版本。</p></div>`,
+    close() + btn('runReroll', '确认抽卡', '', 'primary', `${attr(i)} data-v="${source}" ${available ? disabled() : 'disabled'}`));
+    refreshEstimate();
+  }
+
+  function edit(i, instruction = '', source) {
     const shot = project.shots[i];
     if (shot.candidates) return showCandidates(i);
     if (!shot.current) return promptEditor(i);
     const version = source ? findVersion(shot, source) : picked(shot);
     if (!version) return toast('找不到所选版本，请刷新项目。');
     selected = i;
-    show('edit', count > 1 ? '生成候选图' : '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
+    show('edit', '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
         <p>${shot.ratio} · ${esc(quality(project.settings.quality))}画质 · ${esc(modelName(project.settings.imageModel))}</p></div></div>
       <label class="field">修改要求<textarea rows="5" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
-      <div class="lineprice"><span>生成数量</span>${countInput(i, count)}</div>
+      <div class="lineprice"><span>生成数量</span>${countInput(i)}</div>
       <p class="tiny" id="countHint"></p>${summaryOption()}
       <div class="sum"><span><b id="outputTotal"></b> · 图片输出预估</span><strong id="outputCost"></strong></div>
       ${shot.error ? '<p class="bad">上次请求可能已经计费，请核对作品和用量后再确认。</p>' : ''}
@@ -1025,7 +1057,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'proposal': return edit(i, project.proposal.instruction, project.proposal.source);
       case 'fix': return edit(i, currentVersion(shot).review.suggestion, shot.current);
       case 'edit': return edit(i, '', v);
-      case 'variants': return edit(i, '保留主体和关键细节，尝试不同的构图、光线与背景。', v, 3);
+      case 'reroll': return reroll(i, v);
+      case 'runReroll': return command('reroll', { index: i, source: v, count: Number($('.output-count').value), confirm: true });
       case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value,
         count: Number($('.output-count').value), summarize: summarize(), confirm: true });
       case 'compare': compareMode = 'split'; return compare(i, v);
