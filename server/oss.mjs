@@ -33,6 +33,26 @@ export function createOssStorage({ client, env = process.env } = {}) {
   }
   return {
     ready,
+    signReferenceUpload(key, mime, size) {
+      const name = objectKey(key);
+      if (!key.startsWith('agent-images/')) throw new Error('直传仅支持 Agent 参考图');
+      const sdk = connection(), { bucket, region, accessKeyId } = sdk.options;
+      const date = new Date();
+      const timestamp = date.toISOString().replace(/[-:]|\.\d{3}/g, '');
+      const fields = {
+        key: name, 'content-type': mime, 'x-oss-object-acl': 'private', 'x-oss-forbid-overwrite': 'true',
+        'x-oss-signature-version': 'OSS4-HMAC-SHA256', 'x-oss-date': timestamp,
+        'x-oss-credential': `${accessKeyId}/${timestamp.slice(0, 8)}/${region.slice(4)}/oss/aliyun_v4_request`,
+      };
+      const policy = {
+        expiration: new Date(date.getTime() + 120_000).toISOString(),
+        conditions: [{ bucket }, ...Object.entries(fields).map(([k, value]) => ({ [k]: value })), ['content-length-range', size, size]],
+      };
+      return { url: `https://${bucket}.${region}.aliyuncs.com/`, fields: {
+        ...fields, policy: Buffer.from(JSON.stringify(policy)).toString('base64'),
+        'x-oss-signature': sdk.signPostObjectPolicyV4(policy, date),
+      } };
+    },
     async get(key) {
       const name = objectKey(key); await ready();
       let result;

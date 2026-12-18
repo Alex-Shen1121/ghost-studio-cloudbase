@@ -1504,7 +1504,7 @@ test('Agent 精修继承自定义尺寸，切换固定尺寸模型后不提交�
   assert.equal(posts[0].action, 'edit');
 });
 
-async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUpload, prepareImage } = {}) {
+async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUpload, prepareImage, direct } = {}) {
   const { window: w } = new JSDOM('<main></main>', { url: 'https://workspace.test/#agent', pretendToBeVisual: true });
   w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   w.ResizeObserver = class { observe() {} disconnect() {} };
@@ -1530,6 +1530,7 @@ async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUplo
         requests.push(body);
         assert.equal(body.revision, project.revision);
         if (body.action === 'attach') {
+          if (direct && body.preferDirect) return direct;
           await onUpload?.(body);
           project.refs.push({ id: 'ref-' + requests.length, role: '主体', requestId: body.requestId });
         }
@@ -1798,4 +1799,47 @@ test('Agent 大图压缩保留小图原文件，优先保留海报宽高，必�
   assert.ok(encodings[0].quality > encodings[1].quality);
   assert.ok(draws[2][0] < 2158);
   assert.ok(Math.abs(draws[2][0] / draws[2][1] - 2158 / 729) < 0.01);
+});
+
+test('Agent 参考图直传使用私有表单，浏览器只在站内核对完成后显示缩略图', async t => {
+  const direct = { checksum: 'e'.repeat(64), upload: { url: 'https://bucket.example.test/', fields: { key: 'private/key', 'x-oss-object-acl': 'private' } } };
+  const { find, transfer, file, requests } = await referenceStudio(t, { direct });
+  const fetch = globalThis.fetch;
+  let sent;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url.startsWith('data:')) return fetch(url, options);
+    sent = { url, options };
+    return Promise.resolve({ type: 'opaque', status: 0 });
+  });
+  transfer('#words', [file()]);
+  await until(() => find('.composer .reference img'));
+  assert.equal(sent?.url, direct.upload.url);
+  assert.equal(sent.options.credentials, 'omit');
+  assert.equal(sent.options.body.get('x-oss-object-acl'), 'private');
+  assert.equal([...sent.options.body.keys()].at(-1), 'file');
+  assert.equal(await sent.options.body.get('file').text(), 'shot.png');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].requestId, requests[1].requestId);
+  assert.equal(requests[1].checksum, direct.checksum);
+  assert.equal(requests[1].image, undefined);
+});
+
+test('Agent 直传失败先回查，仅在存储端明确缺失时走原通道，精修只提交一次', async t => {
+  const direct = { checksum: 'f'.repeat(64), upload: { url: 'https://bucket.example.test/', fields: {} } };
+  const { find, transfer, file, requests, openEdit } = await referenceStudio(t, { direct, onUpload(body) {
+    if (body.checksum) throw Object.assign(new Error('图片尚未收到'), { status: 404, code: 'reference_not_received' });
+  } });
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => url.startsWith('data:') ? fetch(url, options) : Promise.reject(new TypeError('网络断开')));
+  openEdit();
+  transfer('#instruction', [file()]);
+  await until(() => find('#editRefs img'));
+  find('[data-act=runEdit]').click();
+  await until(() => requests.at(-1)?.action === 'edit');
+  assert.deepEqual(requests.map(item => item.action), ['attach', 'attach', 'attach', 'edit']);
+  assert.equal(requests[1].checksum, direct.checksum);
+  assert.equal(requests[2].image, requests[0].image);
+  assert.ok(!requests[2].preferDirect);
+  assert.equal(new Set(requests.slice(0, 3).map(item => item.requestId)).size, 1);
+  assert.equal(requests.at(-1).instruction, '只调整背景');
 });

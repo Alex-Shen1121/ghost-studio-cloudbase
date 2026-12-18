@@ -32,6 +32,7 @@ export function createApplicationStorage({ databaseUrl = process.env.DATABASE_UR
     get works() { return database().works; },
     get posts() { return database().posts; },
     get statistics() { return database().statistics; },
+    signReferenceUpload: images.signReferenceUpload,
     async get(key) { await ready(); return storeFor(key).get(key); },
     async put(key, value, options) {
       await ready();

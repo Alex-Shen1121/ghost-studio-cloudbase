@@ -1,3 +1,4 @@
+import { createHash, createHmac } from 'node:crypto';
 import { ApiError, safeErrorDetails } from './errors.mjs';
 import { decodeReference } from './prompt-factory.mjs';
 import { activeApiKey } from './provider.mjs';
@@ -383,7 +384,7 @@ async function startRun(env, session, project, input, getModels) {
   return jobs.filter(job => job.state === 'queued');
 }
 
-export async function agentRequest(env, session, id, input, getModels) {
+export async function agentRequest(env, session, id, input, getModels, timing = {}) {
   const owner = session.id, bucket = env.BUCKET;
   await bucket.ready();
   if (!bucket.projects.ready) throw new ApiError(503, 'agent_migration_pending', 'Agent 项目表尚未升级，普通创作可继续使用。');
@@ -434,11 +435,35 @@ export async function agentRequest(env, session, id, input, getModels) {
       break;
     case 'attach': {
       if (project.refs.length >= MAX_AGENT_REFS) throw invalid(`最多保留 ${MAX_AGENT_REFS} 张参考图。`);
-      const { bytes, mime } = decodeReference(input.image);
-      const ref = { id: uuid(), role: REFERENCE_ROLES[project.refs.length], requestId: input.requestId };
-      uploaded = `agent-images/${owner}/${ref.id}`;
-      await bucket.put(uploaded, bytes, { httpMetadata: { contentType: mime } });
-      project.refs.push(ref);
+      // 直传地址绑定到本次校验过的文件。确认时从登录账户和请求重新计算，不接受客户端指定存储路径。
+      const digest = (mime, bytes) => createHash('sha256').update(mime).update('\n').update(bytes).digest('hex');
+      const refId = hash => createHmac('sha256', env.SESSION_SECRET)
+        .update(JSON.stringify(['agent-reference', owner, id, input.requestId, hash])).digest('hex');
+      const prefix = `agent-images/${owner}/`;
+      let reference;
+      if (input.checksum !== undefined) {
+        if (typeof input.checksum !== 'string' || !/^[a-f0-9]{64}$/.test(input.checksum)) throw invalid('参考图校验信息无效。');
+        reference = refId(input.checksum);
+        const start = now();
+        const file = await bucket.get(prefix + reference);
+        if (!file) throw new ApiError(404, 'reference_not_received', '存储端未收到直传图片。');
+        const bytes = Buffer.from(await new Response(file.body).arrayBuffer());
+        if (digest(file.httpMetadata.contentType, bytes) !== input.checksum) throw invalid('参考图校验失败，请重新选择图片。');
+        timing.oss_verify = now() - start;
+      } else {
+        const { bytes, mime } = decodeReference(input.image);
+        if (input.preferDirect === true && bucket.signReferenceUpload && bytes.length >= 64 * 1024 && bytes.length <= 512 * 1024) {
+          const checksum = digest(mime, bytes);
+          const upload = await bucket.signReferenceUpload(prefix + refId(checksum), mime, bytes.length);
+          return { upload, checksum };
+        }
+        reference = uuid();
+        uploaded = prefix + reference;
+        const start = now();
+        await bucket.put(uploaded, bytes, { httpMetadata: { contentType: mime } });
+        timing.oss_write = now() - start;
+      }
+      project.refs.push({ id: reference, role: REFERENCE_ROLES[project.refs.length], requestId: input.requestId });
       break;
     }
     case 'role':
@@ -489,7 +514,9 @@ export async function agentRequest(env, session, id, input, getModels) {
       jobs = await startRun(env, session, project, input, getModels);
   }
   project.requests.push(input.requestId);
+  const start = now();
   const saved = await save(bucket, owner, project, revision);
+  if (action === 'attach') timing.project_save = now() - start;
   if (!saved) {
     if (uploaded) await bucket.delete(uploaded);
     throw conflict();

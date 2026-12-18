@@ -325,7 +325,12 @@ export async function handleApi(request, env) {
         if (!key) throw new ApiError(503, 'not_configured', '请先由超级管理员配置 API 密钥。');
         return availableModels({ ...env, OPENAI_API_KEY: key });
       };
-      return json(await agentRequest(env, session, agent[1], request.method === 'POST' ? await bodyJSON(request) : null, getModels));
+      const timing = {};
+      const response = json(await agentRequest(env, session, agent[1], request.method === 'POST' ? await bodyJSON(request) : null, getModels, timing));
+      if (timing.project_save !== undefined) {
+        response.headers.set('Server-Timing', Object.entries(timing).map(([name, ms]) => `${name};dur=${ms}`).join(', '));
+      }
+      return response;
     }
     const reference = /^\/api\/agent\/refs\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (reference && request.method === 'GET') {

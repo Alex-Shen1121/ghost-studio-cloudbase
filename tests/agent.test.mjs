@@ -1012,3 +1012,63 @@ test('修改和抽卡继承所选历史版本，切换画幅只作用于本批�
   assert.equal(p.shots[0].current, third.id);
   assert.equal(p.shots[0].versions[3].complexity, 'medium');
 });
+
+test('Agent 参考图直传按账户、项目、请求和文件核对，只登记一次，无需服务端重新写入图片', async t => {
+  const { env, create, read, request, api, admin, member, command, queue } = await setup(t);
+  const p = await create(), other = await create(), requestId = uuid(), bytes = Buffer.from(photo, 'base64');
+  const start = { requestId, preferDirect: true, image: 'data:image/jpeg;base64,' + photo };
+  const uploads = [];
+  env.BUCKET.signReferenceUpload = async (key, mime, size) => {
+    uploads.push({ key, mime, size });
+    return { url: 'https://example.test/', fields: { key } };
+  };
+  await api('agent/' + p.id, { ...start, revision: p.revision, action: 'attach' }, admin, 'POST', 404);
+  await command(p, 'attach', { ...start, image: 'not an image' }, 400);
+  assert.equal(uploads.length, 0);
+  const grant = await command(p, 'attach', start);
+  assert.equal(uploads.length, 1);
+  const { key, size, mime } = uploads[0];
+  assert.match(key, /^agent-images\/[\w-]+\/[\w-]+$/);
+  assert.equal(mime, 'image/jpeg');
+  assert.equal(size, bytes.length);
+  assert.equal(grant.upload.fields.key, key);
+  assert.equal((await read(p)).revision, p.revision);
+  assert.deepEqual((await read(p)).refs, []);
+  const finish = { requestId, checksum: grant.checksum };
+  const missing = await command(p, 'attach', finish, 404);
+  assert.equal(missing.error.code, 'reference_not_received');
+  await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: mime } });
+  await command(other, 'attach', finish, 404);
+  await command(p, 'attach', { ...finish, requestId: uuid() }, 404);
+  await command(p, 'attach', { ...finish, checksum: '../invalid' }, 400);
+  const put = t.mock.method(env.BUCKET, 'put');
+  const done = await command(p, 'attach', finish);
+  assert.equal(done.refs.length, 1);
+  assert.equal(done.refs[0].requestId, requestId);
+  assert.ok(key.endsWith('/' + done.refs[0].id));
+  assert.equal((await command(p, 'attach', finish)).revision, done.revision);
+  assert.equal((await command(p, 'attach', start)).revision, done.revision);
+  assert.equal(put.mock.calls.filter(c => c.arguments[0].startsWith('agent-images/')).length, 0);
+  const file = await request('agent/refs/' + done.refs[0].id, undefined, member);
+  assert.equal(file.status, 200);
+  assert.ok(Buffer.from(await file.arrayBuffer()).equals(bytes));
+  assert.equal(queue.length, 0);
+});
+
+test('Agent 直传确认拒绝内容变化，未收到图片可沿用原请求通过服务端保存', async t => {
+  const { env, create, read, command } = await setup(t);
+  const p = await create(), body = { requestId: uuid(), image: 'data:image/jpeg;base64,' + photo };
+  let location;
+  env.BUCKET.signReferenceUpload = async key => {
+    location = key;
+    return { url: 'https://example.test/', fields: { key } };
+  };
+  const { checksum } = await command(p, 'attach', { ...body, preferDirect: true });
+  assert.match(checksum, /^[a-f0-9]{64}$/);
+  const bad = Buffer.from(photo, 'base64');
+  bad[30] ^= 1;
+  await env.BUCKET.put(location, bad, { httpMetadata: { contentType: 'image/jpeg' } });
+  await command(p, 'attach', { checksum, requestId: body.requestId }, 400);
+  assert.equal((await read(p)).revision, p.revision);
+  assert.equal((await command(p, 'attach', body)).refs.length, 1);
+});

@@ -158,3 +158,26 @@ test('列表限制专用前缀，批量删除必须确认每一个对象成功',
   await assert.rejects(storage.delete(['images/user/one', 'images/user/two']), /部分图片删除失败/);
   await storage.delete('images/user/one');
 });
+
+test('OSS 直传表单仅允许短时写入指定的私有参考图，锁定路径、格式、大小和禁止覆盖', async () => {
+  const storage = createOssStorage({ env });
+  const grant = await storage.signReferenceUpload('agent-images/test-user/one', 'image/webp', 430864);
+  assert.equal(grant.url, 'https://codingshen-image.oss-cn-shanghai.aliyuncs.com/');
+  const { fields } = grant;
+  assert.equal(fields.key, 'ghost-studio/agent-images/test-user/one');
+  assert.equal(fields['x-oss-signature-version'], 'OSS4-HMAC-SHA256');
+  assert.match(fields['x-oss-signature'], /^[0-9a-f]{64}$/);
+  assert.equal(JSON.stringify(grant).includes(env.OSS_ACCESS_KEY_SECRET), false);
+  const policy = JSON.parse(Buffer.from(fields.policy, 'base64').toString());
+  assert.ok(Date.parse(policy.expiration) > Date.now() && Date.parse(policy.expiration) <= Date.now() + 300_000);
+  assert.ok(policy.conditions.some(c => c.bucket === env.OSS_BUCKET));
+  assert.ok(policy.conditions.some(c => c.key === fields.key));
+  for (const [key, value] of [['x-oss-object-acl', 'private'], ['x-oss-forbid-overwrite', 'true'], ['content-type', 'image/webp']]) {
+    assert.equal(fields[key], value);
+    assert.ok(policy.conditions.some(c => c[key] === value));
+  }
+  assert.ok(policy.conditions.some(c => c[0] === 'content-length-range' && c[1] === 430864 && c[2] === 430864));
+  for (const key of ['agent-images/a/../b', 'images/a/b', 'agent-images/one']) {
+    await assert.rejects(async () => storage.signReferenceUpload(key, 'image/png', 128));
+  }
+});

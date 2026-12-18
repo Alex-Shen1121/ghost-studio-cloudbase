@@ -216,19 +216,56 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       .finally(() => { if (token === epoch) syncing = false; });
   }
 
-  async function attachReference({ image, requestId }) {
+  async function attachReference({ image, requestId, position }) {
     const token = epoch, path = 'agent/' + project.id;
+    const post = fields => request(path, {
+      method: 'POST', signal: AbortSignal.timeout(180_000),
+      body: JSON.stringify({ action: 'attach', revision: project.revision, requestId, ...fields }),
+    });
+    const start = Date.now(), panel = editPanel();
+    let phase = '正在准备参考图';
+    const report = () => {
+      if (token !== epoch || panel !== editPanel()) return;
+      const seconds = Math.floor((Date.now() - start) / 1000);
+      referenceNotice(`${phase} ${position}${seconds ? ' · 已用 ' + seconds + ' 秒' : ''}…`);
+    };
+    const timer = setInterval(report, 1000);
     try {
-      const saved = await request(path, {
-        method: 'POST', signal: AbortSignal.timeout(180_000),
-        body: JSON.stringify({ action: 'attach', revision: project.revision, image, requestId }),
-      });
+      report();
+      let saved = await post({ image, preferDirect: true });
+      if (saved?.upload && token === epoch) {
+        const { upload, checksum } = saved;
+        phase = '正在直传参考图';
+        report();
+        const body = new FormData();
+        for (const [name, value] of Object.entries(upload.fields)) body.append(name, value);
+        body.append('file', await (await fetch(image)).blob(), 'reference');
+        // 跨站表单不读取 OSS 响应。无论上传是否断线，都由站内核对已保存的内容。
+        try {
+          await fetch(upload.url, { method: 'POST', body, mode: 'no-cors', credentials: 'omit',
+            referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(30_000) });
+          phase = '正在校验参考图';
+        } catch {
+          phase = '直传连接中断，正在核对参考图';
+        }
+        if (token !== epoch) return;
+        report();
+        try {
+          saved = await post({ checksum });
+        } catch (error) {
+          if (error.code !== 'reference_not_received' || token !== epoch) throw error;
+          phase = '直传未到达，正在经服务器上传';
+          report();
+          saved = await post({ image });
+        }
+      }
       if (!saved?.refs) throw new Error('未收到完整的上传结果。');
       return saved;
     } catch (error) {
       if (token !== epoch || (error.status && error.status < 500 && ![408, 409].includes(error.status))) throw error;
       // 慢网时服务端可能仍在保存。只查本张图的请求编号，不重发图片或生图请求。
-      referenceNotice('正在核对参考图是否已保存…');
+      phase = '正在核对参考图是否已保存';
+      report();
       const waits = !error.status || [408, 504].includes(error.status) ? [0, 1000, 3000] : [0];
       for (const wait of waits) {
         if (wait) await new Promise(resolve => setTimeout(resolve, wait));
@@ -242,6 +279,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         }
       }
       throw error;
+    } finally {
+      clearInterval(timer);
     }
   }
 
@@ -274,8 +313,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       if (action === 'edit' && stagedRefs.length) {
         const total = stagedRefs.length;
         while (stagedRefs.length) {
-          referenceNotice(`正在上传参考图 ${total - stagedRefs.length + 1} / ${total}…`);
-          const saved = await attachReference(stagedRefs[0]);
+          const saved = await attachReference({ ...stagedRefs[0], position: `${total - stagedRefs.length + 1} / ${total}` });
           if (token !== epoch) return false;
           project = saved;
           if (editPanel() !== panel) return false;
@@ -977,8 +1015,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
           stagedRefs.push({ image, requestId });
         } else {
           showRefs = true;
-          referenceNotice(`正在上传参考图 ${i + 1} / ${queue.length}…`);
-          if (!await command('attach', { image, requestId })) {
+          if (!await command('attach', { image, requestId, position: `${i + 1} / ${queue.length}` })) {
             if (token === epoch) draft.uploads = queue.slice(i);
             return;
           }
