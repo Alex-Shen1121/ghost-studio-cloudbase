@@ -275,7 +275,7 @@ async function startRun(env, session, project, input, getModels) {
     const reference = input.reference == null ? null : project.refs.find(ref => ref.id === input.reference);
     if (input.reference != null && (!reference || index != null)) throw invalid('请选择一张项目内的参考图或成图。');
     project.messages.push({ role: 'user', text: input.text.trim(), time: now(), index, source, reference: reference?.id,
-      refs: project.refs.map(ref => ({ ...ref })) });
+      refs: project.refs.map(({ id, role }) => ({ id, role })) });
     project.proposal = null;
     add('chat', index, false, { source });
   } else {
@@ -435,7 +435,7 @@ export async function agentRequest(env, session, id, input, getModels) {
     case 'attach': {
       if (project.refs.length >= MAX_AGENT_REFS) throw invalid(`最多保留 ${MAX_AGENT_REFS} 张参考图。`);
       const { bytes, mime } = decodeReference(input.image);
-      const ref = { id: uuid(), role: REFERENCE_ROLES[project.refs.length] };
+      const ref = { id: uuid(), role: REFERENCE_ROLES[project.refs.length], requestId: input.requestId };
       uploaded = `agent-images/${owner}/${ref.id}`;
       await bucket.put(uploaded, bytes, { httpMetadata: { contentType: mime } });
       project.refs.push(ref);

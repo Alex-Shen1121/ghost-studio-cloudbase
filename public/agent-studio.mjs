@@ -216,6 +216,35 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       .finally(() => { if (token === epoch) syncing = false; });
   }
 
+  async function attachReference({ image, requestId }) {
+    const token = epoch, path = 'agent/' + project.id;
+    try {
+      const saved = await request(path, {
+        method: 'POST', signal: AbortSignal.timeout(180_000),
+        body: JSON.stringify({ action: 'attach', revision: project.revision, image, requestId }),
+      });
+      if (!saved?.refs) throw new Error('未收到完整的上传结果。');
+      return saved;
+    } catch (error) {
+      if (token !== epoch || (error.status && error.status < 500 && ![408, 409].includes(error.status))) throw error;
+      // 慢网时服务端可能仍在保存。只查本张图的请求编号，不重发图片或生图请求。
+      referenceNotice('正在核对参考图是否已保存…');
+      const waits = !error.status || [408, 504].includes(error.status) ? [0, 1000, 3000] : [0];
+      for (const wait of waits) {
+        if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+        if (token !== epoch) break;
+        const latest = await request(path, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+        if (!latest || token !== epoch) break;
+        if (latest.refs.some(ref => ref.requestId === requestId)) return latest;
+        if (latest.revision !== project.revision) {
+          project = latest;
+          break;
+        }
+      }
+      throw error;
+    }
+  }
+
   async function command(action, args = {}) {
     if (saving || !loaded || (agentBusy(project) && action !== 'stop')) return false;
     const token = epoch;
@@ -224,7 +253,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       toast('项目已更新，请核对后重新操作。');
       return false;
     }
-    const post = (path, body, requestId = crypto.randomUUID()) => request(path, { method: 'POST', body: JSON.stringify({ ...body, requestId }) });
+    const post = (path, body) => request(path, { method: 'POST', body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }) });
     const panel = editPanel();
     const controls = dialog.querySelectorAll('button:enabled:not([data-act="close"])');
     saving = true;
@@ -245,9 +274,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       if (action === 'edit' && stagedRefs.length) {
         const total = stagedRefs.length;
         while (stagedRefs.length) {
-          const { image, requestId } = stagedRefs[0];
           referenceNotice(`正在上传参考图 ${total - stagedRefs.length + 1} / ${total}…`);
-          const saved = await post('agent/' + project.id, { action: 'attach', image, revision: project.revision }, requestId);
+          const saved = await attachReference(stagedRefs[0]);
           if (token !== epoch) return false;
           project = saved;
           if (editPanel() !== panel) return false;
@@ -256,7 +284,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         }
         referenceNotice('');
       }
-      const result = await post('agent/' + project.id, { action, revision: project.revision, ...args });
+      const result = action === 'attach' ? await attachReference(args) :
+        await post('agent/' + project.id, { action, revision: project.revision, ...args });
       if (token !== epoch) { taskCenter.refresh(); return false; }
       const newActivity = result.activity && result.activity.id !== project.activity?.id;
       project = result;
@@ -292,8 +321,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     } catch (error) {
       if (token !== epoch) return false;
       const uploading = action === 'attach' || (action === 'edit' && stagedRefs.length > 0);
-      issue = (uploading ? '参考图上传失败。' : '') + error.message;
-      if (project.id && (error.status === 409 || !error.status)) {
+      issue = error.message;
+      if (uploading) issue = (error.status ? '参考图上传失败。' : '暂未确认参考图是否已保存。') + issue;
+      if (!uploading && project.id && (error.status === 409 || !error.status)) {
         const latest = await request('agent/' + project.id).catch(() => null);
         if (token !== epoch) return false;
         if (latest) project = latest;
@@ -396,15 +426,18 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const shot = project.shots[draft.index];
     const source = draft.source ? findVersion(shot, draft.source) : currentVersion(shot);
     const ref = project.refs.find(item => item.id === draft.reference);
+    const waiting = draft.uploads?.length;
     return `<div class="compose ${dense ? 'dense' : ''}"><div class="composer">
       ${shot ? `<div class="quote"><span>${source ? picture(shot, source) : ''}<span class="ellipsis">@${esc(shot.name)}</span>${source ? 'V' + versionNumber(shot, source.id) : ''}</span>${ib('unquote', '移除引用', 'close', '', 13)}</div>` : ''}
       ${ref ? `<div class="quote"><span><img src="${refUrl(ref.id)}" width="22" height="22" alt="">@参考图 ${project.refs.indexOf(ref) + 1} · ${esc(ref.role)}</span>${ib('unquote', '移除引用', 'close', '', 13)}</div>` : ''}
       ${project.refs.length && (!project.messages.length || showRefs) ? refs(project.refs, 'chat') : ''}
+      ${waiting ? `<div class="ref-retry" role="status"><span>${waiting} 张参考图待上传</span>
+        ${btn('retryUpload','继续上传','reload','link',disabled())}${btn('cancelUpload','取消剩余','','quiet small')}</div>` : ''}
       <div class="ref-notice" role="status"></div>
       <textarea id="words" maxlength="8000" rows="${dense ? 1 : project.shots.length ? 2 : 3}" aria-label="创作需求" placeholder="${shot ? '描述修改要求，也可粘贴或拖入参考图…' : project.shots.length ? '继续描述，粘贴参考图或输入 @ 引用图片…' : '描述你的创意，或粘贴、拖入参考图…'}">${esc(draft.text)}</textarea>
       <div class="input-actions">${project.messages.length && project.refs.length ? ib('toggleRefs', '管理参考图', showRefs ? 'minus' : 'plus', '', 19, disabled()) : ib('upload', '上传参考图', 'plus', '', 19, disabled())}${ib('mention', '引用图片', 'at')}
         <button class="model" data-act="settings" aria-label="生成设置" title="生图模型 · ${esc(project.settings.imageModel)}">${ic('image', 14)}<span>生图</span>${esc(modelName(project.settings.imageModel).replace('GPT Image', 'Image'))}${ic('down', 13)}</button>
-        <span class="grow"></span><button data-act="send" class="send" title="发送（Enter）" aria-label="发送" ${disabled()}>${ic('send', 18)}</button>
+        <span class="grow"></span><button data-act="send" class="send" title="发送（Enter）" aria-label="发送" ${waiting ? 'disabled' : disabled()}>${ic('send', 18)}</button>
       </div></div></div>`;
   }
 
@@ -919,28 +952,36 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       project.refs.length < MAX_AGENT_REFS ? btn('upload', '添加参考图', 'plus', '', disabled()) : '');
   }
   async function upload(files) {
-    if (!loaded || !files.length) return;
+    if (!loaded || files?.length === 0) return;
     if (busy()) return referenceNotice(agentBusy(project) ? '正在执行创作任务，请等任务结束后再添加参考图。' : '正在处理图片，请稍后再添加。', true);
     const token = epoch, panel = editPanel();
+    if (!panel && files && draft.uploads) return referenceNotice('请先继续上传或取消剩余图片。', true);
+    const queue = files ? files.map(file => ({ file, requestId: crypto.randomUUID() })) :
+      draft.uploads.filter(item => !project.refs.some(ref => ref.requestId === item.requestId));
     const count = project.refs.length + (panel ? stagedRefs.length : 0);
-    if (files.length + count > MAX_AGENT_REFS) return referenceNotice(`最多添加 ${MAX_AGENT_REFS} 张参考图，当前已有 ${count} 张。`, true);
-    const error = referenceFilesError(files, count);
+    if (queue.length + count > MAX_AGENT_REFS) return referenceNotice(`最多添加 ${MAX_AGENT_REFS} 张参考图，当前已有 ${count} 张。`, true);
+    const error = referenceFilesError(queue.map(item => item.file), count);
     if (error) return referenceNotice(error, true);
+    if (!panel) delete draft.uploads;
     preparingRefs = true;
     const submit = panel ? $('[data-act="runEdit"]') : $('[data-act="send"]');
     if (submit) submit.disabled = true;
     let failure = '';
     try {
-      for (const [i, file] of files.entries()) {
+      for (const [i, { file, requestId }] of queue.entries()) {
         const id = project.id;
-        referenceNotice(`${panel ? '正在读取' : '正在上传'}参考图 ${i + 1} / ${files.length}…`);
+        referenceNotice(`正在读取参考图 ${i + 1} / ${queue.length}…`);
         const image = await prepareImage(file);
         if (token !== epoch || project.id !== id || panel !== editPanel()) return;
         if (panel) {
-          stagedRefs.push({ image, requestId: crypto.randomUUID() });
+          stagedRefs.push({ image, requestId });
         } else {
           showRefs = true;
-          if (!await command('attach', { image })) return;
+          referenceNotice(`正在上传参考图 ${i + 1} / ${queue.length}…`);
+          if (!await command('attach', { image, requestId })) {
+            if (token === epoch) draft.uploads = queue.slice(i);
+            return;
+          }
         }
       }
     } catch (error) {
@@ -1066,6 +1107,11 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
           <div class="sum"><span>已知费用合计</span><strong>${money(total())}</strong></div>
           <p class="tiny">按模型返回的用量和已知单价估算，最终以供应商账单为准。${project.fees.unpriced ? '另有 ' + project.fees.unpriced + ' 笔缺少用量或单价，未计入合计。' : ''}</p></div>`);
       case 'toggleRefs': showRefs = !showRefs; break;
+      case 'retryUpload': return upload();
+      case 'cancelUpload':
+        delete draft.uploads;
+        issue = '';
+        return jumpToChat();
       case 'upload': dialog.close(); $('#files').click(); return;
       case 'editUpload': return $('#editFiles').click();
       case 'unstage':

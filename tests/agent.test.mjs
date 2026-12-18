@@ -110,7 +110,12 @@ test('后台只允许管理员从密钥目录保存 Agent 配置，任务用提�
 test('项目、参考图、会话和版本按账户隔离，编辑计划带版本条件，主图确认后再扩图', async t => {
   const { create, request, api, admin, member, read, command, calls, queue, work } = await setup(t);
   let p = await create({ autoReview: true });
-  p = await command(p, 'attach', { image: 'data:image/jpeg;base64,' + photo });
+  const beforeAttach = p, attachment = { requestId: uuid(), image: 'data:image/jpeg;base64,' + photo };
+  p = await command(p, 'attach', attachment);
+  assert.equal((await read(p)).refs[0].requestId, attachment.requestId);
+  const replay = await command(beforeAttach, 'attach', attachment);
+  assert.equal(replay.revision, p.revision);
+  assert.deepEqual(replay.refs, p.refs);
   p = await command(p, 'role', { ref: p.refs[0].id, role: '色彩' });
   const path = 'agent/refs/' + p.refs[0].id;
   assert.equal((await request(path, undefined, admin)).status, 404);

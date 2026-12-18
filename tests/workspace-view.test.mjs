@@ -1504,7 +1504,7 @@ test('Agent 精修继承自定义尺寸，切换固定尺寸模型后不提交�
   assert.equal(posts[0].action, 'edit');
 });
 
-async function referenceStudio(t, { refs = [], busy = false, onUpload, prepareImage } = {}) {
+async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUpload, prepareImage } = {}) {
   const { window: w } = new JSDOM('<main></main>', { url: 'https://workspace.test/#agent', pretendToBeVisual: true });
   w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   w.ResizeObserver = class { observe() {} disconnect() {} };
@@ -1531,10 +1531,11 @@ async function referenceStudio(t, { refs = [], busy = false, onUpload, prepareIm
         assert.equal(body.revision, project.revision);
         if (body.action === 'attach') {
           await onUpload?.(body);
-          project.refs.push({ id: 'ref-' + requests.length, role: '主体' });
+          project.refs.push({ id: 'ref-' + requests.length, role: '主体', requestId: body.requestId });
         }
         if (body.action === 'detach') project.refs = project.refs.filter(ref => ref.id !== body.ref);
         project.revision = 'revision-' + requests.length;
+        if (body.action === 'attach') await afterUpload?.(body);
       }
       return structuredClone(project);
     },
@@ -1702,4 +1703,99 @@ test('Agent 精修图片读取中不能提交，关闭弹窗不带入下次编�
   find('[data-act=runEdit]').click();
   assert.match(find('#editRefNotice').textContent, /请填写修改要求/);
   assert.equal(requests.length, 0);
+});
+
+test('Agent 大图上传响应丢失后按请求核对已保存的参考图，继续下一张且不重复上传', async t => {
+  let first = true;
+  const { find, transfer, file, requests } = await referenceStudio(t, { afterUpload() {
+    if (first) {
+      first = false;
+      throw new Error('连接超时，请检查网络后重试。');
+    }
+  } });
+  transfer('#words', [file('poster.png'), file('portrait.jpg', 'image/jpeg')]);
+  await until(() => find('.notice') || find('.composer .refs')?.querySelectorAll('img').length === 2);
+  assert.equal(find('.notice')?.textContent || '', '');
+  assert.deepEqual(requests.map(r => r.action), ['attach', 'attach']);
+  assert.notEqual(requests[0].requestId, requests[1].requestId);
+  assert.equal(requests[1].revision, 'revision-1');
+  assert.equal(find('.composer .refs').querySelectorAll('img').length, 2);
+});
+
+test('Agent 大图上传中断支持继续上传，只重试未完成部分，同一张沿用请求编号', async t => {
+  let count = 0;
+  const { find, transfer, file, requests } = await referenceStudio(t, { onUpload: () => {
+    if (++count === 2) throw Object.assign(new Error('图片保存失败'), { status: 503 });
+  } });
+  transfer('#words', [file('poster.png'), file('portrait.jpg'), file('pose.jpg')]);
+  await until(() => find('.notice'));
+  assert.equal(requests.length, 2);
+  assert.equal(find('.composer .refs').querySelectorAll('img').length, 1);
+  assert.equal(find('[data-act=send]').disabled, true);
+  find('[data-act=retryUpload]').click();
+  await until(() => find('.composer .refs')?.querySelectorAll('img').length === 3);
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every(item => item.action === 'attach'));
+  assert.equal(requests[1].requestId, requests[2].requestId);
+  assert.equal(requests[1].image, requests[2].image);
+  assert.equal(new Set(requests.map(item => item.requestId)).size, 3);
+  assert.equal(find('[data-act=retryUpload]'), null);
+  assert.equal(find('[data-act=send]').disabled, false);
+});
+
+test('Agent 大图上传未确认时可取消剩余文件，不上传其他文件也不移除已有图片', async t => {
+  const { find, transfer, file, requests } = await referenceStudio(t, {
+    refs: [{ id: 'saved', requestId: 'different', role: '主体' }],
+    onUpload() { throw Object.assign(new Error('图片服务暂时不可用'), { status: 503 }); },
+  });
+  transfer('#words', [file(), file('next.png')]);
+  await until(() => find('.notice'));
+  find('[data-act=cancelUpload]').click();
+  assert.equal(find('[data-act=retryUpload]'), null);
+  assert.equal(find('[data-act=send]').disabled, false);
+  assert.equal(requests.length, 1);
+  assert.match(find('.composer .reference img').src, /saved$/);
+});
+
+test('Agent 大图上传精修已保存但响应超时，核对后沿用最新版本号，只发一次生图指令', async t => {
+  const { find, transfer, file, requests, openEdit } = await referenceStudio(t, {
+    afterUpload() { throw Object.assign(new Error('请求超时'), { status: 504 }); },
+  });
+  openEdit();
+  transfer('#instruction', [file()]);
+  await until(() => find('#editRefs img'));
+  find('[data-act=runEdit]').click();
+  await until(() => requests.length === 2);
+  assert.deepEqual(requests.map(item => item.action), ['attach', 'edit']);
+  assert.equal(requests[1].revision, 'revision-1');
+  assert.equal(requests[1].instruction, '只调整背景');
+});
+
+test('Agent 大图压缩保留小图原文件，优先保留海报宽高，必要时按比例缩小', async t => {
+  const { w } = setup(t);
+  const draws = [], encodings = [];
+  w.Image = class {
+    set src(value) {
+      this.naturalWidth = 2158;
+      this.naturalHeight = 729;
+      queueMicrotask(() => this.onload());
+    }
+  };
+  w.HTMLCanvasElement.prototype.getContext = () => ({ drawImage: (_source, _x, _y, width, height) => draws.push([width, height]) });
+  w.HTMLCanvasElement.prototype.toBlob = function (done, type, quality) {
+    encodings.push({ type, quality });
+    const bytes = this.width === 2158 ? 625000 : 300000;
+    done(new w.Blob([new Uint8Array(bytes)], { type }));
+  };
+  const small = new w.File(['original'], 'small.png', { type: 'image/png' });
+  assert.equal(await w.prepareAgentImage(small), 'data:image/png;base64,' + w.btoa('original'));
+  assert.equal(draws.length, 0);
+  const large = new w.File([new Uint8Array(2627632)], 'poster.png', { type: 'image/png' });
+  const output = await w.prepareAgentImage(large);
+  assert.ok(output.startsWith('data:image/webp;base64,'));
+  assert.equal(Buffer.from(output.split(',')[1], 'base64').length, 300000);
+  assert.deepEqual(draws.slice(0, 2), [[2158, 729], [2158, 729]]);
+  assert.ok(encodings[0].quality > encodings[1].quality);
+  assert.ok(draws[2][0] < 2158);
+  assert.ok(Math.abs(draws[2][0] / draws[2][1] - 2158 / 729) < 0.01);
 });

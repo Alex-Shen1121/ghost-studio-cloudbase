@@ -116,7 +116,7 @@ const app=document.getElementById('app'), modal=document.getElementById('modal')
 const agentStudio=createAgentStudio({
   request:apiRequest, toast, esc, taskCenter, openTasks, getConfig:()=>apiSettings,
   normalMode:()=>{location.hash=workspaceRoute;},
-  prepareImage:async file=>(await editInput(await blobDataURL(file))).image,
+  prepareImage:prepareAgentImage,
 });
 const inviteAdmin=createInviteAdmin({request:apiRequest,esc,icon,toast,openDialog,closeDialog,onProviderChanged:refreshModels,budgetHTML:()=>community.budgetAdminHTML(),getUser:()=>apiSettings.user,rerender:()=>{if(apiSettings.authenticated&&route.startsWith('admin'))render();}});
 const community=createCommunity({request:apiRequest,esc,icon,toast,openDialog,closeDialog,rerender:(reason)=>{if(reason==='budget'&&route==='agent')return;if(apiSettings.authenticated&&!busy){if(reason==='budget'&&['create','edit'].includes(route))updateSizeSummary();else render();}},getUser:()=>apiSettings.user,getModels:()=>apiSettings.models,getWorks:()=>state.works,onAccount:session=>{invalidateHandoff();pendingHandoff=null;authEpoch++;apiSettings={...apiSettings,...session};render();},onReuse:reuseDescription});
@@ -517,6 +517,29 @@ async function refreshModels(){
 }
 function blobDataURL(blob){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error('图片无法读取。'));reader.readAsDataURL(blob);});}
 function loadImage(url){return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(new Error('原图加载失败，请重新选择图片。'));img.src=url;});}
+async function prepareAgentImage(file) {
+  const limit = 512 * 1024;
+  const data = await blobDataURL(file);
+  const original = await loadImage(data);
+  if (file.size <= limit) return data;
+  // 在浏览器端控制单张传输大小。优先保留海报上的小字和透明背景，先调编码质量再缩放。
+  const edge = Math.max(original.naturalWidth, original.naturalHeight);
+  let scale = data.length < MAX_REFERENCE_PAYLOAD ? 1 : Math.min(1, 2048 / edge);
+  const canvas = document.createElement('canvas');
+  for (let attempt = 0; attempt < 8; attempt++) {
+    canvas.width = Math.max(1, Math.round(original.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(original.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(original, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', attempt ? 0.88 : 0.94));
+    if (!blob) throw new Error('图片压缩失败，请换一张较小的图片。');
+    if (blob.size <= limit) return blobDataURL(blob);
+    // 不支持 WebP 编码的浏览器会返回 PNG，调节质量无效，直接按体积缩放。
+    if (attempt || blob.type !== 'image/webp') scale *= Math.min(0.9, Math.sqrt(limit / blob.size) * 0.95);
+  }
+  throw new Error('参考图仍然过大，请换一张较小的图片。');
+}
 async function editInput(src,selection,payloadLimit=MAX_REFERENCE_PAYLOAD){
   let data;
   if(src.startsWith('data:'))data=src;
