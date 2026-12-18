@@ -1822,6 +1822,12 @@ test('Agent 参考图直传使用私有表单，浏览器只在站内核对完�
   assert.equal(requests[0].requestId, requests[1].requestId);
   assert.equal(requests[1].checksum, direct.checksum);
   assert.equal(requests[1].image, undefined);
+  const preview = find('.composer .reference img').src;
+  assert.match(preview, /^blob:/);
+  assert.equal(await (await fetch(preview)).text(), 'shot.png');
+  find('.composer .remove-ref').click();
+  await until(() => !find('.composer .reference img'));
+  await assert.rejects(fetch(preview));
 });
 
 test('Agent 直传失败先回查，仅在存储端明确缺失时走原通道，精修只提交一次', async t => {

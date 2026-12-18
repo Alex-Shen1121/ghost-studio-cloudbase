@@ -10,7 +10,6 @@ const views = [['A', '对话画布', '画布', 'graph'], ['B', '套图总览', '
 const modelName = id => id?.replace(/^gpt-image-/, 'GPT Image ').replace(/^gpt-/, 'GPT-').replace(/-(luna|astra|sol|terra|sunburst|flare)/, (_, name) => ' ' + name[0].toUpperCase() + name.slice(1)) || '未配置';
 const money = amount => !Number.isFinite(amount) ? '价格待核对' : (amount > 0 && amount < .001 ? '< $0.001' : '$' + amount.toFixed(amount < .1 ? 3 : 2));
 const workUrl = id => '/api/assets/' + encodeURIComponent(id);
-const refUrl = id => '/api/agent/refs/' + encodeURIComponent(id);
 const formatTime = time => new Date(time).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 const attr = i => `data-i="${i}"`;
 const examplePrompts = [
@@ -61,6 +60,15 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   const canvas = createCanvas();
   const drafts = new Map();
   const selections = new Map();
+  const refPreviews = new Map();
+  const refUrl = id => refPreviews.get(id) || '/api/agent/refs/' + encodeURIComponent(id);
+  function releasePreviews(keep = []) {
+    for (const [id, url] of refPreviews) {
+      if (keep.some(ref => ref.id === id)) continue;
+      URL.revokeObjectURL(url);
+      refPreviews.delete(id);
+    }
+  }
   let root, app, dialog, mobile, epoch = 0, config, project, projects = [];
   let layout = 'A', selected = 0, inspector = 'review', filter = 'all', mosaic = false, full = false, drawer = false;
   let mobilePane = 'talk', pin = false, saving = false, syncing = false, loaded = false, issue = '';
@@ -223,7 +231,16 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       body: JSON.stringify({ action: 'attach', revision: project.revision, requestId, ...fields }),
     });
     const start = Date.now(), panel = editPanel();
-    let phase = '正在准备参考图';
+    let phase = '正在准备参考图', file;
+    function confirmed(saved) {
+      if (!saved?.refs) throw new Error('未收到完整的上传结果。');
+      // 核对通过后复用直传时的文件，避免从 OSS 再下载一遍。
+      const ref = saved.refs.find(item => item.requestId === requestId);
+      if (file && ref && token === epoch && !refPreviews.has(ref.id)) {
+        refPreviews.set(ref.id, URL.createObjectURL(file));
+      }
+      return saved;
+    }
     const report = () => {
       if (token !== epoch || panel !== editPanel()) return;
       const seconds = Math.floor((Date.now() - start) / 1000);
@@ -239,7 +256,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         report();
         const body = new FormData();
         for (const [name, value] of Object.entries(upload.fields)) body.append(name, value);
-        body.append('file', await (await fetch(image)).blob(), 'reference');
+        file = await (await fetch(image)).blob();
+        body.append('file', file, 'reference');
         // 跨站表单不读取 OSS 响应。无论上传是否断线，都由站内核对已保存的内容。
         try {
           await fetch(upload.url, { method: 'POST', body, mode: 'no-cors', credentials: 'omit',
@@ -259,8 +277,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
           saved = await post({ image });
         }
       }
-      if (!saved?.refs) throw new Error('未收到完整的上传结果。');
-      return saved;
+      return confirmed(saved);
     } catch (error) {
       if (token !== epoch || (error.status && error.status < 500 && ![408, 409].includes(error.status))) throw error;
       // 慢网时服务端可能仍在保存。只查本张图的请求编号，不重发图片或生图请求。
@@ -272,7 +289,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         if (token !== epoch) break;
         const latest = await request(path, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
         if (!latest || token !== epoch) break;
-        if (latest.refs.some(ref => ref.requestId === requestId)) return latest;
+        if (latest.refs.some(ref => ref.requestId === requestId)) return confirmed(latest);
         if (latest.revision !== project.revision) {
           project = latest;
           break;
@@ -692,6 +709,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
 
   function paint() {
     if (!loaded || !root) return;
+    releasePreviews(project.refs);
     const old = $('#thread'), scroll = old?.scrollTop || 0;
     const atEnd = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 30;
     const editor = root.activeElement?.id === 'words' && $('#words');
@@ -1391,6 +1409,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
   function unmount() {
     epoch++;
+    releasePreviews();
     mobile?.removeEventListener('change', resize);
     canvas.detach();
     dialog?.close();
