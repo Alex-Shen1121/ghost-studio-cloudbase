@@ -312,12 +312,6 @@ export async function handleApi(request, env) {
     if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
-      // 2026-12-18 成图测速临时入口，正式域名管理员同源调用，验证后删除。
-      if (url.pathname === '/api/admin/oss-save-check' && request.method === 'POST' &&
-          request.headers.get('origin') === 'https://image.codingshen.top' && Date.now() < Date.parse('2026-12-18T17:00:00Z')) {
-        const { saveCheck } = await import('./oss-save-check.mjs');
-        return json(await saveCheck(await bodyJSON(request)));
-      }
       if (url.pathname === '/api/admin/agent' && ['GET', 'PUT'].includes(request.method)) return json(await agentAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-optimizer' && ['GET', 'PUT'].includes(request.method)) return json(await optimizerAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-factory' && ['GET', 'PUT'].includes(request.method)) return json(await factoryAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
