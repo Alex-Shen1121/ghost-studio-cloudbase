@@ -180,7 +180,7 @@ async function generate(request, env, owner, background = false) {
 
 export async function generateAgentImage(env, owner, input, agent) {
   const result = await submitGeneration(env, owner, input, false, agent);
-  return result.works[0];
+  return result.works;
 }
 
 async function submitGeneration(env, owner, input, background, agent) {

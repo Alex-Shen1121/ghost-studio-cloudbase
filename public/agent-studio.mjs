@@ -1,5 +1,6 @@
 import { canvasNodes, createCanvas } from './agent-canvas.mjs';
-import { agentBusy, currentVersion, defaultImageOptions, estimateShots, findVersion, MAX_AGENT_REFS, needsReview, REFERENCE_ROLES, shotStatus, versionNumber } from './agent-options.mjs';
+import { agentBusy, currentVersion, defaultImageOptions, estimateShots, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, recommendationLimit, REFERENCE_ROLES, shotStatus, versionNumber } from './agent-options.mjs';
+import { MAX_IMAGE_COUNT } from './image-options.mjs';
 import { downloadArchive, downloadName } from './bulk-actions.mjs';
 import { referenceFilesError } from './media-options.mjs';
 import { MAX_PROMPT_LENGTH } from './prompt-format.mjs';
@@ -58,6 +59,7 @@ function ic(name,s=17,extra=''){return `<svg aria-hidden="true" class="icon ${ex
 export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, getConfig, normalMode, prepareImage }) {
   const canvas = createCanvas();
   const drafts = new Map();
+  const selections = new Map();
   let root, app, dialog, mobile, epoch = 0, config, project, projects = [];
   let layout = 'A', selected = 0, inspector = 'review', filter = 'all', mosaic = false, full = false, drawer = false;
   let mobilePane = 'talk', pin = false, saving = false, syncing = false, loaded = false, issue = '';
@@ -71,10 +73,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   const busy = () => saving || agentBusy(project);
   const model = () => getConfig().models.find(row => row.id === project.settings.imageModel);
   const quality = code => getConfig().qualityNames?.[code] || code;
-  const total = () => project.fees.chat + project.fees.image + project.fees.review;
+  const total = () => project.fees.chat + project.fees.image + project.fees.review + (project.fees.recommend || 0) + (project.fees.summary || 0);
   const estimate = shots => money(estimateShots(shots, model(), project.settings.quality));
   const completed = () => project.shots.filter(shot => shot.current);
-  const missing = () => project.shots.filter(shot => !shot.current);
+  const missing = () => project.shots.filter(shot => !shot.current && !shot.candidates);
+  const awaiting = () => project.shots.findIndex(shot => shot.candidates);
+  const choose = i => btn('candidates', '挑选候选图（' + project.shots[i].candidates.items.length + '）', 'grid', 'primary small', attr(i));
   const disabled = () => busy() ? 'disabled' : '';
   const picked = shot => (layout === 'A' && shot === project.shots[selected] && findVersion(shot, pickedId)) || currentVersion(shot);
   const versionTag = (shot, id = shot.current) => id ? `<span class="version">V${versionNumber(shot, id)}</span>` : '';
@@ -84,11 +88,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (agentBusy(project)) {
       if (run.stopped) return '已停止后续任务，等待在途结果';
       if (run.action === 'message') return '正在整理创作方案…';
-      if (run.action === 'edit') return '正在生成新版本…';
       const jobs = run.jobs.filter(job => ['queued', 'running'].includes(job.state));
+      if (run.action === 'recommend') return 'AI 正在比较候选图…';
+      if (jobs.some(job => job.kind === 'summary')) return 'AI 正在总结画面变化…';
+      if (run.action === 'edit') return '正在生成新版本…';
       const drawing = jobs.some(job => job.kind === 'image');
       return (drawing ? '正在生成' : '正在质检') + ' · ' + project.activity.progress;
     }
+    if (awaiting() >= 0) return project.shots.filter(shot => shot.candidates).length + ' 组候选待选择';
     if (run?.stopped) return '已停止后续任务';
     if (project.activity?.state === 'failed') return '部分任务未完成';
     if (!project.shots.length) return project.messages.length ? '继续补充创作需求' : '说说想做的图片和用途';
@@ -184,7 +191,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         pickedId = next.proposal.source;
       }
       paint();
-      if (candidate >= 0 && layout !== 'A' && !dialog.open && !draft.text) compare(candidate, next.shots[candidate].pending);
+      if (dialog.open && dialog.dataset.kind === 'candidates') {
+        const i = Number(dialog.dataset.index);
+        if (next.shots[i]?.candidates) showCandidates(i);
+        else dialog.close();
+      } else if (!dialog.open && !draft.text && !agentBusy(project)) {
+        if (awaiting() >= 0 && agentBusy(old) && ['generate', 'edit'].includes(next.run.action)) showCandidates(awaiting());
+        else if (candidate >= 0 && layout !== 'A') compare(candidate, next.shots[candidate].pending);
+      }
     }).catch(error => { if (token === epoch) { issue = error.message; paint(); } })
       .finally(() => { if (token === epoch) syncing = false; });
   }
@@ -213,6 +227,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       }
       const result = await post('agent/' + project.id, { action, revision: project.revision, ...args });
       if (token !== epoch) { taskCenter.refresh(); return false; }
+      const newActivity = result.activity && result.activity.id !== project.activity?.id;
       project = result;
       if (action === 'message') {
         if (draft.text.trim() === args.text.trim()) {
@@ -226,9 +241,16 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         pickedId = action === 'version' ? args.workId : args.source;
         if (!draft.text && draft.index === args.index) draft.index = draft.source = null;
       }
+      if (action === 'keep') {
+        selections.delete(args.batchId);
+        selected = args.index;
+        pickedId = project.shots[selected].current;
+        if (!draft.text && draft.index === args.index) draft.index = draft.source = null;
+        canvas.fit();
+      }
       if (action === 'generate' || action === 'edit') { mobilePane = 'canvas'; drawer = false; }
       if (dialog.open) dialog.close();
-      if (project.activity && ['message', 'generate', 'edit', 'review', 'stop'].includes(action)) {
+      if (newActivity || action === 'stop') {
         taskCenter.add({ ...project.activity, workIds: [], count: 0, revision: project.revision });
       }
       return true;
@@ -252,7 +274,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         saving = false;
         app.removeAttribute('aria-busy');
         paint();
-        if (['message', 'generate', 'edit', 'review', 'stop'].includes(action)) taskCenter.refresh();
+        if (agentBusy(project) || action === 'stop') taskCenter.refresh();
       }
     }
   }
@@ -275,11 +297,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   function flag(shot, detailed = false) {
     const job = agentBusy(project) && project.run.jobs.find(item => item.index === at(shot) && item.kind !== 'chat' && ['queued', 'running'].includes(item.state));
     const label = job ? job.state === 'queued' ? '排队中' : job.kind === 'review' ? '质检中' : '生成中' : shotStatus(shot);
-    const [icon, color] = ({ 已通过: ['ok', 'green'], 待选择: ['compare', 'rose'], 待处理: ['warn', 'amber'], 未完成: ['warn', 'bad'],
+    const [icon, color] = ({ 已通过: ['ok', 'green'], 待选图: ['grid', 'rose'], 待选择: ['compare', 'rose'], 待处理: ['warn', 'amber'], 未完成: ['warn', 'bad'],
       待质检: ['check', 'muted'], 待生成: ['time', 'muted'] })[label] || ['spinner', 'rose'];
     return `<span class="flag ${color}" title="${label}" aria-label="${label}">${ic(icon, 15)}${detailed || color === 'amber' ? label : ''}</span>`;
   }
   function picture(shot, version = currentVersion(shot)) {
+    if (!version && shot.candidates) version = shot.candidates.items[0];
     if (!version) {
       const job = project.run?.jobs.find(item => item.kind === 'image' && item.index === at(shot));
       const running = ['queued', 'running', 'blocked'].includes(job?.state);
@@ -319,6 +342,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (agentBusy(project)) {
       return `<div class="activity">${ic('spinner')}${progressText()}${!project.run.stopped && project.run.jobs.some(job => ['queued', 'blocked'].includes(job.state)) ? btn('stop', '停止后续', '', 'link') : btn('tasks', '任务中心', '', 'link')}</div>`;
     }
+    if (awaiting() >= 0) return choose(awaiting());
     if (project.proposal) {
       const { index, instruction, source } = project.proposal;
       return `<div class="quality"><h3>修改${esc(project.shots[index].name)} ${versionTag(project.shots[index], source)}</h3><p>${esc(instruction)}</p>${btn('proposal', '确认修改方案', 'edit', 'primary', attr(index))}</div>`;
@@ -351,13 +375,13 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const feedback = project.activity?.state === 'failed' ? `<div class="failed-step" role="alert">${esc(project.activity.message)}
       ${project.run.action === 'message' ? btn('retryText', '重新编辑需求', '', 'link') : ''}</div>` : '';
     let done = '';
-    if (project.run?.action === 'edit' && project.run.jobs[0].state === 'done') {
+    if (project.run?.action === 'edit' && project.run.jobs[0].state === 'done' && !(project.run.jobs[0].count > 1)) {
       const shot = project.shots[project.run.jobs[0].index], latest = shot.versions.at(-1);
       const parent = versionNumber(shot, latest.parentId);
       done = `<div class="version-result">${ic('ok', 16, 'green')}<span>${esc(shot.name)} V${shot.versions.length} 已生成${parent ? '，基于 V' + parent : ''}。当前使用 V${versionNumber(shot, shot.current)}。</span></div>`;
     }
     return messages + `<section class="assistant">${done}${project.shots.length ? `<button class="planline" data-act="plan">${ic('plan')}<strong>创作计划</strong><div class="grow"></div>${progressText()} ${ic('right',13)}</button>` : ''}
-      ${feedback}${!completed().length && project.shots.length ? `<div class="inlineplan">${project.shots.map((shot, i) =>
+      ${feedback}${!completed().length && awaiting() < 0 && project.shots.length ? `<div class="inlineplan">${project.shots.map((shot, i) =>
         `<button data-act="prompt" ${attr(i)}><span class="idx">${i + 1}</span><span class="ellipsis">${esc(shot.name)}</span><small>${shot.ratio}</small>${ic('edit',14)}</button>`).join('')}</div>
       <div class="cost-line"><span>图片输出预估</span><strong>${estimate(project.shots)}</strong></div>` : ''}
       ${actions()}</section>`;
@@ -398,6 +422,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
   function footer(board = false) {
     const shot = project.shots[selected], v = picked(shot);
+    if (shot.candidates) return `<div class="${board ? 'selection-tools' : 'canvas-foot'}"><strong class="ellipsis">${esc(shot.name)}</strong><div class="grow"></div>${choose(selected)}</div>`;
     const other = v && v.id !== shot.current ? v.id : shot.pending;
     return `<div class="${board ? 'selection-tools' : 'canvas-foot'}"><div class="picked"><div><strong class="ellipsis">${esc(shot.name)}</strong>${versionTag(shot, v?.id)}</div>
       ${board ? '' : `<small>${shot.ratio} · ${esc(quality(v?.quality || project.settings.quality))}画质<span> · ${esc(modelName(v?.model || project.settings.imageModel))}</span></small>`}</div>
@@ -407,17 +432,23 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         ${other && !board ? btn('compare', '<span>对比</span>', 'compare', 'quiet sm', `aria-label="对比版本" data-v="${other}"`) :
           btn('review', '<span>质检</span>', 'scan', 'quiet sm', 'aria-label="AI 质检"')}
         <span class="vline"></span>${ib('download', '下载选中图片', 'download', '', 17, `data-v="${v.id}"`)}${ib('more', '更多图片操作', 'more')}
-        ${board ? '' : btn('quote', '继续修改', 'at', 'primary sm branch', `data-v="${v.id}" title="引用 V${versionNumber(shot, v.id)} 继续对话"`)}` :
+        ${board ? '' : btn('variants', '生成候选', '', 'sm branch variants', `data-v="${v.id}" ${disabled()}`) +
+          btn('quote', '继续修改', 'at', 'primary sm branch', `data-v="${v.id}" title="引用 V${versionNumber(shot, v.id)} 继续对话"`)}` :
         btn('generate', shot.error ? '单独补做' : '生成这张', '', 'small', `data-v="one" ${attr(selected)} ${disabled()}`)}</div>`;
   }
   function rail() {
     if (!mobile.matches) return '';
+    if (awaiting() >= 0 && !agentBusy(project)) return project.shots[selected]?.candidates && layout !== 'C' ? '' :
+      `<div class="run-rail"><span>${progressText()}</span><div class="grow"></div>${choose(awaiting())}</div>`;
     const pending = project.shots.findIndex(shot => shot.pending);
     if (!agentBusy(project) && !missing().length && pending === -1) return '';
     return `<div class="run-rail"><span>${progressText()}</span><div class="grow"></div>
       ${agentBusy(project) ? btn('talk', '查看进度', '', 'link') : pending >= 0 ? btn('compare', '对比版本', 'compare', 'small primary', attr(pending)) : btn('generate', '生成其余 ' + missing().length + ' 张', 'ai', 'small primary', 'data-v="all"')}</div>`;
   }
-  function canvasItem({ shot, index, version, order, key, parentId }) {
+  function canvasItem({ shot, index, version, order, key, parentId, batch }) {
+    if (batch) return `<button data-act="candidates" ${attr(index)} data-key="${key}" class="${mosaic ? 'gallery-item' : 'node'} batch-node">
+      <span class="${mosaic ? 'gallery-label' : 'nodename'}"><b>${batch.items.length} 张待选</b><span class="ellipsis">${esc(shot.name)}</span></span>
+      <span class="imagebox">${picture(shot, batch.items[0])}<span class="pick-badge">${ic('grid', 14)}选图</span></span></button>`;
     const chosen = index === selected && version?.id === picked(shot)?.id;
     const parent = versionNumber(shot, parentId);
     const title = project.shots.length > 1 ? shot.name : parent ? '基于 V' + parent : order ? shot.name : '初次生成';
@@ -431,15 +462,19 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <span class="imagebox">${picture(shot, version)}${chosen && version?.id === shot.current ? marker(shot) : ''}${version ? `<span data-open title="放大查看">${ic('expand',15)}</span>` : ''}</span></button>`;
   }
   function canvasLayout(preview, nodes) {
-    const tools = `<div class="choice mapchoice">${ib('map', '关系视图', 'graph', mosaic ? '' : 'current', 16)}${ib('grid', '网格视图', 'grid', mosaic ? 'current' : '', 16)}</div><span class="vline"></span>
+    const pending = missingSummaries(project.shots);
+    const tools = `${pending.length && !mosaic ? btn('summary', '<span>总结连线</span>', 'ai', 'quiet sm summary-action', `aria-label="AI 总结连线" ${disabled()}`) : ''}
+      <div class="choice mapchoice">${ib('map', '关系视图', 'graph', mosaic ? '' : 'current', 16)}${ib('grid', '网格视图', 'grid', mosaic ? 'current' : '', 16)}</div><span class="vline"></span>
       ${mosaic ? btn('zip', '下载套图', 'download', 'quiet sm') : `<div class="zoomset">${ib('minus', '缩小', 'minus', '', 16)}<button data-act="fit" title="还原视图">${canvas.percent()}</button>${ib('plus', '放大', 'plus', '', 16)}</div>${ib('fit', '整理并适应画布', 'fit')}`}
       ${ib('full', full ? '退出专注模式' : '专注模式', full ? 'close' : 'fullscreen')}`;
     const count = nodes.filter(node => node.version).length;
     const items = nodes.map(canvasItem).join('');
+    const notes = nodes.filter(node => node.version?.parentId && nodes.some(parent => parent.key === node.parentId)).map(({ version, index }) =>
+      `<button class="edge-note ${version.changeSummary ? '' : 'unsummarized'}" data-act="edge" ${attr(index)} data-v="${version.id}" title="${esc(version.changeSummary || '对比前后画面并生成 AI 摘要')}">${esc(version.changeSummary || 'AI 总结')}</button>`).join('');
     const stage = mosaic ? `<div class="grid-scroll scroll"><div class="gallery compactgrid count${nodes.length}">${items}</div></div>` :
-      `<div class="space dots"><div class="world"><svg width="100%" height="100%" class="wires" aria-hidden="true"></svg>${items}</div></div>`;
-    return `<div class="workspace A ${full ? 'focus' : ''}">${talk()}<section class="canvas"><div class="paneltop canvashead">
-      <h2>${preview ? '创作预览' : `创作画布<span class="counttext">${project.shots.length} 张${nodes.length > project.shots.length ? ' · ' + count + ' 个版本' : ''}</span>`}</h2>
+      `<div class="space dots"><div class="world"><svg width="100%" height="100%" class="wires" aria-hidden="true"></svg>${items}${notes}</div></div>`;
+    return `<div class="workspace A ${full ? 'focus' : ''}">${talk()}<section class="canvas"><div class="paneltop canvashead ${nodes.length > 3 || mosaic ? 'many' : ''}">
+      <h2>${preview ? '创作预览' : `创作画布<span class="counttext">${project.shots.length} 张${count > project.shots.length ? ' · ' + count + ' 个版本' : ''}</span>`}</h2>
       <div class="grow"></div>${preview ? btn('settings', '生成设置', 'adjust', 'quiet') : tools}</div>
       ${preview ? planStage() : stage + rail() + footer()}</section></div>`;
   }
@@ -460,6 +495,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
 
   function report(shot) {
+    if (shot.candidates) return `<div class="emptyreport"><h3>候选图待选择</h3>${choose(at(shot))}</div>`;
     const v = currentVersion(shot), check = v?.review;
     if (!v) return `<div class="emptyreport">${ic('image', 24)}<h3>${shot.error ? '这张图没有完成' : '等待生成图片'}</h3><p>${esc(shot.error || '出图后可检查主体、构图和画面文字。')}</p>
       ${btn('generate', '生成这张', '', 'primary', `data-v="one" ${disabled()}`)}</div>`;
@@ -514,7 +550,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const atEnd = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 30;
     const editor = root.activeElement?.id === 'words' && $('#words');
     const range = editor && [editor.selectionStart, editor.selectionEnd];
-    const preview = !completed().length && !project.run?.jobs.some(job => job.kind === 'image');
+    const preview = !completed().length && awaiting() < 0 && !project.run?.jobs.some(job => job.kind === 'image' && job.state !== 'done');
     const nodes = layout === 'A' && !preview ? canvasNodes(project.shots) : [];
     canvas.detach();
     app.className = 'mobile-' + mobilePane + (full ? ' maximized' : '');
@@ -567,6 +603,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
 
   function promptEditor(i, id) {
     const shot = project.shots[i], v = id ? findVersion(shot, id) : currentVersion(shot), canEdit = !v && !busy();
+    if (shot.candidates && !v) return showCandidates(i);
     const body = `<div class="form"><div class="source-head">${v ? picture(shot, v) : `<span class="idx">${i + 1}</span>`}
       <div><h3>${esc(shot.name)} ${versionTag(shot, v?.id)}</h3><p>${shot.ratio} · ${esc(modelName(v?.model || project.settings.imageModel))} · ${esc(quality(v?.quality || project.settings.quality))}画质</p></div>${v?.id === shot.current ? flag(shot, true) : ''}</div>
       ${canEdit ? `<label class="field">图片名称<input id="shotName" maxlength="40" value="${esc(shot.name)}"></label>` : ''}
@@ -577,20 +614,50 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       (canEdit ? btn('saveShot','保存修改','','primary',attr(i)) : btn('quote','引用这张图片','at','primary',attr(i) + (v ? ` data-v="${v.id}"` : ''))));
   }
 
+  function countInput(i, count = 1) {
+    return `<select class="output-count" ${attr(i)} aria-label="第 ${i + 1} 个节点生成数量">${Array.from({ length: MAX_IMAGE_COUNT }, (_, j) =>
+      `<option value="${j + 1}" ${count === j + 1 ? 'selected' : ''}>${j + 1} 张</option>`).join('')}</select>`;
+  }
+  function refreshEstimate() {
+    const fields = [...dialog.querySelectorAll('.output-count')];
+    const editing = dialog.dataset.kind === 'edit';
+    const mainFirst = !editing && fields.length > 1 && fields[0].dataset.i === '0' && Number(fields[0].value) > 1;
+    const output = [];
+    fields.forEach((field, i) => {
+      const deferred = mainFirst && i > 0;
+      field.parentElement.classList.toggle('later', deferred);
+      if (!deferred) output.push(...Array(Number(field.value)).fill(project.shots[field.dataset.i]));
+    });
+    $('#outputCost').textContent = estimate(output);
+    $('#outputTotal').textContent = output.length + ' 张';
+    $('#countHint').textContent = mainFirst ? '先选定主图，再单独确认其余节点。下方只计算本次主图用量。' :
+      fields.some(field => Number(field.value) > 1) ? '多张结果可勾选保留，也可先请 AI 推荐。所有生成结果均计入用量。' :
+        editing ? '新图会保留为独立版本，可与当前版本对比。' : '每个节点可生成 1–10 张。';
+    const submit = dialog.querySelector('[data-act="run"],[data-act="runEdit"]');
+    submit.textContent = (mainFirst ? '先生成主图 ' : '确认生成 ') + output.length + ' 张';
+    const summary = $('#summaryOption');
+    if (summary) summary.hidden = !fields.some((field, i) => (!mainFirst || !i) && (editing || Number(field.dataset.i) > 0) && field.value === '1');
+  }
+  const summaryOption = () => '<div id="summaryOption"><label class="checkline"><input type="checkbox" id="autoSummary" checked>AI 对比前后图片，生成连线摘要</label><p class="tiny">按对话模型实际用量另计。多张候选在选留时确认。</p></div>';
+  const summarize = () => !!$('#autoSummary')?.checked && !$('#summaryOption').hidden;
+
   function confirmImages(scope, index) {
-    const items = project.shots.filter((item, i) => !item.current && (scope === 'all' || (scope === 'main' ? i === 0 : i === index)));
+    if (project.shots[0]?.candidates) return showCandidates(0);
+    const items = project.shots.filter((item, i) => !item.current && !item.candidates && (scope === 'all' || (scope === 'main' ? i === 0 : i === index)));
     if (!items.length) return toast('所选图片已完成。');
     if (scope === 'one' && index > 0 && !project.shots[0].current) return toast('请先完成主视觉。');
-    const checks = project.settings.autoReview && scope !== 'main' ? items.length + (scope === 'all' ? project.shots.filter(needsReview).length : 0) : 0;
     show('confirm', scope === 'main' ? '先生成主视觉' : completed().length ? '确认补充生成' : '确认生成', `<div class="form">
       <p>${scope === 'main' ? '本次只生成主图。确认画面后，再决定是否制作其他图片。' : completed().length ? '只提交以下未完成项，成功图片会保留。' : items.length > 1 ? '先生成主视觉，再使用主图作为参考制作衍生图。' : '将根据已确认的提示词制作这张图。'}</p>
-      <div class="confirm-items">${items.map(item => `<div><span>${at(item) + 1}　${esc(item.name)}<small class="shot-spec">${item.ratio} · ${esc(model()?.sizes[item.ratio] || '尺寸不可用')} · ${esc(quality(project.settings.quality))}画质</small></span><small>${estimate([item])}</small></div>`).join('')}</div>
+      <div class="confirm-items">${items.map(item => `<div><span>${at(item) + 1}　${esc(item.name)}<small class="shot-spec">${item.ratio} · ${esc(model()?.sizes[item.ratio] || '尺寸不可用')} · 单张 ${estimate([item])}</small></span>${countInput(at(item), item.plannedCount)}</div>`).join('')}</div>
+      <p class="tiny" id="countHint"></p>
       ${items.some(item => item.error) ? '<p class="bad">上次请求可能已经计费，请先核对我的作品与项目用量。补做会作为新请求计费。</p>' : ''}
-      <div class="lineprice"><span>${esc(modelName(project.settings.imageModel))}</span><b>${items.length} 张</b></div>
-      ${checks ? `<div class="lineprice"><span>完成后自动质检</span><b>${checks} 张</b></div>` : ''}
-      <div class="sum"><span>图片输出预估</span><strong>${estimate(items)}</strong></div>
-      <p class="tiny">估算不含输入、对话和质检费用。每张图单独执行，按模型实际用量计费。</p></div>`,
-    close() + btn('run', '确认生成 ' + items.length + ' 张', 'ai', 'primary', `data-v="${scope}" ${attr(index)} ${disabled()}`));
+      <div class="lineprice"><span>${esc(modelName(project.settings.imageModel))} · ${esc(quality(project.settings.quality))}画质</span><b id="outputTotal"></b></div>
+      ${project.settings.autoReview && scope !== 'main' ? '<p class="tiny">自动质检已开启，每个节点只检查采用的图片，选留后开始检查。</p>' : ''}
+      ${items.some(item => at(item) > 0) ? summaryOption() : ''}
+      <div class="sum"><span>本次图片输出预估</span><strong id="outputCost"></strong></div>
+      <p class="tiny">估算不含输入、对话和质检费用，按模型实际用量计费。</p></div>`,
+    close() + btn('run', '确认生成', '', 'primary', `data-v="${scope}" ${attr(index)} ${disabled()}`));
+    refreshEstimate();
   }
   function showCheck(indexes) {
     if (!indexes.length) return;
@@ -610,19 +677,83 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (tab === 'versions') show('versions', shot.name + ' · 版本记录', versions(shot));
     else show('review', 'AI 质检 · ' + shot.name, `<div class="report-flex"><div class="review-canvas dots"><div class="review-image" style="--ratio:${aspect(shot)}">${picture(shot)}${marker(shot)}</div></div><div class="review-text">${report(shot)}</div></div>`, '', 'review-modal');
   }
-  function edit(i, instruction = '', source) {
+  function edit(i, instruction = '', source, count = 1) {
     const shot = project.shots[i];
+    if (shot.candidates) return showCandidates(i);
     if (!shot.current) return promptEditor(i);
     const version = source ? findVersion(shot, source) : picked(shot);
     if (!version) return toast('找不到所选版本，请刷新项目。');
     selected = i;
-    show('edit', '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
+    show('edit', count > 1 ? '生成候选图' : '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
         <p>${shot.ratio} · ${esc(quality(project.settings.quality))}画质 · ${esc(modelName(project.settings.imageModel))}</p></div></div>
       <label class="field">修改要求<textarea rows="5" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
-      <div class="sum"><span>1 张 · 图片输出预估</span><strong>${estimate([shot])}</strong></div>
+      <div class="lineprice"><span>生成数量</span>${countInput(i, count)}</div>
+      <p class="tiny" id="countHint"></p>${summaryOption()}
+      <div class="sum"><span><b id="outputTotal"></b> · 图片输出预估</span><strong id="outputCost"></strong></div>
       ${shot.error ? '<p class="bad">上次请求可能已经计费，请核对作品和用量后再确认。</p>' : ''}
-      <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成新版本，所有旧版都会保留。新图生成后可对比选择，采用前仍使用 V${versionNumber(shot, shot.current)}。输入费用另按用量计算。</p></div>`,
-    close() + btn('runEdit', '确认生成新版本', 'wand', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`));
+      <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成，采用前仍使用 V${versionNumber(shot, shot.current)}。所有旧版都会保留，输入费用另计。</p></div>`,
+    close() + btn('runEdit', '确认生成', '', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`));
+    refreshEstimate();
+  }
+
+  function showCandidates(i) {
+    const shot = project.shots[i], batch = shot.candidates;
+    const { items, recommendations = [] } = batch, limit = recommendationLimit(items.length);
+    if (!selections.has(batch.id)) selections.set(batch.id, { ids: new Set(), current: shot.current, summarize: true });
+    const running = agentBusy(project) && project.run.action === 'recommend' && project.run.jobs[0].index === i;
+    const failed = project.activity?.state === 'failed' && project.run.action === 'recommend' && project.run.jobs[0].index === i;
+    dialog.dataset.index = i;
+    show('candidates', shot.name + ' · ' + items.length + ' 张候选图', `<div class="pick-panel">
+      <div class="pick-intro"><div><h3>${running ? 'AI 正在比较候选图…' : recommendations.length ? 'AI 推荐了 ' + recommendations.length + ' 张' : '勾选要加入画布的图片'}</h3>
+        <p class="tiny">${recommendations.length ? '推荐只作参考，最终由你选择。' : limit ? `可请 ${esc(modelName(config.model))} 推荐至多 ${limit} 张，按对话模型实际用量计费。` : '至少有 3 张候选图时可使用 AI 推荐。'}</p></div>
+        ${recommendations.length ? btn('usePicks', '勾选推荐', 'ai', 'small', attr(i)) : limit ? btn('recommend', 'AI 推荐', running ? 'spinner' : 'ai', 'small rose', `${attr(i)} ${disabled()}`) : ''}</div>
+      ${failed ? `<p class="bad">${esc(project.activity.message)} 可手动选图，再次推荐会重新计费。</p>` : ''}
+      ${items.length < batch.requested ? `<p class="amber">请求 ${batch.requested} 张，已保存 ${items.length} 张。没有自动补做，请核对用量。</p>` : ''}
+      <div class="pick-grid" style="--count:${Math.min(5, items.length)}">${items.map((item, j) => {
+        const match = recommendations.find(rec => rec.id === item.id);
+        return `<div class="pick-card"><button class="pick-image" data-act="togglePick" ${attr(i)} data-v="${item.id}" aria-label="候选图 ${j + 1}" aria-pressed="false">
+          ${picture(shot, item)}<span class="pick-check">${ic('check', 15)}</span></button>
+          ${ib('inspectPick', '放大候选图 ' + (j + 1), 'expand', 'pick-zoom', 15, `${attr(i)} data-v="${item.id}"`)}
+          <div class="pick-caption"><b>图 ${j + 1}</b>${match ? `<span>${ic('ai', 13)}AI 推荐</span>` : ''}</div>
+          ${match ? `<p class="pick-reason">${esc(match.reason)}</p>` : ''}</div>`;
+      }).join('')}</div></div>`,
+      `<div class="pick-options">${btn('pickAll', '全选', '', 'link', attr(i))}${btn('pickNone', '清空选择', '', 'link', attr(i))}
+        <div class="grow"></div><label>采用版本 <select id="primaryPick" ${attr(i)}></select></label></div>
+      ${items[0].parentId ? `<label class="checkline"><input type="checkbox" id="pickSummary" ${attr(i)} ${selections.get(batch.id).summarize ? 'checked' : ''}>AI 总结保留版本的连线，按用量计费</label>` : ''}
+      <p class="tiny">${batch.autoReview ? '自动质检采用的版本。' : ''}未勾选的图留在「我的作品」，已生成图片均计费。</p>` +
+      btn('discardPicks', '都不保留', '', 'link', `${attr(i)} ${disabled()}`) + '<div class="grow"></div>' + btn('close', '稍后再选') +
+        btn('keep', '保留所选', '', 'primary', attr(i)), 'pick-modal');
+    updateSelection(i);
+  }
+  function updateSelection(i) {
+    const shot = project.shots[i], batch = shot.candidates, choice = selections.get(batch.id);
+    const { ids } = choice;
+    for (const button of dialog.querySelectorAll('.pick-image')) button.setAttribute('aria-pressed', String(ids.has(button.dataset.v)));
+    const options = shot.current ? [`<option value="${shot.current}">沿用 V${versionNumber(shot, shot.current)}</option>`] : [];
+    batch.items.forEach((item, j) => {
+      if (ids.has(item.id)) options.push(`<option value="${item.id}">候选图 ${j + 1}</option>`);
+    });
+    if (!choice.current || (choice.current !== shot.current && !ids.has(choice.current))) choice.current = shot.current || ids.values().next().value;
+    const primary = $('#primaryPick');
+    primary.innerHTML = options.join('') || '<option value="">待选择</option>';
+    primary.value = choice.current || '';
+    primary.disabled = !ids.size;
+    const keep = dialog.querySelector('[data-act=keep]');
+    keep.disabled = busy() || !ids.size;
+    keep.textContent = '保留 ' + ids.size + ' 张';
+  }
+
+  function showEdge(i, id) {
+    const shot = project.shots[i], version = findVersion(shot, id);
+    const source = project.shots.find(item => findVersion(item, version.parentId));
+    const original = findVersion(source, version.parentId);
+    const title = (item, v) => (item !== shot || source !== shot ? item.name + ' ' : '') + 'V' + versionNumber(item, v.id);
+    const tile = (item, v) => `<figure>${picture(item, v)}<figcaption>${esc(title(item, v))}</figcaption></figure>`;
+    show('edge', title(source, original) + ' → ' + title(shot, version),
+      `<div class="edge-images">${tile(source, original)}${tile(shot, version)}</div>
+        <h3 class="edge-summary">${ic('ai', 16, 'rose')}${esc(version.changeSummary || '这条连线还没有摘要')}</h3>
+        ${version.instruction ? `<p class="tiny">修改要求　${esc(version.instruction)}</p>` : ''}`,
+      btn('close', '返回画布') + (version.changeSummary ? '' : btn('summary', 'AI 总结这条连线', 'ai', 'primary', `data-v="${id}" ${disabled()}`)), 'edge-modal');
   }
 
   function enlarge(i, id) {
@@ -672,7 +803,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   function mention() {
     const references = project.refs.map((ref, i) =>
       `<button class="plan-row" data-act="quoteRef" data-v="${ref.id}"><img src="${refUrl(ref.id)}" alt=""><span class="plan-row-text"><strong>参考图 ${i + 1}</strong><small>${esc(ref.role)}参考</small></span></button>`).join('');
-    const images = canvasNodes(project.shots).map(({ shot, index, version }) =>
+    const images = canvasNodes(project.shots).filter(node => !node.batch).map(({ shot, index, version }) =>
       `<button class="plan-row" data-act="quote" ${attr(index)} ${version ? 'data-v="' + version.id + '"' : ''}>${version ? picture(shot, version) : `<span class="idx">${index + 1}</span>`}<span class="plan-row-text"><strong>图 ${index + 1} · ${esc(shot.name)}</strong>${version ? `<small>${version.id === shot.current ? '使用中' : version.id === shot.pending ? '待确认' : '历史版本'}</small>` : ''}</span>${versionTag(shot, version?.id)}</button>`).join('');
     show('mention', '引用图片', `<div class="rowlist">${images + references || '<p class="tiny">添加参考图或制定计划后，可以在对话中引用。</p>'}</div>`,
       project.refs.length < MAX_AGENT_REFS ? btn('upload', '添加参考图', 'plus', '', disabled()) : '');
@@ -749,6 +880,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'prev':
       case 'next': selected = (selected + (act === 'prev' ? -1 : 1) + project.shots.length) % project.shots.length; pin = false; break;
       case 'select':
+        if (shot.candidates && !v) return showCandidates(i);
         if (target.closest('[data-open]') || (i === selected && layout === 'B' && shot.current)) return enlarge(i, v);
         selected = i;
         pin = inspector === 'review' && layout === 'C' && shotStatus(shot) === '待处理';
@@ -773,8 +905,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         return;
       case 'saveSettings': return command('settings', { imageModel: $('#imageModel').value, quality: $('#quality').value, autoReview: $('#autoReview').checked });
       case 'costs':
-        return show('costs', '项目用量', `<div class="form">${[['chat','对话与规划'],['image','图片生成与精修'],['review','AI 质检']].map(([key, title]) =>
-          `<div class="lineprice"><span>${title}</span><b>${money(project.fees[key])}</b></div>`).join('')}
+        return show('costs', '项目用量', `<div class="form">${[['chat','对话与规划'],['image','图片生成与精修'],['review','AI 质检'],['recommend','候选图推荐'],['summary','连线摘要']].map(([key, title]) =>
+          `<div class="lineprice"><span>${title}</span><b>${money(project.fees[key] || 0)}</b></div>`).join('')}
           <div class="sum"><span>已知费用合计</span><strong>${money(total())}</strong></div>
           <p class="tiny">按模型返回的用量和已知单价估算，最终以供应商账单为准。${project.fees.unpriced ? '另有 ' + project.fees.unpriced + ' 笔缺少用量或单价，未计入合计。' : ''}</p></div>`);
       case 'toggleRefs': showRefs = !showRefs; break;
@@ -827,7 +959,56 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         button.textContent = '已复制';
         return;
       case 'generate': return confirmImages(v, i);
-      case 'run': return command('generate', { scope: v, index: i, confirm: true });
+      case 'run': {
+        const counts = project.shots.map(() => 1);
+        for (const field of dialog.querySelectorAll('.output-count')) counts[field.dataset.i] = Number(field.value);
+        return command('generate', { scope: v, index: i, counts, summarize: summarize(), confirm: true });
+      }
+      case 'candidates': return showCandidates(i);
+      case 'inspectPick': {
+        const item = shot.candidates.items.find(item => item.id === v);
+        return show('inspectPick', '候选图 ' + (shot.candidates.items.indexOf(item) + 1),
+          `<div class="lightbox dots"><div class="lightimage" style="--ratio:${aspect(shot)}">${picture(shot, item)}</div></div>`,
+          btn('candidates', '返回选图', 'left', '', attr(i)) + btn('togglePick', selections.get(shot.candidates.id).ids.has(v) ? '取消勾选' : '勾选这张', 'check', 'primary', `${attr(i)} data-v="${v}"`), 'large-modal');
+      }
+      case 'togglePick':
+      case 'pickAll':
+      case 'pickNone':
+      case 'usePicks': {
+        const batch = shot.candidates, { ids } = selections.get(batch.id);
+        if (act === 'togglePick') ids.has(v) ? ids.delete(v) : ids.add(v);
+        if (act === 'pickNone') ids.clear();
+        if (act === 'pickAll') batch.items.forEach(item => ids.add(item.id));
+        if (act === 'usePicks') batch.recommendations.forEach(item => ids.add(item.id));
+        if (dialog.dataset.kind === 'inspectPick') return showCandidates(i);
+        return updateSelection(i);
+      }
+      case 'recommend':
+        return show('recommend', 'AI 推荐候选图', `<p>${esc(modelName(config.model))} 将对比这批 ${shot.candidates.items.length} 张候选图，最多推荐 ${recommendationLimit(shot.candidates.items.length)} 张，并说明理由。</p>
+          <p class="tiny">按模型实际用量计费。推荐不会改变已勾选的图片，也不会自动保留。</p>`,
+          btn('candidates', '返回选图', '', '', attr(i)) + btn('runRecommend', '确认推荐', 'ai', 'primary', attr(i)));
+      case 'runRecommend':
+        if (await command('recommend', { index: i, batchId: shot.candidates.id, confirm: true })) showCandidates(i);
+        return;
+      case 'discardPicks':
+        return show('discardPicks', '这批图都不加入画布？', '<p>所有候选图仍可在「我的作品」查看，本次生成用量不变。</p>',
+          btn('candidates', '返回选图', '', '', attr(i)) + btn('discardBatch', '确认不保留', '', 'primary', attr(i)));
+      case 'discardBatch':
+      case 'keep': {
+        const batchId = shot.candidates.id, choice = selections.get(batchId), discard = act === 'discardBatch';
+        const saved = await command('keep', { index: i, batchId, workIds: discard ? [] : [...choice.ids], discard,
+          current: discard ? undefined : choice.current, summarize: !discard && choice.summarize, confirm: true });
+        if (saved && !busy() && awaiting() >= 0) showCandidates(awaiting());
+        return;
+      }
+      case 'edge': return showEdge(i, v);
+      case 'summary': {
+        const count = v ? 1 : Math.min(MAX_IMAGE_COUNT, missingSummaries(project.shots).length);
+        return show('summary', 'AI 总结连线', `<p>将用 ${esc(modelName(config.model))} 对比 ${count} 条连线的前后图片，生成简短的变更摘要并保存在画布上。</p>
+          <p class="tiny">只分析已有图片，按对话模型实际用量计费。不会生成新图或更改采用的版本。</p>`,
+          close() + btn('runSummary', '确认总结 ' + count + ' 条', 'ai', 'primary', v ? `data-v="${v}"` : ''));
+      }
+      case 'runSummary': return command('summary', { workId: v, confirm: true });
       case 'review':
       case 'versions': return openReport(i, act);
       case 'check': return showCheck([i]);
@@ -844,7 +1025,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'proposal': return edit(i, project.proposal.instruction, project.proposal.source);
       case 'fix': return edit(i, currentVersion(shot).review.suggestion, shot.current);
       case 'edit': return edit(i, '', v);
-      case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value, confirm: true });
+      case 'variants': return edit(i, '保留主体和关键细节，尝试不同的构图、光线与背景。', v, 3);
+      case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value,
+        count: Number($('.output-count').value), summarize: summarize(), confirm: true });
       case 'compare': compareMode = 'split'; return compare(i, v);
       case 'sideBySide':
       case 'slider': compareMode = act === 'slider' ? 'slider' : 'split'; return compare(i, compareId);
@@ -899,6 +1082,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       }
     });
     root.addEventListener('change', ({ target }) => {
+      if (target.matches('.output-count')) refreshEstimate();
+      if (target.id === 'primaryPick' || target.id === 'pickSummary') {
+        const choice = selections.get(project.shots[target.dataset.i].candidates.id);
+        if (target.id === 'primaryPick') choice.current = target.value;
+        else choice.summarize = target.checked;
+      }
       if (target.id === 'imageModel') {
         const choices = getConfig().models.find(row => row.id === target.value).qualities;
         const previous = $('#quality').value;
@@ -941,6 +1130,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   function reset() {
     unmount();
     drafts.clear();
+    selections.clear();
     project = config = null;
     projects = [];
     draft = { text: '', index: null };

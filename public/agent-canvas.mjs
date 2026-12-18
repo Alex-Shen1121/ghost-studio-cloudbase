@@ -29,10 +29,17 @@ export function positionShots(shots, width, height) {
 
 // 每个版本对应一个节点。只有未出图的计划项使用占位节点。
 export function canvasNodes(shots) {
-  return shots.flatMap((shot, index) => (shot.versions.length ? shot.versions : [null]).map((version, order) => ({
-    shot, index, version, order, ratio: shot.ratio, key: version?.id || 'plan-' + index,
-    parentId: version ? version.parentId : index ? shots[0].current || 'plan-0' : null,
-  })));
+  return shots.flatMap((shot, index) => {
+    const nodes = shot.versions.map((version, order) => ({
+      shot, index, version, order, ratio: shot.ratio, key: version.id, parentId: version.parentId,
+    }));
+    const batch = shot.candidates;
+    if (batch || !nodes.length) nodes.push({
+      shot, index, batch, order: nodes.length, ratio: shot.ratio, key: batch?.id || 'plan-' + index,
+      parentId: batch ? batch.items[0].parentId : index ? shots[0].current || 'plan-0' : null,
+    });
+    return nodes;
+  });
 }
 
 // 同一底图的子版本在右侧分行，父图居中对齐自己的子树。主图和衍生图也遵循实际引用关系。
@@ -54,10 +61,16 @@ export function positionVersions(nodes, width, height) {
     else rows++;
     node.row = (first + rows - 1) / 2;
   }
-  roots.forEach(root => place(root, 0));
+  if (roots.length === nodes.length) {
+    // 首次生成保留的多张图都是起点，平铺展示，不在它们之间虚构修改关系。
+    columns = Math.min(roots.length, Math.max(2, Math.ceil(Math.sqrt(roots.length * width / Math.max(1, height)))));
+    rows = Math.ceil(roots.length / columns);
+    roots.forEach((node, i) => { node.column = i % columns; node.row = Math.floor(i / columns); });
+  } else roots.forEach(root => place(root, 0));
 
   const room = Math.max(1, width - (width < 620 ? 26 : 56));
-  const gapX = Math.min(72, room / columns * .24), gapY = Math.min(62, height / rows * .45);
+  let gapX = Math.min(roots.length === nodes.length ? 28 : 144, room / columns * (width < 620 ? .24 : .36));
+  const gapY = Math.min(62, height / rows * (width < 620 ? .44 : .32));
   const maxW = (room - gapX * (columns - 1)) / columns, maxH = Math.max(1, height / rows - gapY);
   const widths = Array(columns).fill(0);
   let rowHeight = 0;
@@ -68,15 +81,17 @@ export function positionVersions(nodes, width, height) {
     widths[node.column] = Math.max(widths[node.column], node.width);
     rowHeight = Math.max(rowHeight, node.height);
   }
-  let left = (width - widths.reduce((sum, w) => sum + w, 0) - gapX * (columns - 1)) / 2;
+  const used = widths.reduce((sum, w) => sum + w, 0);
+  if (roots.length !== nodes.length) gapX = Math.min(180, (room - used) / (columns - 1));
+  let left = (width - used - gapX * (columns - 1)) / 2;
   const centers = widths.map(w => { left += w + gapX; return left - gapX - w / 2; });
   return tree.map(node => ({
-    x: centers[node.column], y: height / 2 + gapY / 5 + (node.row - (rows - 1) / 2) * (rowHeight + gapY),
+    x: centers[node.column], y: height / 2 + gapY / 10 + (node.row - (rows - 1) / 2) * (rowHeight + gapY),
     width: node.width, height: node.height,
   }));
 }
 
-function wire(source, dest, lane) {
+function wire(source, dest, lane, note) {
   const dx = dest.x - source.x, dy = dest.y - source.y;
   const vertical = Math.abs(dx) < (source.width + dest.width) / 2 && Math.abs(dy) > (source.height + dest.height) / 2;
   const x = vertical ? 0 : Math.sign(dx), y = vertical ? Math.sign(dy) : 0;
@@ -84,6 +99,18 @@ function wire(source, dest, lane) {
   const tx = dest.x - x * (dest.width / 2 + 6), ty = dest.y - y * (dest.height / 2 + 6);
   const mx = (sx + tx) / 2, my = (sy + ty) / 2;
   let path = vertical ? `M ${sx} ${sy} C ${sx} ${my} ${tx} ${my} ${tx} ${ty}` : `M ${sx} ${sy} C ${mx} ${sy} ${mx} ${ty} ${tx} ${ty}`;
+  if (note) {
+    const gap = (tx - sx) * x;
+    const inline = gap > 72;
+    // 多个分支在靠近父图时共用很小的空间，先拐向子图所在行再放置摘要。
+    const bend = inline && sy !== ty ? gap * .32 * x : 0;
+    if (bend) path = `M ${sx} ${sy} C ${sx + bend / 2} ${sy} ${sx + bend / 2} ${ty} ${sx + bend} ${ty} H ${tx}`;
+    note.classList.toggle('compact', !inline);
+    note.classList.toggle('short', dest.height < 54);
+    Object.assign(note.style, { left: (inline ? mx + bend / 2 : dest.x) + 'px',
+      top: (inline ? ty : dest.y + dest.height / 2 + 6) + 'px',
+      maxWidth: (inline ? gap - Math.abs(bend) - 16 : dest.width) + 'px' });
+  }
   if (lane != null) {
     const gap = (tx - sx) * .15;
     path = `M ${sx} ${sy} C ${sx + gap} ${sy} ${sx + gap} ${lane} ${sx + gap * 1.5} ${lane} H ${tx - gap * 1.5} C ${tx - gap} ${lane} ${tx - gap} ${ty} ${tx} ${ty}`;
@@ -93,7 +120,7 @@ function wire(source, dest, lane) {
 }
 
 export function createCanvas() {
-  let space, world, observer, drag, nodes, positions, pan = { x: 0, y: 0 }, zoom = 1;
+  let space, world, observer, drag, nodes, positions, pan = { x: 0, y: 0 }, zoom = 1, fitted = 1;
   const offsets = new Map();
   function draw() {
     if (!world) return;
@@ -108,13 +135,13 @@ export function createCanvas() {
     });
     const byId = new Map(items.map((item, i) => [nodes[i].key, item]));
     const links = [];
-    const expanded = nodes.some(node => node.order);
+    const expanded = nodes.some(node => node.order || node.version?.parentId);
     if (expanded || (space.clientWidth >= 620 && space.clientHeight >= 310)) {
       nodes.forEach(({ parentId }, i) => {
         const source = byId.get(parentId);
         if (!source) return;
         const lane = !expanded && i === 3 && !offsets.size ? (items[1].y + items[2].y) / 2 - 12 : null;
-        links.push(wire(source, items[i], lane));
+        links.push(wire(source, items[i], lane, nodes[i].note));
       });
     }
     world.firstElementChild.innerHTML = links.join('');
@@ -131,7 +158,7 @@ export function createCanvas() {
     const rect = space.getBoundingClientRect();
     const x = clientX == null ? 0 : clientX - rect.left - rect.width / 2;
     const y = clientY == null ? 0 : clientY - rect.top - rect.height / 2;
-    const next = Math.max(.25, Math.min(8, zoom + delta));
+    const next = Math.max(Math.min(.25, fitted), Math.min(8, zoom + delta));
     pan = { x: x - (x - pan.x) * next / zoom, y: y - (y - pan.y) * next / zoom };
     zoom = next;
     transform();
@@ -139,7 +166,7 @@ export function createCanvas() {
   function fit() {
     offsets.clear();
     pan = { x: 0, y: 0 };
-    zoom = 1;
+    zoom = fitted;
     draw();
   }
   function detach() {
@@ -149,12 +176,24 @@ export function createCanvas() {
   function attach(element, entries) {
     detach();
     space = element;
-    nodes = entries;
+    const notes = new Map([...element.querySelectorAll('.edge-note')].map(note => [note.dataset.v, note]));
+    nodes = entries.map(node => ({ ...node, note: notes.get(node.key) }));
     world = space.firstElementChild;
     const resize = () => {
       if (space !== element) return;
-      const place = nodes.some(node => node.order) ? positionVersions : positionShots;
-      positions = place(nodes, space.clientWidth, space.clientHeight);
+      const place = nodes.some(node => node.order || node.version?.parentId) ? positionVersions : positionShots;
+      const w = space.clientWidth, h = space.clientHeight;
+      positions = place(nodes, w, h);
+      // 密集分支按更大的画布排版，缩放时标题、连线文字和图片保持相同比例。
+      const edge = Math.min(...positions.map(item => Math.max(item.width, item.height)));
+      const factor = w && h && nodes.length > 4 && edge < 82 ? 104 / edge : 1;
+      if (factor > 1) {
+        positions = place(nodes, w * factor, h * factor).map(item => ({
+          ...item, x: item.x - w * (factor - 1) / 2, y: item.y - h * (factor - 1) / 2,
+        }));
+      }
+      if (zoom === fitted) zoom = 1 / factor;
+      fitted = 1 / factor;
       draw();
     };
     resize();
@@ -163,7 +202,7 @@ export function createCanvas() {
     let moved = false;
     const touches = new Map();
     space.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || event.target.closest('[data-open]')) return;
+      if (event.button !== 0 || event.target.closest('[data-open],.edge-note')) return;
       if (event.pointerType === 'touch') {
         touches.set(event.pointerId, event);
         if (touches.size > 1) {

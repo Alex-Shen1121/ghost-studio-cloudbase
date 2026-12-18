@@ -3,8 +3,8 @@ import { decodeReference } from './prompt-factory.mjs';
 import { activeApiKey } from './provider.mjs';
 import { readTask, TASK_LIFETIME } from './tasks.mjs';
 import { agentConfig, askAgent, readAgentImage, validateShot } from './agent-model.mjs';
-import { modelCapabilities } from '../public/image-options.mjs';
-import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, needsReview, REFERENCE_ROLES } from '../public/agent-options.mjs';
+import { countError, MAX_IMAGE_COUNT, modelCapabilities } from '../public/image-options.mjs';
+import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, recommendationLimit, REFERENCE_ROLES } from '../public/agent-options.mjs';
 
 const projectKey = (owner, id) => `projects/${owner}/${id}.json`;
 const uuid = () => crypto.randomUUID();
@@ -53,10 +53,14 @@ function advance(project) {
   const images = jobs.filter(job => job.kind === 'image');
   const ready = [];
   for (const job of jobs.filter(item => item.state === 'blocked')) {
-    if (job.kind === 'review' && images.some(active)) continue;
+    if (job.kind !== 'image' && images.some(active)) continue;
     if (job.kind === 'image' && images.some(item => item.index === 0 && active(item))) continue;
     const source = project.shots[job.kind === 'image' ? 0 : job.index];
-    if (stopped || !source.current) { job.state = 'skipped'; continue; }
+    if (job.kind === 'summary') {
+      job.targets = images.filter(image => image.state === 'done' && image.count === 1)
+        .map(image => project.shots[image.index].versions.at(-1)).filter(version => version.parentId).map(version => version.id);
+    }
+    if (stopped || (job.kind === 'summary' ? !job.targets.length : !source.current)) { job.state = 'skipped'; continue; }
     job.state = 'queued';
     job.expires = now() + queuedTime;
     ready.push(job);
@@ -75,7 +79,7 @@ function advance(project) {
 function applyResult(project, job, result) {
   const shot = project.shots[job.index];
   if (job.kind === 'chat') {
-    if (result.shots && project.shots.some(item => item.current)) throw invalid('已有成图的计划不能被覆盖。请引用图片修改，或新建项目。');
+    if (result.shots && project.shots.some(item => item.current || item.candidates)) throw invalid('已有成图的计划不能被覆盖。请引用图片修改，或新建项目。');
     if (result.proposal) {
       const target = project.shots[result.proposal.index];
       if (!target?.current || (job.index != null && result.proposal.index !== job.index)) throw invalid('未能定位要修改的图片，请使用 @ 引用目标成图。');
@@ -90,15 +94,26 @@ function applyResult(project, job, result) {
     const summary = result.reply || (result.shots ? `已整理 ${result.shots.length} 张图片的创作计划，请确认画面和比例。` : '已整理修改建议，请确认修改范围。');
     project.messages.push({ role: 'assistant', text: summary, time: now(), ...project.run.config });
     if (!result.reply) job.replySource = 'summary';
+  } else if (job.kind === 'recommend') {
+    shot.candidates.recommendations = result;
+  } else if (job.kind === 'summary') {
+    for (const version of project.shots.flatMap(item => item.versions)) {
+      if (result.has(version.id)) version.changeSummary = result.get(version.id);
+    }
   } else if (job.kind === 'review') {
     const target = currentVersion(shot);
     target.review = { ...result, ...project.run.config, time: now() };
     target.accepted = false;
   } else {
-    const { id, timestamp, model, qualityCode, prompt, ratio, size, parentId, mime } = result;
-    shot.versions.push({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, mime, parentId, instruction: job.instruction || '' });
-    if (shot.current) shot.pending = id;
-    else shot.current = id;
+    const items = result.map(({ id, timestamp, model, qualityCode, prompt, ratio, size, parentId, mime }) =>
+      ({ id, timestamp, model, quality: qualityCode, prompt, ratio, size, mime, parentId, instruction: job.instruction || '' }));
+    if (job.count > 1) {
+      shot.candidates = { id: job.id, requested: job.count, items, autoReview: job.autoReview === true };
+    } else {
+      shot.versions.push(items[0]);
+      if (shot.current) shot.pending = items[0].id;
+      else shot.current = items[0].id;
+    }
     shot.error = '';
     if (job.instruction) project.proposal = null;
   }
@@ -115,7 +130,7 @@ async function finish(env, message, result, error) {
       catch (cause) { failure = cause; }
     }
     if (usage) {
-      if (Number.isFinite(usage.costUsd)) project.fees[job.kind] += usage.costUsd;
+      if (Number.isFinite(usage.costUsd)) project.fees[job.kind] = (project.fees[job.kind] || 0) + usage.costUsd;
       else project.fees.unpriced++;
     }
     job.state = failure ? 'failed' : 'done';
@@ -151,8 +166,8 @@ async function dispatch(env, owner, project, jobs) {
 async function recover(env, owner, project) {
   for (const job of project.run.jobs.filter(item => active(item) && item.expires <= now())) {
     const task = job.kind === 'image' && await readTask(env.BUCKET, owner, job.id);
-    const work = task?.result?.works?.[0];
-    await finish(env, { owner, projectId: project.id, jobId: job.id }, work, work ? null :
+    const works = task?.result?.works;
+    await finish(env, { owner, projectId: project.id, jobId: job.id }, works, works?.length ? null :
       new ApiError(504, 'agent_interrupted', task?.message || '任务已超时，未自动重发。请先核对作品和用量。'));
   }
 }
@@ -172,7 +187,7 @@ async function generateShot(env, owner, project, job, generateImage) {
   ].filter(Boolean).join('\n');
   return generateImage(env, owner, {
     requestId: job.id, model: project.settings.imageModel, quality: project.settings.quality, ratio: shot.ratio,
-    mode: images.length ? 'edit' : 'generate', prompt, count: 1, parentId: source,
+    mode: images.length ? 'edit' : 'generate', prompt, count: job.count ?? 1, parentId: source,
   }, { images, projectId: project.id, title: shot.name });
 }
 
@@ -214,7 +229,9 @@ export async function processAgentJob(env, message, generateImage) {
       return;
     }
     if (!(error instanceof ApiError)) console.error('Agent 执行中断', { jobId, ...safeErrorDetails(error) });
-    failure = error;
+    // 批次中途保存失败时，只展示已经入库的候选，不再请求上游补图。
+    if (job.kind === 'image' && job.count > 1) result = (await readTask(env.BUCKET, owner, job.id))?.result?.works;
+    if (!result?.length) failure = error;
   }
   await finish(env, message, result, failure);
 }
@@ -247,25 +264,66 @@ async function startRun(env, session, project, input) {
     if (input.confirm !== true) throw invalid('请先确认本次任务。');
     if (action === 'generate') {
       if (!['main', 'all', 'one'].includes(input.scope)) throw invalid('请选择本次要生成的图片。');
+      const counts = input.counts === undefined ? project.shots.map(() => input.count === undefined ? 1 : input.count) : input.counts;
+      if (!Array.isArray(counts) || counts.length !== project.shots.length || counts.some(countError)) throw invalid('每个节点请选择 1–10 张图片。');
       const main = project.shots[0];
-      if (main?.pending) throw invalid('请先选定主视觉版本。');
+      if (main?.pending || main?.candidates) throw invalid('请先选定主视觉版本。');
       if (input.scope === 'one' && (!shot || (index > 0 && !main.current))) throw invalid('请先完成主视觉。');
+      const autoReview = project.settings.autoReview && input.scope !== 'main';
       project.shots.forEach((item, i) => {
-        if (item.current || (input.scope === 'main' && i !== 0) || (input.scope === 'one' && i !== index)) return;
+        if (item.current || item.candidates || (input.scope === 'main' && i !== 0) || (input.scope === 'one' && i !== index)) return;
+        // 多张主图须先选定底图，衍生图的数量留到下一次确认，不提前计费。
+        if (i > 0 && !main.current && counts[0] > 1) {
+          item.plannedCount = counts[i];
+          return;
+        }
+        delete item.plannedCount;
         item.error = '';
-        add('image', i, i > 0 && !main.current);
+        add('image', i, i > 0 && !main.current, { count: counts[i], autoReview });
       });
       if (!jobs.length) throw invalid('所选图片已经完成，未重复生成。');
-      if (project.settings.autoReview && input.scope !== 'main') {
+      if (autoReview) {
         project.shots.forEach((item, i) => {
-          if (jobs.some(job => job.index === i) || (input.scope === 'all' && needsReview(item))) add('review', i, true);
+          if (jobs.some(job => job.index === i && job.count === 1) || (input.scope === 'all' && needsReview(item))) add('review', i, true);
         });
       }
     } else if (action === 'edit') {
       if (!findVersion(shot, input.source)) throw conflict();
+      if (shot.candidates) throw invalid('请先处理这个节点的候选图。');
+      const count = input.count === undefined ? 1 : input.count;
+      if (countError(count)) throw invalid(countError(count));
       if (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > 4000) throw invalid('请填写 1 到 4000 字的修改要求。');
       shot.error = '';
-      add('image', index, false, { instruction: input.instruction.trim(), source: input.source });
+      add('image', index, false, { instruction: input.instruction.trim(), source: input.source, count });
+    } else if (action === 'recommend' || action === 'keep') {
+      const batch = shot?.candidates;
+      if (!batch || batch.id !== input.batchId) throw conflict();
+      if (action === 'recommend') {
+        if (batch.recommendations) throw invalid('这一批已有推荐结果。');
+        if (!recommendationLimit(batch.items.length)) throw invalid('至少需要 3 张候选图才能推荐。');
+        add('recommend', index);
+      } else {
+        const ids = input.workIds;
+        if (!Array.isArray(ids) || ids.length > batch.items.length || new Set(ids).size !== ids.length ||
+          (!ids.length && input.discard !== true)) throw invalid('请勾选要保留的候选图。');
+        const kept = batch.items.filter(item => ids.includes(item.id));
+        if (kept.length !== ids.length || (input.current != null && input.current !== shot.current && !ids.includes(input.current))) {
+          throw invalid('只能采用已勾选的候选图或原有的当前版本。');
+        }
+        delete shot.candidates;
+        if (!kept.length) return [];
+        shot.versions.push(...kept);
+        shot.current = input.current ?? shot.current ?? ids[0];
+        shot.pending = null;
+        if (batch.autoReview) add('review', index);
+        if (input.summarize === true && kept[0].parentId) add('summary', index, false, { targets: kept.map(item => item.id) });
+        if (!jobs.length) return [];
+      }
+    } else if (action === 'summary') {
+      const missing = missingSummaries(project.shots);
+      const targets = missing.filter(item => input.workId === undefined || item.id === input.workId).slice(0, MAX_IMAGE_COUNT).map(item => item.id);
+      if (!targets.length) throw invalid('没有待总结的连线。');
+      add('summary', null, false, { targets });
     } else if (action === 'review') {
       if (!Array.isArray(input.indexes) || !input.indexes.length || input.indexes.length > project.shots.length) throw invalid('请选择需要质检的图片。');
       for (const i of new Set(input.indexes)) {
@@ -273,9 +331,13 @@ async function startRun(env, session, project, input) {
         add('review', i);
       }
     } else throw invalid('不支持此操作。');
+    if (input.summarize === true && jobs.some(job => job.kind === 'image' && job.count === 1 && (job.source || job.index > 0))) {
+      add('summary', null, true);
+    }
   }
   const { model, effort } = await agentConfig(env);
-  const label = { message: '对话与规划', generate: '生成套图', edit: '单图精修', review: '图片质检' }[action];
+  const label = { message: '对话与规划', generate: '生成套图', edit: '单图精修', review: '图片质检',
+    recommend: '候选图推荐', keep: '处理保留的图片', summary: '总结画面变化' }[action];
   project.run = { jobs, authVersion: session.user.version, config: { model, effort }, action, stopped: false };
   project.activity = { id: uuid(), kind: 'agent', projectId: project.id, started: now(), prompt: project.title + ' · ' + label,
     model: jobs[0].kind === 'image' ? project.settings.imageModel : model };
@@ -359,7 +421,7 @@ export async function agentRequest(env, session, id, input, getModels) {
       break;
     }
     case 'shot':
-      if (!shot || shot.current) throw invalid('只能修改尚未生成的计划项。');
+      if (!shot || shot.current || shot.candidates) throw invalid('只能修改尚未生成的计划项。');
       Object.assign(shot, validateShot(input, modelCapabilities(project.settings.imageModel).ratios), { error: '' });
       project.planVersion++;
       break;

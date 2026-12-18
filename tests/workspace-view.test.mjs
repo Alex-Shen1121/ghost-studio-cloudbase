@@ -1214,3 +1214,76 @@ test('对话画布同时显示历史版本，选图不改变采用状态，确�
   assert.match(find('.compare-stage').textContent, /V3.*V4/s);
   assert.equal(posts.length, 2);
 });
+
+test('节点候选数量联动预估，AI 推荐与手动勾选独立，连线摘要可查看来源与结果', async t => {
+  const id = 'project-picks-123', posts = [];
+  const versions = [{ ...works[0] }, { ...works[1], parentId: works[0].id, changeSummary: '换成餐厅背景' }];
+  const items = Array.from({ length: 10 }, (_, i) => ({ ...works[1], id: 'candidate-' + i, parentId: works[0].id }));
+  const shot = { name: '海报', current: works[1].id, prompt: '海报', ratio: '3:2', versions };
+  const project = { id, title: '测试候选', shots: [shot], messages: [{ role: 'user', text: '宣传海报' }],
+    revision: 'first', planVersion: 1, refs: [], settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+  const { w } = setup(t, { handler: (path, init) => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path !== '/api/agent/' + id) return;
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      project.revision = body.action;
+      if (body.action === 'edit') shot.candidates = { id: 'batch-123', requested: 10, items };
+      if (body.action === 'recommend') shot.candidates.recommendations = items.slice(1, 4).map(item => ({ id: item.id, reason: '光线自然' }));
+      if (body.action === 'keep') {
+        shot.versions.push(...items.filter(item => body.workIds.includes(item.id)));
+        shot.current = body.current;
+        delete shot.candidates;
+      }
+    }
+    return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => w.document.querySelector('[data-action=agent-open]'));
+  w.document.querySelector('[data-action=agent-open]').click();
+  const find = selector => w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  const action = name => find(`[data-act="${name}"]`).click();
+  await until(() => find('.edge-note'));
+  assert.equal(find('.edge-note').textContent, '换成餐厅背景');
+  action('edge');
+  assert.equal(find('.edge-images').querySelectorAll('img').length, 2);
+  find('dialog .modal-head [data-act=close]').click();
+  find('.node').click();
+  action('variants');
+  const count = find('.output-count'), cost = find('#outputCost').textContent;
+  assert.equal(count.options.length, 10);
+  count.value = '10';
+  count.dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.notEqual(find('#outputCost').textContent, cost);
+  assert.equal(find('#outputTotal').textContent, '10 张');
+  assert.equal(posts.length, 0);
+  action('runEdit');
+  await until(() => find('.batch-node'));
+  assert.equal(posts[0].count, 10);
+  assert.equal(posts[0].source, versions[0].id);
+  assert.equal(posts[0].summarize, false);
+  find('.batch-node').click();
+  assert.equal(find('.pick-grid').children.length, 10);
+  assert.equal(find('[data-act=keep]').disabled, true);
+  action('togglePick');
+  action('recommend');
+  assert.match(find('dialog').textContent, /最多推荐 3 张/);
+  assert.equal(posts.length, 1);
+  action('runRecommend');
+  await until(() => find('[data-act=usePicks]'));
+  assert.equal(find('.pick-grid').querySelectorAll('[aria-pressed=true]').length, 1);
+  assert.equal(find('.pick-grid').querySelectorAll('.pick-reason').length, 3);
+  action('usePicks');
+  assert.match(find('[data-act=keep]').textContent, /4 张/);
+  const primary = find('#primaryPick');
+  primary.value = items[1].id;
+  primary.dispatchEvent(new w.Event('change', { bubbles: true }));
+  action('keep');
+  await until(() => find('.world')?.querySelectorAll('.node').length === 6);
+  assert.deepEqual(posts.map(post => post.action), ['edit', 'recommend', 'keep']);
+  assert.equal(posts[2].summarize, true);
+  assert.equal(posts[2].current, items[1].id);
+  assert.equal(find('.node.chosen').dataset.v, items[1].id);
+  assert.equal(find('.world').querySelectorAll('.edge-note.unsummarized').length, 4);
+});
