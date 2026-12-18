@@ -55,6 +55,30 @@ function editPixels(w,axis,value){const field=w.document.querySelector(`[data-di
 function dimensionsShown(w){return [w.document.querySelector('#width-main').valueAsNumber,w.document.querySelector('#height-main').valueAsNumber];}
 function stepPixels(w,axis,direction){const field=w.document.querySelector(`[data-dimension=${axis}]`);if(direction>0)field.stepUp();else field.stepDown();editPixels(w,axis,field.valueAsNumber);}
 
+test('打开选图器后重绘工作台或加载反推历史，文件选择事件仍能到达页面',async t=>{
+  const history=Promise.withResolvers();
+  const {w,app}=setup(t,{imageSizes:{'原图.png':{width:1280,height:960}},handler:path=>path==='/api/prompt-factory'?history.promise:null});
+  await until(()=>w.document.querySelector('.workspace'));
+  const choose=input=>{
+    Object.defineProperty(input,'files',{configurable:true,value:[new w.File(['image'],'原图.png',{type:'image/png'})]});
+    input.dispatchEvent(new w.Event('change',{bubbles:true}));
+  };
+  const normal=w.document.getElementById('upload');
+  app.render();
+  assert.ok(normal.isConnected);
+  choose(normal);
+  await until(()=>w.document.querySelector('.reference-item'));
+  w.location.hash='factory';await until(()=>w.document.querySelector('.factory-layout'));
+  const picker=w.document.getElementById('factory-upload'),zone=w.document.querySelector('.factory-upload-zone');
+  history.resolve(Response.json({tasks:[],config:{model:'gpt-6-luna',effort:'max'}}));
+  await until(()=>!zone.isConnected);
+  assert.ok(picker.isConnected);
+  choose(picker);
+  await until(()=>w.document.querySelector('.factory-source-image img'));
+  assert.equal(w.document.querySelector('.factory-source-image img').alt,'原图.png');
+  assert.equal(w.document.querySelectorAll('#factory-upload').length,1);
+});
+
 test('普通创作旧默认自动切换到 Sunburst，保留另选的型号，新建时恢复默认',async t=>{
   const sunburst='gpt-image-2.6-sunburst',old='gpt-image-2.5-flare';
   const key='yingjian-live-v1:'+user.id;

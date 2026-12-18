@@ -18,6 +18,34 @@ test('上传原图后提交分析结构与补充要求，完成后可带入；�
   }finally{factory.reset();dom.window.close();}
 });
 
+for(const opening of [false,true])test('首次进入工厂选择新图时，'+(opening?'未返回的历史详情':'迟到的历史列表')+'不能覆盖新图',async t=>{
+  const dom=new JSDOM('<div></div>'),list=Promise.withResolvers(),detail=Promise.withResolvers(),image=Promise.withResolvers(),started=Promise.withResolvers();
+  const submitted=[];
+  const factory=createPromptFactory({
+    request:async(path,options)=>{
+      if(options){submitted.push(JSON.parse(options.body));return {task:{...factoryFixture,state:'running'}};}
+      if(path==='prompt-factory')return list.promise;
+      started.resolve();return detail.promise;
+    },
+    esc:String,icon:()=>'',toast:()=>{},document:dom.window.document,rerender:()=>{},
+    prepareImage:()=>image.promise,getModels:()=>[modelCapabilities('gpt-image-2.6-sunburst')],
+    getSelectedModel:()=>'',getTasks:()=>({analysisActiveCount:0}),onTask:()=>{},
+  });
+  t.after(()=>{factory.reset();dom.window.close();});
+  const load=factory.refresh(true);
+  if(opening){list.resolve({config:{},tasks:[factoryFixture]});await started.promise;}
+  const selected=factory.files([{name:'新海报.png'}]);
+  list.resolve({config:{},tasks:[factoryFixture]});
+  detail.resolve(factoryFixture);
+  await load;
+  image.resolve({...factoryFixture.source,image:'blob:poster',name:'新海报.png',dataURL:'data:image/png;base64,NEW'});
+  await selected;
+  assert.match(factory.html(),/新海报.png/);
+  assert.doesNotMatch(factory.html(),/正在读取反推结果/);
+  await factory.action('factory-analyze',{});
+  assert.deepEqual(submitted.map(item=>item.image),['data:image/png;base64,NEW']);
+});
+
 for(const mode of ['成功','断线后确认','明确缺失','校验失败','确认超时','退出登录'])test('反推直传 · '+mode,async t=>{
   const dom=new JSDOM('<div id="root"></div>'),doc=dom.window.document,calls=[],tasks=[],forms=[];
   const dataURL='data:image/webp;base64,'+Buffer.from('webp-test').toString('base64');
