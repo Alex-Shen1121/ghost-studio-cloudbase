@@ -1,3 +1,4 @@
+import { enqueue } from '../server/agent-queue.mjs';
 import { waitUntil } from '@vercel/functions';
 import { handleApi } from '../server/api.mjs';
 import { createApplicationStorage } from '../server/storage.mjs';
@@ -13,7 +14,7 @@ export default {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
       SESSION_SECRET: process.env.SESSION_SECRET,
       BUCKET: bucket,
-      waitUntil,
+      waitUntil, enqueue,
     });
   },
 };

@@ -1,3 +1,4 @@
+import { createAgentStudio } from '../public/agent-studio.mjs';
 import * as drafts from '../public/workspace-draft.mjs';
 import * as imageFeedback from '../public/image-feedback.mjs';
 import test from 'node:test';
@@ -35,7 +36,7 @@ function setup(t,{session,handler,withCommunity=false,storage={},storageError=fa
       set src(url){const size=imageSizes[url]||imageSizes[url.replace(/^blob:/,'')];assert.ok(size,'测试图片需要真实尺寸夹具');this.naturalWidth=size.width;this.naturalHeight=size.height;if(size.defer)pendingImages.push(this);else queueMicrotask(()=>this.onload());}
     };
   }
-  Object.assign(w,{createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},drafts,imageFeedback,promptFormat,media,selection,options,imageDimensions,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
+  Object.assign(w,{createAgentStudio,createPromptOptimizer:config=>createPromptOptimizer({...config,document:w.document})},drafts,imageFeedback,promptFormat,media,selection,options,imageDimensions,pricing,bulk,{createPromptFactory:config=>createPromptFactory({...config,document:w.document,navigator:w.navigator}),changelogHTML,structuredClone,AbortSignal,Response,ResizeObserver:class{observe(){}disconnect(){}},matchMedia:()=>({matches:true}),scrollTo:()=>{},enhanceSelects:()=>{},closeSelectMenu:()=>{},createTaskCenter:config=>tasks.createTaskCenter({...config,schedule:w.setTimeout.bind(w),cancel:w.clearTimeout.bind(w)}),activeTask:tasks.activeTask,taskLabel:tasks.taskLabel,createInviteAdmin:()=>({reset(){}}),createCommunity:()=>({budgetSummary:()=> '图片额度 · 待校准余额',estimateHint:()=>'',refreshBudget:async()=>{},reset(){}})});
   w.HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};w.HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};
   if(withCommunity)w.createCommunity=createCommunity;
   w.HTMLElement.prototype.scrollIntoView=function(){};
@@ -1047,4 +1048,50 @@ test('生成数量摘要跟随真实输入，生图与独立反推名额分别�
   assert.match(w.document.querySelector('.task-count').textContent,/3 \/ 3.*反推 1/);
   assert.equal(w.document.querySelector('.generate-btn').disabled,true);
   assert.match(w.document.querySelector('[data-action=tasks]').getAttribute('aria-label'),/4 个任务/);
+});
+
+test('普通创作和 Agent 整页互切不弹窗，三种布局保持同一选择、对话草稿与后台只读配置', async t => {
+  const id = 'project-1234567890';
+  const project = {
+    id, title: '夏日画册', messages: [{ role: 'user', text: '生成四张图' }, { role: 'assistant', text: '请确认计划。' }],
+    revision: 'revision-1', planVersion: 1, refs: [], settings: { imageModel: models[0].id, quality: 'high', autoReview: false },
+    fees: { image: .85, chat: .03, review: .01 }, shots: works.map((work, i) => ({
+      name: '画面 ' + (i + 1), prompt: work.prompt, current: work.id, ratio: '3:2', versions: [{ ...work, quality: 'high', timestamp: Date.now() }],
+    })),
+  };
+  const { w, calls } = setup(t, { handler: path => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6-luna', effort: 'medium' } });
+    if (path === '/api/agent/' + id) return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  const ordinary = () => w.document.querySelector('#prompt');
+  const studio = () => w.document.querySelector('#agent-studio')?.shadowRoot;
+  await until(ordinary);
+  ordinary().value = '普通创作未提交';
+  ordinary().dispatchEvent(new w.Event('input', { bubbles: true }));
+  w.document.querySelector('[data-action=agent-open]').click();
+  await until(() => studio()?.querySelector('.node'));
+  const root = studio(), find = selector => root.querySelector(selector);
+  assert.equal(find('.view-switch .current').dataset.v, 'A');
+  assert.equal(root.querySelectorAll('.node').length, 4);
+  assert.equal(ordinary(), null);
+  find('#words').value = 'Agent 未提交';
+  find('#words').dispatchEvent(new w.Event('input', { bubbles: true }));
+  find('.node[data-i="2"]').click();
+  find('.view-switch [data-v=B]').click();
+  assert.equal(find('.gallery-item.chosen').dataset.i, '2');
+  assert.equal(find('#words').value, 'Agent 未提交');
+  find('.view-switch [data-v=C]').click();
+  assert.equal(find('.filmbtn.selected').dataset.i, '2');
+  find('.inspecttabs [data-v=talk]').click();
+  find('.dialogModel').click();
+  await until(() => find('dialog[open] .readonly-model'));
+  assert.match(find('.readonly-model').textContent, /gpt-6-luna.*medium/s);
+  assert.equal(find('.readonly-model select'), null);
+  find('dialog [data-act=close]').click();
+  find('[data-act=standard]').click();
+  await until(ordinary);
+  assert.equal(ordinary().value, '普通创作未提交');
+  assert.equal(w.document.querySelector('dialog[open]'), null);
+  assert.equal(calls.filter(row => row.init.method === 'POST').length, 0);
 });

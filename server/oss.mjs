@@ -4,11 +4,11 @@ import { createHash } from 'node:crypto';
 import { ApiError, safeErrorDetails } from './errors.mjs';
 
 export const OSS_PREFIX = 'ghost-studio/';
-export const imageKey = key => typeof key === 'string' && (key.startsWith('images/') || key.startsWith('analysis-images/'));
+export const imageKey = key => typeof key === 'string' && (key.startsWith('images/') || key.startsWith('analysis-images/') || key.startsWith('agent-images/'));
 const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const transientError = error => [-1, -2, 408, 429, 500, 502, 503, 504].includes(error.status) || ['ResponseTimeoutError', 'ConnectionTimeoutError'].includes(error.name);
 const objectKey = key => {
-  if (typeof key !== 'string' || !/^(images|analysis-images)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(key)) throw new Error('图片存储路径不正确');
+  if (typeof key !== 'string' || !/^(images|analysis-images|agent-images)\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(key)) throw new Error('图片存储路径不正确');
   return OSS_PREFIX + key;
 };
 

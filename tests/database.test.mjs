@@ -9,6 +9,7 @@ import { reserveTask, listTasks } from '../server/tasks.mjs';
 import { accountStatistics } from '../server/account-stats.mjs';
 import { budgetInfo } from '../server/budget.mjs';
 import { changeInvites, inviteOverview } from '../server/invites.mjs';
+import { migrateAgentProjects } from '../scripts/migrate-agent-projects.mjs';
 import { importLegacyRecords, legacySchema, businessTables } from '../scripts/migrate-business-tables.mjs';
 import { testDatabase, closeTestDatabases } from './database-fixture.mjs';
 
@@ -43,7 +44,7 @@ async function verifyDatabase(t,sql) {
   const fixture=await fixtures(),{rows,user,token,work}=fixture;
   await sql.query(legacySchema);
   await sql.query('INSERT INTO ghost_records(path,value,etag) SELECT path,value,etag FROM jsonb_to_recordset($1::jsonb) AS r(path text,value jsonb,etag text)',[JSON.stringify(rows)]);
-  const result=await importLegacyRecords(sql,rows,{freezeLegacy:true});assert.equal(result.businessTables,15);
+  const result=await importLegacyRecords(sql,rows,{freezeLegacy:true});assert.equal(result.businessTables,16);
   const records=createDatabaseStorage(sql),env={BUCKET:records,SESSION_SECRET:crypto.randomUUID()},cookie='yingjian_account='+token;
   await t.test('完整迁移并保留原登录态、密码、密文、原图路径和任务状态',async()=>{
     await records.ready();
@@ -59,6 +60,36 @@ async function verifyDatabase(t,sql) {
     const tables=await sql.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'");assert.deepEqual(new Set(tables.map(row=>row.table_name)),new Set([...businessTables,'ghost_records']));
     await assert.rejects(async()=>await sql.query("UPDATE ghost_records SET etag='changed'"),/旧数据表已封存/);
     await assert.rejects(async()=>await sql.query('DELETE FROM invitation_bindings WHERE account_id=$1',[user.id]),/invite_binding_immutable/);
+  });
+  await t.test('在新建夹具中还原版本 2，重复增量升级保留会话、密钥、作品和项目条件写入', async () => {
+    // 此处仅操作本用例刚从空库创建、尚无项目的测试表。
+    await sql.transaction([
+      sql.query('SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM agent_projects) THEN 1 ELSE 0 END'),
+      sql.query('DROP TABLE agent_projects'),
+      sql.query('UPDATE schema_migrations SET version=2 WHERE version=3'),
+    ]);
+    const prior = createDatabaseStorage(sql);
+    await prior.ready();
+    assert.equal(prior.projects.ready, false);
+    assert.ok((await listTasks(prior, user.id)).tasks.length);
+    const snapshot = async () => (await sql.query(`SELECT (SELECT count(*) FROM sessions) AS sessions,
+      (SELECT jsonb_agg(data ORDER BY id) FROM works) AS works,
+      (SELECT jsonb_agg(value ORDER BY name) FROM app_settings) AS settings`))[0];
+    const before = await snapshot();
+    await migrateAgentProjects(sql);
+    await records.ready();
+    assert.equal(records.projects.ready, true);
+    const key = `projects/${user.id}/project-0000000001.json`;
+    const { etag } = await records.put(key, JSON.stringify({ title: '夏日花器', shots: [] }), { onlyIf: { etagDoesNotMatch: '*' } });
+    await migrateAgentProjects(sql);
+    assert.equal((await records.get(key)).etag, etag);
+    const writes = await Promise.all(['第一份', '第二份'].map(title => createDatabaseStorage(sql).put(
+      key, JSON.stringify({ title, shots: [] }), { onlyIf: { etagMatches: etag } })));
+    assert.equal(writes.filter(Boolean).length, 1);
+    assert.equal((await records.projects.list(user.id)).length, 1);
+    assert.deepEqual(await records.projects.list('other-space'), []);
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual((await sql.query('SELECT version FROM schema_migrations ORDER BY version')).map(row => row.version), [2, 3]);
   });
   let member;
   await t.test('并发争抢同一邀请码只创建一个账户，失败事务不留下半个账户',async()=>{

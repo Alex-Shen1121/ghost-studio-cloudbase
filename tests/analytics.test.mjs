@@ -33,8 +33,8 @@ test('提示词工厂用 replaceState 返回工作台时也记录页面', t => {
 
 test('只上报白名单页面，不携带查询参数或未知哈希中的用户输入', t => {
   const { views, navigate } = setup(t, 'https://studio.test/?token=secret#factory?prompt=private');
-  navigate('#admin-optimizer'); navigate('#private-prompt');
-  assert.deepEqual(views, ['factory', 'admin-optimizer', 'create'].map(route => ({ route: '/' + route, path: '/' + route })));
+  navigate('#admin-optimizer'); navigate('#agent?project=private'); navigate('#admin-agent'); navigate('#private-prompt');
+  assert.deepEqual(views, ['factory', 'admin-optimizer', 'agent', 'admin-agent', 'create'].map(route => ({ route: '/' + route, path: '/' + route })));
 });
 
 test('本地预览不加载统计脚本或上报页面', t => {

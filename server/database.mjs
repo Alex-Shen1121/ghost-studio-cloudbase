@@ -14,7 +14,7 @@ const errors = {
   invite_binding_immutable: [405, '邀请码绑定后不能修改。'], duplicate_request: [409, '这个任务已经提交，请在任务中心查看进度。'],
   analysis_busy: [429, '已有一个图片反推正在执行，请完成后再提交。'], task_limit: [429, '每个账户最多同时执行 3 个生图任务，请等其中一个完成后再提交。'],
 };
-const tables = { jobs: 'tasks', works: 'works', history: 'work_history', usage: 'usage_events' };
+const tables = { projects: 'agent_projects', jobs: 'tasks', works: 'works', history: 'work_history', usage: 'usage_events' };
 function route(key) {
   if (typeof key !== 'string' || !key.endsWith('.json') || key.includes('\0') || key.length > 1024) throw new Error('结构化记录路径不正确');
   const parts = key.slice(0, -5).split('/');
@@ -34,6 +34,7 @@ function file(row) {
 }
 
 export function createDatabaseStorage(sql) {
+  let agentReady = false;
   const query = async (text, values = []) => {
     try { return await sql.query(text, values, { fetchOptions: { signal: AbortSignal.timeout(15000) } }); }
     catch (error) {
@@ -55,8 +56,16 @@ export function createDatabaseStorage(sql) {
   };
   return {
     async ready() {
-      const [row] = await query('SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1) AND EXISTS(SELECT 1 FROM accounts) AS ready', [SCHEMA_VERSION]);
+      const [row] = await query('SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN (2,$1)) AND EXISTS(SELECT 1 FROM accounts) AS ready, EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1) AS agent', [SCHEMA_VERSION]);
       if (!row?.ready) throw new Error('业务表迁移未完成');
+      agentReady = row.agent;
+    },
+    projects: {
+      get ready() { return agentReady; },
+      async list(owner) {
+        return query(`SELECT id,data->>'title' AS title,data->'updated' AS updated,data->'activity'->>'state' AS state,
+          jsonb_array_length(data->'shots') AS count FROM agent_projects WHERE space_id=$1 ORDER BY updated_at DESC,id`, [owner]);
+      },
     },
     accounts: {
       get: account,
@@ -94,7 +103,13 @@ export function createDatabaseStorage(sql) {
       },
     },
     tasks: {
-      async recent(owner) { return query(`SELECT data,etag,id FROM tasks WHERE space_id=$1 ORDER BY (state IN ('queued','running','saving')) DESC,started_at DESC,id LIMIT 50`, [owner]); },
+      async recent(owner) {
+        // 直接投影项目的最新进度，轮询时不读取完整对话，也不重复维护一份任务状态。
+        const projects = agentReady ? `UNION ALL SELECT data->'activity',etag,data->'activity'->>'id',data->'activity'->>'state',
+          (data->'activity'->>'started')::bigint FROM agent_projects WHERE space_id=$1 AND data->'activity'->>'id' IS NOT NULL` : '';
+        return query(`SELECT data,etag,id FROM (SELECT data,etag,id,state,started_at FROM tasks WHERE space_id=$1 ${projects}) recent
+          ORDER BY (state IN ('queued','running','saving')) DESC,started_at DESC,id LIMIT 50`, [owner]);
+      },
       async reserve(owner, requestId, kind, lifetime) {
         const token = crypto.randomUUID(), now = Date.now();
         await query('SELECT gs_reserve_task($1,$2,$3,$4,$5,$6)', [owner, kind, requestId, token, now, now + lifetime]);

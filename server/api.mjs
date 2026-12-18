@@ -12,6 +12,8 @@ import { compareWorks } from '../public/work-selection.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif } from '../public/media-options.mjs';
 import { factoryAdmin, factoryOverview, submitAnalysis, getAnalysis, analysisAsset, analysisTasks, cancelAnalysis } from './prompt-factory.mjs';
 import { optimizerAdmin, optimizePrompt } from './prompt-optimizer.mjs';
+import { agentAdmin } from './agent-model.mjs';
+import { agentRequest } from './agent.mjs';
 import { gifInfo } from './gif.mjs';
 import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 export { ApiError } from './errors.mjs';
@@ -173,22 +175,32 @@ function decodeImage(data, format) {
 }
 
 async function generate(request, env, owner, background = false) {
-  const input = await bodyJSON(request);
+  return submitGeneration(env, owner, await bodyJSON(request), background);
+}
+
+export async function generateAgentImage(env, owner, input, agent) {
+  const result = await submitGeneration(env, owner, input, false, agent);
+  return result.works[0];
+}
+
+async function submitGeneration(env, owner, input, background, agent) {
   if (!ID.test(input.requestId || '')) throw new ApiError(400, 'invalid_request_id', '请求标识不正确，请刷新页面后重试。');
   const previous = await readTask(env.BUCKET, owner, input.requestId);
   if (previous) {
     if (background) return json({ task: publicTask(previous) }, 200);
-    if (previous.state === 'done') return json(previous.result);
+    if (previous.state === 'done') return agent ? previous.result : json(previous.result);
     throw new ApiError(409, 'duplicate_request', '这个请求已提交，请在任务中心查看进度。');
   }
   if (background && typeof env.waitUntil !== 'function') throw new ApiError(503, 'tasks_unavailable', '任务服务尚未就绪，请稍后再试。');
   const models = await availableModels(env);
   const selected = models.find(model => model.id === input.model);
   if (!selected) throw new ApiError(400, 'model_unavailable', '这个模型不在当前账号的可用图像模型列表中。');
-  const payload = imagePayload(input, selected, owner);
+  // Agent 的图片来自私有 OSS，不重复经过浏览器请求体的大小限制。
+  const payload = imagePayload(agent ? { ...input, mode: 'generate' } : input, selected, owner);
+  if (agent?.images.length) payload.images = agent.images.map(image_url => ({ image_url }));
   const release = await reserveTask(env.BUCKET, owner, input.requestId);
   const startedAt = Date.now();
-  const task = { id: input.requestId, state: 'queued', started: startedAt, expires: startedAt + TASK_LIFETIME, prompt: input.prompt.trim(), model: input.model, count: input.count, outputFormat: payload.output_format };
+  const task = { id: input.requestId, state: 'queued', started: startedAt, expires: startedAt + TASK_LIFETIME, prompt: input.prompt.trim(), model: input.model, count: input.count, outputFormat: payload.output_format, ...(agent ? { projectId: agent.projectId, title: agent.title } : {}) };
   try {
     const created = await writeTask(env.BUCKET, owner, task, { onlyIf: { etagDoesNotMatch: '*' }, requireFeed: true });
     if (!created) throw new ApiError(409, 'duplicate_request', '这个任务已经提交，请在任务中心查看进度。');
@@ -201,7 +213,7 @@ async function generate(request, env, owner, background = false) {
     env.waitUntil(execution.catch(() => {}));
     return json({ task: publicTask(task) }, 202);
   }
-  return json(await execution);
+  return agent ? execution : json(await execution);
 }
 
 async function executeGeneration(env, owner, input, payload, task, release) {
@@ -223,7 +235,7 @@ async function executeGeneration(env, owner, input, payload, task, release) {
       const id = crypto.randomUUID();
       const timestamp = batchTime;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
-      const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
+      const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: task.title || input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
       stage = 'upload';
       await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
       stage = 'save_work';
@@ -282,6 +294,7 @@ export async function handleApi(request, env) {
     if (sharedPost && request.method === 'DELETE') return json(await unshareWork(env, session, sharedPost[1]));
     if (url.pathname.startsWith('/api/admin/')) {
       if (session.role !== 'admin') throw new ApiError(403, 'admin_required', '只有超级管理员可以使用后台设置。');
+      if (url.pathname === '/api/admin/agent' && ['GET', 'PUT'].includes(request.method)) return json(await agentAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-optimizer' && ['GET', 'PUT'].includes(request.method)) return json(await optimizerAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/prompt-factory' && ['GET', 'PUT'].includes(request.method)) return json(await factoryAdmin(env, request.method === 'PUT' ? await bodyJSON(request) : undefined));
       if (url.pathname === '/api/admin/budget' && request.method === 'GET') return json(await budgetInfo(env));
@@ -314,6 +327,21 @@ export async function handleApi(request, env) {
     }
     configured(env);
     const owner = session.id;
+    const agent = /^\/api\/agent(?:\/([a-zA-Z0-9_-]{12,80}))?$/.exec(url.pathname);
+    if (agent && ['GET', 'POST'].includes(request.method)) {
+      const getModels = async () => {
+        const key = await activeApiKey(env);
+        if (!key) throw new ApiError(503, 'not_configured', '请先由超级管理员配置 API 密钥。');
+        return availableModels({ ...env, OPENAI_API_KEY: key });
+      };
+      return json(await agentRequest(env, session, agent[1], request.method === 'POST' ? await bodyJSON(request) : null, getModels));
+    }
+    const reference = /^\/api\/agent\/refs\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
+    if (reference && request.method === 'GET') {
+      const file = await env.BUCKET.get(`agent-images/${owner}/${reference[1]}`);
+      if (!file) throw new ApiError(404, 'not_found', '参考图不存在或无权访问。');
+      return new Response(file.body, { headers: { 'Content-Type': file.httpMetadata.contentType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
+    }
     if (url.pathname === '/api/prompt-optimizer' && request.method === 'POST') return json(await optimizePrompt(env, owner, await bodyJSON(request), request.signal));
     if (url.pathname === '/api/prompt-factory' && request.method === 'GET') return json(await factoryOverview(env, owner));
     if (url.pathname === '/api/prompt-factory' && request.method === 'POST') { const result = await submitAnalysis(env, owner, await bodyJSON(request)); return json({ task: result.task }, result.reused ? 200 : 202); }

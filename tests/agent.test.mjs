@@ -1,0 +1,355 @@
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { handleApi, generateAgentImage } from '../server/api.mjs';
+import { processAgentJob } from '../server/agent.mjs';
+import { reserveTask } from '../server/tasks.mjs';
+import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
+import { createAgentAdmin } from '../public/optimizer-admin.mjs';
+import { createTaskCenter } from '../public/tasks.mjs';
+import { estimateShots, shotStatus } from '../public/agent-options.mjs';
+import { positionShots } from '../public/agent-canvas.mjs';
+import { modelCapabilities } from '../public/image-options.mjs';
+
+afterEach(closeTestDatabases);
+const uuid = () => crypto.randomUUID();
+const photo = (await readFile(new URL('../public/assets/architecture.jpg', import.meta.url))).toString('base64');
+const imageModel = 'gpt-image-2.6-flare';
+const settings = { imageModel, quality: 'high', autoReview: false };
+const plan = { action: 'plan', reply: '先生成主图，再完成衍生图。', title: '花器组图', shots:
+  ['主视觉', '材质特写', '生活场景', '主题海报'].map(name => ({ name, ratio: '4:5', prompt: '展示白瓷花器的' + name })) };
+const review = { summary: '标题需要修正', checks: [{ label: '文字', passed: false, detail: '标题缺字' }],
+  suggestion: '只补齐标题', region: { x: 5, y: 10, width: 40, height: 20 } };
+const usage = { input_tokens: 80, output_tokens: 120, input_tokens_details: { text_tokens: 72, image_tokens: 8 } };
+
+async function setup(t) {
+  const queue = [], calls = [];
+  const env = await databaseEnvironment({ enqueue: async message => { queue.push(message); } });
+  const mock = { plan, review, image: () => Response.json({ data: [{ b64_json: photo }], usage }) };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.headers.Authorization, 'Bearer ' + env.OPENAI_API_KEY);
+    if (url.endsWith('/models')) return Response.json({ data: [imageModel, 'gpt-image-1.5', 'gpt-6-luna', 'gpt-6.1-sol', 'unknown'].map(id => ({ id })) });
+    const body = JSON.parse(options.body);
+    calls.push({ url, body });
+    if (url.endsWith('/responses')) {
+      const output = body.text.format.name === 'agent_review' ? mock.review : mock.plan;
+      return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(output) }] }], usage });
+    }
+    return mock.image(body);
+  });
+  const request = (path, body, cookie, method = body ? 'POST' : 'GET') => handleApi(new Request('https://example.test/api/' + path, {
+    method, headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) }, body: JSON.stringify(body),
+  }), env);
+  const login = async (path, credentials) => {
+    const response = await request('auth/' + path, credentials);
+    assert.equal(response.status, 200);
+    return response.headers.get('set-cookie').split(';')[0];
+  };
+  const admin = await login('login', { username: 'admin', password: env.ADMIN_INITIAL_PASSWORD });
+  const member = await login('register', { username: 'artist', password: 'test-artist-123', inviteCode: env.INVITE_CODE });
+  async function api(path, body, cookie = member, method, status = 200) {
+    const response = await request(path, body, cookie, method);
+    const data = await response.json();
+    assert.equal(response.status, status, JSON.stringify(data).slice(0, 350));
+    return data;
+  }
+  const create = overrides => api('agent', { ...settings, ...overrides, requestId: uuid() });
+  const command = (p, action, args = {}, status) => api('agent/' + p.id, { action, revision: p.revision, requestId: uuid(), ...args }, member, 'POST', status);
+  const work = (job = queue.shift()) => processAgentJob(env, job, generateAgentImage);
+  const read = p => api('agent/' + p.id);
+  const send = async (p, text = '为白瓷花器做四张图') => {
+    await command(p, 'message', { text });
+    await work();
+    return read(p);
+  };
+  return { queue, calls, mock, env, admin, member, api, request, create, command, work, read, send };
+}
+
+test('后台只允许管理员从密钥目录保存 Agent 配置，任务用提交时的配置', async t => {
+  const { api, admin, member, create, command, calls, work, read, queue } = await setup(t);
+  await api('admin/agent', undefined, member, 'GET', 403);
+  const config = await api('admin/agent', undefined, admin);
+  assert.deepEqual(config, { model: 'gpt-6-luna', effort: 'medium', revision: null, models: ['gpt-6-luna', 'gpt-6.1-sol'] });
+  const update = { model: 'gpt-6.1-sol', effort: 'xhigh', revision: null };
+  await api('admin/agent', update, member, 'PUT', 403);
+  await api('admin/agent', { ...update, model: 'gpt-6-astra' }, admin, 'PUT', 400);
+  await api('admin/agent', { ...update, effort: 'none' }, admin, 'PUT', 400);
+  const project = await create();
+  await command(project, 'message', { model: 'gpt-6-astra', text: '一张图' }, 400);
+  await command(project, 'message', { effort: 'max', text: '一张图' }, 400);
+  const request = { text: '先讨论画面', requestId: uuid() };
+  await command(project, 'message', request);
+  await command(project, 'message', request);
+  assert.equal(queue.length, 1);
+  assert.deepEqual(Object.keys(queue[0]).sort(), ['jobId', 'owner', 'projectId']);
+  await api('admin/agent', update, admin, 'PUT');
+  await api('admin/agent', update, admin, 'PUT', 409);
+  assert.equal((await api('admin/prompt-optimizer', undefined, admin)).revision, null);
+  assert.equal((await api('admin/prompt-factory', undefined, admin)).effort, 'max');
+  const job = queue.shift();
+  await Promise.all([work(job), work(job)]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.model, config.model);
+  assert.equal(calls[0].body.reasoning.effort, config.effort);
+  assert.equal(calls[0].body.store, false);
+  const p = await read(project);
+  assert.equal(JSON.stringify(p).includes('authVersion'), false);
+  assert.equal(p.shots.length, 4);
+  await command(p, 'message', { text: '换成蓝调' });
+  await work();
+  assert.equal(calls[1].body.model, update.model);
+  assert.equal(calls[1].body.reasoning.effort, update.effort);
+  assert.equal((await api('budget')).imageCount, 0);
+  assert.ok((await api('budget')).spentUsd > 0);
+});
+
+test('项目、参考图、会话和版本按账户隔离，编辑计划带版本条件，主图确认后再扩图', async t => {
+  const { create, request, api, admin, member, read, command, calls, queue, work } = await setup(t);
+  let p = await create({ autoReview: true });
+  p = await command(p, 'attach', { image: 'data:image/jpeg;base64,' + photo });
+  p = await command(p, 'role', { ref: p.refs[0].id, role: '色彩' });
+  const path = 'agent/refs/' + p.refs[0].id;
+  assert.equal((await request(path, undefined, admin)).status, 404);
+  assert.equal((await request(path, undefined, member)).headers.get('Content-Type'), 'image/jpeg');
+  await api('agent/' + p.id, undefined, admin, 'GET', 404);
+  assert.equal((await api('agent', undefined, admin)).projects.length, 0);
+  const before = p;
+  await command(p, 'message', { text: '引用素材', reference: uuid() }, 400);
+  await command(p, 'message', { text: '参考色彩做四张图', reference: p.refs[0].id });
+  await work();
+  p = await read(p);
+  assert.equal(JSON.parse(calls[0].body.input[0].content[0].text).messages[0].reference, 1);
+  assert.equal(calls[0].body.input[0].content.at(-1).type, 'input_image');
+  await command(before, 'rename', { title: '旧状态' }, 409);
+  p = await command(p, 'shot', { name: '封面', ratio: '1:1', prompt: '白瓷与日光', index: 0 });
+  assert.equal(p.planVersion, 2);
+  await command(p, 'generate', { scope: 'main' }, 400);
+  await command(p, 'generate', { scope: 'one', index: 1, confirm: true }, 400);
+  p = await command(p, 'generate', { scope: 'main', confirm: true });
+  assert.equal(queue.length, 1);
+  assert.equal((await api('tasks')).tasks[0].kind, 'agent');
+  await work();
+  assert.equal(queue.length, 0);
+  p = await read(p);
+  assert.equal(p.activity.state, 'done');
+  assert.ok(p.shots[0].current);
+  assert.equal(calls[1].body.size, '1024x1024');
+  assert.match(calls[1].body.prompt, /色彩/);
+  assert.equal(calls[1].body.images.length, 1);
+  p = await command(p, 'generate', { scope: 'all', confirm: true });
+  assert.equal(queue.length, 3);
+  await Promise.all(queue.splice(0).map(work));
+  assert.equal(queue.length, 4);
+  assert.equal(calls[2].body.images.length, 2);
+  assert.ok(calls.slice(2).every(call => call.url.endsWith('/images/edits')));
+  await Promise.all(queue.splice(0).map(work));
+  p = await read(p);
+  assert.equal(p.activity.state, 'done');
+  assert.equal(shotStatus(p.shots[1]), '待处理');
+  assert.deepEqual(p.shots[1].versions[0].review.region, review.region);
+  assert.equal((await api('budget')).imageCount, 4);
+  const works = (await api('works')).works;
+  assert.equal(works.filter(item => item.parentId === p.shots[0].current).length, 3);
+  assert.equal((await api('works', undefined, admin)).works.length, 0);
+  assert.equal((await api('square')).posts.length, 0);
+  assert.equal(p.fees.chat + p.fees.image + p.fees.review, (await api('budget')).spentUsd);
+  p = await command(p, 'detach', { ref: p.refs[0].id });
+  assert.equal((await request(path, undefined, member)).status, 404);
+  assert.equal(p.messages[0].refs.length, 0);
+});
+
+test('重复投递不重出图，单项失败单独重试，微调只新增候选版本，可采用和回退', async t => {
+  const { mock, create, send, command, read, work, calls, queue, api } = await setup(t);
+  let p = await send(await create());
+  p = await command(p, 'generate', { scope: 'all', confirm: true });
+  assert.equal(queue.length, 1);
+  const main = queue.shift();
+  await Promise.all([work(main), work(main)]);
+  assert.equal(queue.length, 3);
+  const normal = mock.image;
+  mock.image = body => body.prompt.includes('特写') ? Response.json({ error: {} }, { status: 429 }) : normal();
+  await Promise.all(queue.splice(0).map(work));
+  p = await read(p);
+  assert.equal(p.activity.state, 'failed');
+  assert.ok(p.shots[1].error);
+  assert.equal(p.shots.filter(item => item.current).length, 3);
+  mock.image = normal;
+  await command(p, 'generate', { scope: 'one', index: 1, confirm: true });
+  assert.equal(queue.length, 1);
+  await work();
+  p = await read(p);
+  const first = p.shots[1].current;
+  mock.plan = { action: 'edit', target: 2, instruction: '把色温调暖', reply: '只改第二张的色温。' };
+  await command(p, 'message', { index: 1, text: '更温暖' });
+  await work();
+  p = await read(p);
+  assert.equal(p.proposal.source, first);
+  assert.match(calls.at(-1).body.input[0].content.at(-1).image_url, /^data:image/);
+  await command(p, 'edit', { ...p.proposal, confirm: true });
+  await work();
+  p = await read(p);
+  assert.equal(p.shots[1].current, first);
+  const second = p.shots[1].pending;
+  assert.ok(second && second !== first);
+  assert.equal(p.shots[1].versions[1].parentId, first);
+  assert.equal(p.shots[0].current, p.shots[0].versions[0].id);
+  p = await command(p, 'version', { index: 1, workId: second });
+  p = await command(p, 'version', { index: 1, workId: first });
+  assert.equal(p.shots[1].current, first);
+  assert.equal(p.shots[1].versions.length, 2);
+  await command(p, 'review', { indexes: [1], confirm: true });
+  await work();
+  p = await read(p);
+  assert.equal(shotStatus(p.shots[1]), '待处理');
+  p = await command(p, 'approve', { index: 1, workId: first });
+  assert.equal(shotStatus(p.shots[1]), '已通过');
+  assert.equal((await api('budget')).imageCount, 5);
+  assert.equal(queue.length, 0);
+});
+
+test('名额不足只退回排队，停止后续任务后重复消息不再调用上游', async t => {
+  const { env, create, send, command, work, read, queue, calls } = await setup(t);
+  let p = await send(await create());
+  p = await command(p, 'generate', { scope: 'all', confirm: true });
+  const job = queue.shift();
+  const releases = await Promise.all([1, 2, 3].map(() => reserveTask(env.BUCKET, job.owner, uuid())));
+  await assert.rejects(work(job), { code: 'task_limit' });
+  assert.equal(calls.length, 1);
+  await Promise.all(releases.map(release => release()));
+  await work(job);
+  assert.equal(queue.length, 3);
+  p = await command(await read(p), 'stop');
+  await Promise.all(queue.splice(0).map(work));
+  assert.equal(calls.length, 2);
+  assert.equal(p.run.jobs.filter(job => job.state === 'skipped').length, 3);
+  assert.equal(p.activity.state, 'done');
+  assert.equal(p.shots.filter(shot => shot.current).length, 1);
+});
+
+test('后台视图和普通生图名额互相独立，未知价格不伪造估算', async () => {
+  const calls = [];
+  const panel = createAgentAdmin({ esc: String, toast() {}, icon: () => '', rerender() {},
+    request: async (path, options) => {
+      calls.push({ path, options });
+      return { model: 'gpt-6-luna', effort: 'medium', revision: null, models: ['gpt-6-luna', 'gpt-6.1-sol'] };
+    } });
+  await panel.ensureLoaded();
+  assert.match(panel.html(), /Agent 对话思考强度/);
+  panel.input({ name: 'effort', value: 'none' });
+  panel.input({ name: 'model', value: 'gpt-6.1-sol' });
+  await panel.submit();
+  assert.equal(calls[1].path, 'admin/agent');
+  assert.equal(JSON.parse(calls[1].options.body).effort, 'medium');
+  const center = createTaskCenter({ onChange() {}, onFinished() {}, schedule() {}, request: async () => ({ tasks: [{ kind: 'agent', state: 'running' }, { kind: 'image', state: 'running' }] }) });
+  await center.start();
+  assert.equal(center.snapshot().activeCount, 1);
+  assert.equal(center.snapshot().agentActiveCount, 1);
+  assert.equal(center.snapshot().totalActiveCount, 2);
+  assert.equal(estimateShots(plan.shots, modelCapabilities('gpt-image-unknown'), 'high'), null);
+  assert.ok(estimateShots(plan.shots, modelCapabilities(imageModel), 'high') > 0);
+});
+
+test('计划校验失败保留原内容，错误参考图、越权参数和重复提交不触发生成', async t => {
+  const { api, command, create, send, read, work, mock, queue, calls } = await setup(t);
+  let p = await create();
+  await command(p, 'attach', { image: 'data:image/png;base64,ZGF0YQ==' }, 400);
+  await command(p, 'settings', { ...settings, quality: 'bad' }, 400);
+  await command(p, 'settings', { ...settings, imageModel: 'gpt-6-luna' }, 400);
+  mock.plan = { action: 'reply', reply: '希望呈现什么画面？' };
+  p = await send(p, '做一张图');
+  assert.equal(p.shots.length, 0);
+  assert.equal(p.messages[1].text, mock.plan.reply);
+  mock.plan = plan;
+  p = await send(p);
+  const previous = p.shots;
+  mock.plan = { ...plan, shots: [{ ...plan.shots[0], ratio: 'auto' }] };
+  p = await send(p, '换种构图');
+  assert.equal(p.activity.state, 'failed');
+  assert.deepEqual(p.shots, previous);
+  await command(p, 'settings', { ...settings, imageModel: 'gpt-image-1.5' }, 400);
+  await command(p, 'generate', { confirm: true, scope: 'main' });
+  await work();
+  p = await read(p);
+  await command(p, 'generate', { confirm: true, scope: 'main' }, 400);
+  await command(p, 'edit', { confirm: true, index: 0, source: uuid(), instruction: '换背景' }, 409);
+  mock.plan = { action: 'edit', target: 3, reply: '修改第三张', instruction: '修改第三张颜色' };
+  await command(p, 'message', { text: '只改主图', index: 0 });
+  await work();
+  p = await read(p);
+  assert.equal(p.activity.state, 'failed');
+  assert.equal(p.proposal, null);
+  assert.equal(queue.length, 0);
+  assert.equal(calls.filter(call => call.url.includes('/images/')).length, 1);
+  assert.equal((await api('budget')).imageCount, 1);
+});
+
+test('主视觉失败、停用账户、队列投递失败均阻止后续付费调用', async t => {
+  const { api, command, create, send, read, work, mock, queue, calls, env, admin } = await setup(t);
+  let p = await send(await create({ autoReview: true }));
+  const normal = mock.image;
+  mock.image = () => { throw new Error('模拟网络中断'); };
+  await command(p, 'generate', { scope: 'all', confirm: true });
+  const first = queue.shift();
+  await work(first);
+  await work(first);
+  p = await read(p);
+  assert.equal(p.activity.state, 'failed');
+  assert.equal(p.run.jobs.filter(job => job.state === 'skipped').length, 7);
+  assert.equal(queue.length, 0);
+  assert.equal(calls.length, 2);
+  mock.image = normal;
+  const enqueue = env.enqueue;
+  t.mock.method(console, 'error', () => {});
+  env.enqueue = async () => { throw new Error('模拟队列故障'); };
+  p = await command(p, 'generate', { scope: 'main', confirm: true });
+  assert.match(p.activity.message, /队列投递未确认/);
+  assert.equal(p.activity.state, 'failed');
+  env.enqueue = enqueue;
+  await command(p, 'generate', { scope: 'all', confirm: true });
+  const owner = queue[0].owner;
+  await api('admin/accounts/' + owner, { enabled: false, expectedStatusRevision: null }, admin, 'PATCH');
+  await work();
+  assert.equal(queue.length, 0);
+  assert.equal(calls.length, 2);
+  await api('agent/' + p.id, undefined, undefined, 'GET', 401);
+  const stored = await (await env.BUCKET.get(`projects/${owner}/${p.id}.json`)).json();
+  assert.match(stored.activity.message, /账户状态/);
+});
+
+test('超时只回查已有图片，重复投递和刷新不会重建付费请求', async t => {
+  const { command, create, send, read, work, queue, calls, env, api } = await setup(t);
+  let p = await send(await create());
+  await command(p, 'generate', { scope: 'main', confirm: true });
+  const job = queue.shift();
+  const before = await (await env.BUCKET.get(`projects/${job.owner}/${p.id}.json`)).json();
+  await work(job);
+  const original = (await read(p)).shots[0].current;
+  before.activity.expires = Date.now() - 1;
+  before.run.jobs[0].expires = before.activity.expires;
+  before.run.jobs[0].state = 'running';
+  await env.BUCKET.put(`projects/${job.owner}/${p.id}.json`, JSON.stringify(before));
+  assert.equal((await api('tasks')).tasks.find(task => task.kind === 'agent').state, 'failed');
+  p = await read(p);
+  await work(job);
+  assert.equal(p.activity.state, 'done');
+  assert.equal(p.shots[0].current, original);
+  assert.equal((await read(p)).shots[0].versions.length, 1);
+  assert.equal((await api('budget')).imageCount, 1);
+  assert.equal(calls.length, 2);
+});
+
+test('画布自适应桌面、手机与横屏，混合画幅完整落入可视区域', () => {
+  const shots = ['4:5', '1:1', '16:9', '9:16'].map(ratio => ({ ratio }));
+  for (const [width, height] of [[986, 620], [356, 470], [308, 306], [710, 235]]) {
+    for (const count of [1, 2, 3, 4]) {
+      const items = positionShots(shots.slice(0, count), width, height);
+      assert.equal(items.length, count);
+      for (const [index, item] of items.entries()) {
+        const [a, b] = shots[index].ratio.split(':').map(Number);
+        assert.ok(Math.abs(item.width / item.height - a / b) < 1e-6);
+        assert.ok(item.x - item.width / 2 >= 0 && item.x + item.width / 2 <= width);
+        assert.ok(item.y - item.height / 2 >= 20 && item.y + item.height / 2 <= height);
+      }
+    }
+  }
+});

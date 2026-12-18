@@ -19,10 +19,11 @@ export async function writeTask(bucket, owner, task, options = {}) {
 export function publicTask(task) {
   const first = task.result?.works?.[0];
   return {
+    ...(task.projectId ? { projectId: task.projectId, progress: task.progress } : {}),
     id: task.id, kind: task.kind || 'image', notice: task.syncMessage || null, canCancel: task.kind === 'analysis' && isActiveTask(task) && Boolean(task.responseId), cleanupPending: Boolean(task.cleanupPending), ...(task.kind === 'analysis' ? { effort: task.effort } : {}), analysisId: task.kind === 'analysis' && task.state === 'done' ? task.id : null, state: task.state, started: task.started || first?.timestamp || task.completed,
     completed: task.completed || null, prompt: task.prompt || first?.prompt || '',
     model: task.model || task.result?.model || first?.model || '',
-    count: task.kind === 'analysis' ? 0 : task.count || task.result?.works?.length || 1,
+    count: ['agent', 'analysis'].includes(task.kind) ? 0 : task.count || task.result?.works?.length || 1,
     outputFormat: task.outputFormat || first?.outputFormat || 'jpeg',
     workIds: (task.result?.works || []).map(work => work.id),
     error: task.state === 'failed' ? task.message || '这次任务未能完成，请检查作品后重新提交。' : null,
@@ -44,6 +45,10 @@ export async function listTasks(bucket, owner) {
   const rows = await bucket.tasks.recent(owner);
   const tasks = await Promise.all(rows.map(async row => {
     let task = { ...row.data, id: row.id };
+    if (task.kind === 'agent') {
+      if (isActiveTask(task) && task.expires <= Date.now()) return publicTask({ ...task, state: 'failed', message: '任务已超时，请进入项目核对结果。' });
+      return { ...publicTask(task), revision: row.etag };
+    }
     if (isActiveTask(task) && !managedAnalysis(task) && (task.expires || task.started + TASK_LIFETIME) <= Date.now()) {
       const failed = { ...task, state: 'failed', completed: Date.now(), code: 'task_interrupted', message: interruptedMessage(task) };
       const saved = await writeTask(bucket, owner, failed, { onlyIf: { etagMatches: row.etag } });

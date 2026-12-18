@@ -1,4 +1,4 @@
-import { createOptimizerAdmin } from './optimizer-admin.mjs';
+import { createOptimizerAdmin, createAgentAdmin } from './optimizer-admin.mjs';
 import { createFactoryAdmin } from './factory-admin.mjs';
 import { createAccountAdmin } from './account-admin.js';
 
@@ -6,9 +6,10 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
   const fresh=()=>({loaded:false,loading:false,busy:false,error:'',revision:'',invites:[],created:[],tab:'invites',provider:null,providerLoading:false,providerBusy:false,providerError:'',draft:{count:5,label:'',codes:''}});
   let state=fresh();
   const factory=createFactoryAdmin({request,esc,icon,toast,rerender});
+  const agent=createAgentAdmin({request,esc,icon,toast,rerender});
   const optimizer=createOptimizerAdmin({request,esc,icon,toast,rerender});
   const accounts=createAccountAdmin({request,esc,icon,toast,rerender,getUser,openDialog,closeDialog});
-  function tabs(){return `<div class="admin-intro"><span class="admin-role">超级管理员</span><p>配置访问方式和图片服务，保存后直接生效。</p></div><nav class="admin-tabs" aria-label="后台设置"><button data-action="invite-tab-invites" aria-pressed="${state.tab==='invites'}">邀请码</button><button data-action="invite-tab-accounts" aria-pressed="${state.tab==='accounts'}">账户管理</button><button data-action="invite-tab-budget" aria-pressed="${state.tab==='budget'}">额度设置</button><button data-action="invite-tab-provider" aria-pressed="${state.tab==='provider'}">API 设置</button><button data-action="invite-tab-factory" aria-pressed="${state.tab==='factory'}">提示词工厂</button><button data-action="invite-tab-optimizer" aria-pressed="${state.tab==='optimizer'}">提示词优化</button></nav>`;}
+  function tabs(){return `<div class="admin-intro"><span class="admin-role">超级管理员</span><p>配置访问方式和图片服务，保存后直接生效。</p></div><nav class="admin-tabs" aria-label="后台设置"><button data-action="invite-tab-invites" aria-pressed="${state.tab==='invites'}">邀请码</button><button data-action="invite-tab-accounts" aria-pressed="${state.tab==='accounts'}">账户管理</button><button data-action="invite-tab-budget" aria-pressed="${state.tab==='budget'}">额度设置</button><button data-action="invite-tab-provider" aria-pressed="${state.tab==='provider'}">API 设置</button><button data-action="invite-tab-factory" aria-pressed="${state.tab==='factory'}">提示词工厂</button><button data-action="invite-tab-optimizer" aria-pressed="${state.tab==='optimizer'}">提示词优化</button><button data-action="invite-tab-agent" aria-pressed="${state.tab==='agent'}">Agent 创作</button></nav>`;}
 
   function providerHTML(){
     const value=state.provider;
@@ -16,6 +17,7 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
   }
   function html() {
     if(state.tab==='optimizer')return tabs()+optimizer.html();
+    if(state.tab==='agent')return tabs()+agent.html();
     if(state.tab==='factory')return tabs()+factory.html();
     if(state.tab==='accounts')return tabs()+accounts.html();
     if(state.tab==='provider')return providerHTML();
@@ -72,7 +74,9 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
 
   function handleAction(action, button) {
     if(action==='optimizer-admin-refresh'){optimizer.refresh();return;}
+    if(action==='agent-admin-refresh'){agent.refresh();return;}
     if(action==='invite-tab-optimizer'){location.hash='admin-optimizer';return;}
+    if(action==='invite-tab-agent'){location.hash='admin-agent';return;}
     if(action==='factory-admin-refresh'){factory.refresh();return;}
     if(action==='invite-tab-factory'){location.hash='admin-factory';return;}
     if(action.startsWith('admin-account-'))return accounts.handleAction(action,button);
@@ -94,6 +98,7 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
   function handleSubmit(form) {
     const values = Object.fromEntries(new FormData(form));
     if(form.id==='optimizer-settings-form'){optimizer.submit();return;}
+    if(form.id==='agent-settings-form'){agent.submit();return;}
     if(form.id==='factory-settings-form'){factory.submit();return;}
     if(form.id==='api-key-form'){saveApiKey(form);return;}
     if (form.id === 'invite-batch-form') save({ count: Number(values.count), label: values.label });
@@ -114,13 +119,14 @@ export function createInviteAdmin({ request, esc, icon, toast, openDialog, close
     catch(error){state.providerError=error.message;toast(error.message);if(error.code==='provider_conflict'){state.providerBusy=false;await refreshProvider();}}
     finally{state.providerBusy=false;rerender();}
   }
-  function handleInput(input){const form=input.closest('form');if(form?.id==='optimizer-settings-form'){optimizer.input(input);return;}if(form?.id==='factory-settings-form'){factory.input(input);return;}if(form?.id==='invite-add-form')state.draft.codes=input.value;if(form?.id==='invite-batch-form')state.draft[input.name]=input.name==='count'?Number(input.value):input.value;}
+  function handleInput(input){const form=input.closest('form');if(form?.id==='agent-settings-form'){agent.input(input);return;}if(form?.id==='optimizer-settings-form'){optimizer.input(input);return;}if(form?.id==='factory-settings-form'){factory.input(input);return;}if(form?.id==='invite-add-form')state.draft.codes=input.value;if(form?.id==='invite-batch-form')state.draft[input.name]=input.name==='count'?Number(input.value):input.value;}
   return { html, handleAction, handleSubmit, handleInput, refresh, selectTab: tab=>{state.tab=tab;}, ensureLoaded: () => {
     if(state.tab==='optimizer')return optimizer.ensureLoaded();
+    if(state.tab==='agent')return agent.ensureLoaded();
     if(state.tab==='factory')return factory.ensureLoaded();
     if(state.tab==='accounts')return accounts.ensureLoaded();
     if(state.tab==='budget')return;
     if(state.tab==='provider'){if(!state.provider&&!state.providerLoading&&!state.providerError)refreshProvider();}
     else if (!state.loaded && !state.loading && !state.error) refresh();
-  }, reset: () => { state=fresh(); accounts.reset(); factory.reset(); optimizer.reset(); } };
+  }, reset: () => { state=fresh(); accounts.reset(); factory.reset(); optimizer.reset(); agent.reset(); } };
 }

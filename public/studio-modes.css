@@ -1,0 +1,22 @@
+.studio-modes{display:flex;align-items:center;gap:2px;border-radius:8px;background:#e9ecf1;padding:3px;flex-shrink:0;white-space:nowrap}
+.studio-modes button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:0;margin:0;height:32px;color:#5d6675;background:none;border:0;padding:0 15px;font:500 13px/1.4 "DM Sans","PingFang SC","Microsoft YaHei",sans-serif;border-radius:6px}
+.studio-modes button.current-normal{color:#b8336a;font-weight:600;background:#fff;box-shadow:0 1px 3px #32384418}
+.studio-modes button[data-action="agent-open"]:hover{color:#b8336a}
+.studio-modes button:focus-visible{outline:2px solid #b8336a;outline-offset:1px}
+
+.workspace-topline h1{white-space:nowrap}
+@media(max-width:1160px){.workspace-topline>span{display:none!important}}
+@media(max-width:959px){.workspace-topline h1,.workspace-topline>span{display:none!important}.studio-modes button{height:28px;font-size:12px;padding:0 10px}.workspace-topline{align-items:center!important}}
+@media(max-width:700px){.workspace-topline{gap:6px!important}.studio-modes button{font-size:12px;height:29px;padding:0 9px;gap:4px}.workspace-topline .workspace-tools{gap:6px}}
+@media(max-width:470px){.workspace-topline .workspace-tools>a{display:none}.workspace-topline .workspace-tools .reset-workspace{display:inline-flex;white-space:nowrap;align-items:center;gap:4px}}
+@media(max-width:359px){.studio-modes button{padding:0 6px;font-size:11px}.workspace-tools .reset-workspace{font-size:11px!important;padding:0 3px!important}}
+
+body.agent-view{overflow:hidden;padding:0}
+.agent-view .app-shell{height:100dvh;min-height:0;overflow:hidden}
+.agent-view .main-wrap,.agent-view .main,.agent-view #agent-studio{display:flex;flex:1;min-width:0;min-height:0;flex-direction:column;width:100%;max-width:none;padding:0;margin:0}
+.agent-view .bottom-nav{position:static;flex:none}
+.agent-view #agent-studio{padding-bottom:clamp(12px,1.4vw,20px)}
+@media(max-width:700px){
+  .agent-view #agent-studio{padding-bottom:8px}
+  .agent-view .bottom-nav{padding-top:5px;padding-bottom:calc(5px + env(safe-area-inset-bottom))}
+}

@@ -27,6 +27,7 @@ export function createApplicationStorage({ databaseUrl = process.env.DATABASE_UR
     ready,
     get accounts() { return database().accounts; },
     get invites() { return database().invites; },
+    get projects() { return database().projects; },
     get tasks() { return database().tasks; },
     get works() { return database().works; },
     get posts() { return database().posts; },

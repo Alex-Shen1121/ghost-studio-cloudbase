@@ -3,8 +3,14 @@
   "framework": null,
   "outputDirectory": "public",
   "buildCommand": "npm run build",
-  "functions": { "api/index.js": { "maxDuration": 300 } },
-  "rewrites": [{ "source": "/api/:path*", "destination": "/api/index" }],
+  "functions": {
+    "api/index.js": { "maxDuration": 300 },
+    "api/agent-worker.js": {
+      "maxDuration": 300,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "ghost-agent" }]
+    }
+  },
+  "rewrites": [{ "source": "/api/((?!agent-worker$).*)", "destination": "/api/index" }],
   "headers": [{
     "source": "/(.*)",
     "headers": [

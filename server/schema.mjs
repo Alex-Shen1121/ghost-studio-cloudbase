@@ -1,5 +1,13 @@
-// 版本 2 按业务实体建表；JSONB 只保存模型结果和可扩展元数据。
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+// 对话、方案和版本指针随同一个项目原子更新，图片仍只存放在 OSS。
+export const AGENT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS agent_projects (
+    space_id text NOT NULL REFERENCES account_spaces(space_id), id text NOT NULL,
+    data jsonb NOT NULL CHECK (jsonb_typeof(data) = 'object'),
+    etag text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(space_id,id)
+  )`,
+  'CREATE INDEX IF NOT EXISTS agent_projects_recent ON agent_projects(space_id,updated_at DESC,id)',
+];
 export const DATABASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now(), details jsonb NOT NULL
@@ -16,6 +24,7 @@ CREATE TABLE IF NOT EXISTS account_spaces (
   space_id text PRIMARY KEY, account_id text REFERENCES accounts(id), position integer NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS account_spaces_owner ON account_spaces(account_id, position);
+${AGENT_SCHEMA.join(';\n')};
 CREATE TABLE IF NOT EXISTS invitations (
   id text PRIMARY KEY, code text NOT NULL, label text NOT NULL DEFAULT '', enabled boolean NOT NULL,
   created_at bigint NOT NULL, deleted boolean NOT NULL DEFAULT false, extra jsonb NOT NULL DEFAULT '{}'

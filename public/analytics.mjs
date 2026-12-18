@@ -1,7 +1,7 @@
 import { inject, pageview } from './vendor/analytics.mjs';
 
 // Hash navigation needs manual pageviews; send only known routes, never URL input.
-const routes = new Set(['create', 'edit', 'library', 'templates', 'factory', 'square', 'budget', 'account', 'changelog', 'register', 'admin', 'admin-api', 'admin-budget', 'admin-accounts', 'admin-factory', 'admin-optimizer']);
+const routes = new Set(['create', 'edit', 'library', 'templates', 'factory', 'square', 'budget', 'account', 'changelog', 'register', 'admin', 'admin-api', 'admin-budget', 'admin-accounts', 'admin-factory', 'admin-optimizer', 'agent', 'admin-agent']);
 if (location.protocol === 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
   inject({ disableAutoTrack: true });
   let previousPath;

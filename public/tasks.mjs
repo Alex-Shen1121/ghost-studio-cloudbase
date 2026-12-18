@@ -1,10 +1,10 @@
 export const activeTask = task => ['queued', 'running', 'saving'].includes(task.state);
-export const taskLabel = task => task.kind === 'analysis' && task.state === 'running' ? '正在反推' : ({ queued: '已提交', running: '正在生成', saving: '正在保存', done: '已完成', failed: '未完成' })[task.state] || '正在同步';
+export const taskLabel = task => task.kind === 'agent' && activeTask(task) ? '正在创作' : task.kind === 'analysis' && task.state === 'running' ? '正在反推' : ({ queued: '已提交', running: '正在生成', saving: '正在保存', done: '已完成', failed: '未完成' })[task.state] || '正在同步';
 
 export function createTaskCenter({ request, onChange, onFinished, schedule = setTimeout, cancel = clearTimeout, visible = () => globalThis.document?.visibilityState !== 'hidden' }) {
   let tasks = [], error = '', loading = false, epoch = 0, timer, enabled = false, initialized = false;
   let inFlight = null, openedAt = Date.now(), failures = 0;
-  const snapshot = () => ({ tasks, error, loading, activeCount: tasks.filter(task => activeTask(task) && task.kind !== 'analysis').length, analysisActiveCount: tasks.filter(task => activeTask(task) && task.kind === 'analysis').length, totalActiveCount: tasks.filter(activeTask).length, maxActive: 3 });
+  const snapshot = () => ({ tasks, error, loading, activeCount: tasks.filter(task => activeTask(task) && !['agent', 'analysis'].includes(task.kind)).length, analysisActiveCount: tasks.filter(task => activeTask(task) && task.kind === 'analysis').length, agentActiveCount: tasks.filter(task => activeTask(task) && task.kind === 'agent').length, totalActiveCount: tasks.filter(activeTask).length, maxActive: 3 });
   const emit = () => onChange(snapshot());
   function plan() {
     cancel(timer);

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { neon } from '@neondatabase/serverless';
 import { DATABASE_SCHEMA, SCHEMA_VERSION } from '../server/schema.mjs';
 
-export const businessTables = ['accounts','account_spaces','invitations','invitation_bindings','sessions','tasks','task_slots','works','work_history','usage_events','shared_posts','app_settings','rate_limits','resource_locks','schema_migrations'];
+export const businessTables = ['accounts','account_spaces','agent_projects','invitations','invitation_bindings','sessions','tasks','task_slots','works','work_history','usage_events','shared_posts','app_settings','rate_limits','resource_locks','schema_migrations'];
 export const legacySchema = `CREATE TABLE ghost_records(path text COLLATE "C" PRIMARY KEY,value jsonb NOT NULL,etag text NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())`;
 export const digestRecords = rows => createHash('sha256').update(JSON.stringify(rows.map(({ path, value, etag }) => ({ path, value, etag })).sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0))).digest('hex');
 export async function installSchema(sql) {
@@ -88,7 +88,7 @@ export async function importLegacyRecords(sql, rows, { freezeLegacy = false } = 
   const {commands,checks}=importStatements(rows);
   const sourceDigest=digestRecords(rows);
   await installSchema(sql);
-  const guard=[['SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM accounts) AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version=2) THEN 1 ELSE 0 END AS empty']];
+  const guard=[['SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM accounts) AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN (2,3)) THEN 1 ELSE 0 END AS empty']];
   if(freezeLegacy) guard.unshift(['LOCK TABLE ghost_records IN ACCESS EXCLUSIVE MODE'],[
     `SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM ghost_records g FULL JOIN jsonb_to_recordset($1::jsonb) e(path text,etag text) ON g.path=e.path WHERE g.path IS NULL OR e.path IS NULL OR g.etag<>e.etag) THEN 1 ELSE 0 END AS unchanged`,[JSON.stringify(rows.map(({path,etag})=>({path,etag})))]]);
   const tail=[['INSERT INTO schema_migrations(version,details) VALUES($1,$2::jsonb)',[SCHEMA_VERSION,JSON.stringify({sourceDigest,sourceRecords:rows.length,legacyReadOnly:freezeLegacy})]]];

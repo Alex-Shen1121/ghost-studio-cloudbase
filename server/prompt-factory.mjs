@@ -73,17 +73,21 @@ export async function factoryAdmin(env,input){
   if(!saved)throw new ApiError(409,'factory_conflict','反推配置已被更新，请刷新后重试。');
   return {...updated,models};
 }
-function validateInput(input){
-  if(!ID.test(input.requestId||''))throw new ApiError(400,'invalid_request_id','请求标识不正确。');
-  if(typeof input.image!=='string'||input.image.length>3.8*1024*1024)throw new ApiError(413,'image_too_large','原图过大，请压缩后重试。');
-  const match=/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(input.image);
+export function decodeReference(image){
+  if(typeof image!=='string'||image.length>3.8*1024*1024)throw new ApiError(413,'image_too_large','原图过大，请压缩后重试。');
+  const match=/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(image);
   if(!match)throw new ApiError(400,'invalid_image','请上传 PNG、JPEG 或 WebP 静态图片。');
   const bytes=Buffer.from(match[2],'base64');
   const valid=match[1]==='png'?bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):match[1]==='jpeg'?bytes[0]===255&&bytes[1]===216:bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP';
   if(!valid||bytes.length<20||bytes.length>3*1024*1024)throw new ApiError(400,'invalid_image','图片格式无法识别，请重新上传。');
+  return {bytes,mime:'image/'+match[1]};
+}
+function validateInput(input){
+  if(!ID.test(input.requestId||''))throw new ApiError(400,'invalid_request_id','请求标识不正确。');
+  const {bytes,mime}=decodeReference(input.image);
   if(![input.width,input.height].every(value=>Number.isInteger(value)&&value>=1&&value<=32768))throw new ApiError(400,'invalid_dimensions','图片尺寸不正确。');
   for(const [key,max] of [['goal',500],['constraints',800]])if(input[key]!==undefined&&(typeof input[key]!=='string'||input[key].length>max))throw new ApiError(400,'invalid_analysis_notes','补充要求过长，请精简后再试。');
-  return {bytes,mime:'image/'+match[1],width:input.width,height:input.height,name:typeof input.name==='string'?input.name.slice(0,160):'上传的原图',fileBytes:bytes.length};
+  return {bytes,mime,width:input.width,height:input.height,name:typeof input.name==='string'?input.name.slice(0,160):'上传的原图',fileBytes:bytes.length};
 }
 export async function submitAnalysis(env,owner,input){
   const source=validateInput(input),previous=await readTask(env.BUCKET,owner,input.requestId);
