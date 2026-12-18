@@ -86,7 +86,8 @@ test('存储访问检查临时失败可以恢复，超过保存截止时间不�
   assert.equal(uploads, 1);
 });
 
-for (const size of [403724, 892445]) test(`成图 ${size} 字节使用最多四路并行分块，慢网剩余 40 秒仍能完整保存`, async t => {
+// 单张和十张并发时，分别按线上观察到的单连接速度和慢分块耗时回放。
+for (const [size, speed, expected] of [[403724, 13, 4], [892445, 4.5, 8]]) test(`成图 ${size} 字节在慢网剩余 40 秒时完整保存`, async t => {
   const source = Buffer.alloc(size);
   for (let i = 0; i < size; i++) source[i] = i % 251;
   const sdk = new OSS(ossConfig(env)), parts = new Map();
@@ -115,8 +116,8 @@ for (const size of [403724, 892445]) test(`成图 ${size} 字节使用最多四�
     const number = params.subres.partNumber, start = now;
     peak = Math.max(peak, ++active);
     const bytes = Buffer.from(await new Response(Readable.toWeb(params.stream)).arrayBuffer());
-    if (number !== 4) assert.ok(bytes.length >= 100 * 1024);
-    const elapsed = 200 + Math.ceil(bytes.length / 13);
+    if (number !== expected) assert.ok(bytes.length >= 100 * 1024);
+    const elapsed = 200 + Math.ceil(bytes.length / speed);
     assert.ok(elapsed <= params.timeout);
     now = Math.max(now, start + elapsed);
     parts.set(number, bytes);active--;
@@ -125,8 +126,8 @@ for (const size of [403724, 892445]) test(`成图 ${size} 字节使用最多四�
   const storage = createOssStorage({ env, client: sdk });
   await storage.put('images/user/poster', source, { deadline: 40000, httpMetadata: { contentType: 'image/jpeg' } });
   assert.ok(merged);
-  assert.equal(peak, 4);
-  assert.ok(now < (size === 403724 ? 12000 : 25000));
+  assert.equal(peak, expected);
+  assert.ok(now < (size === 403724 ? 12000 : 26000));
 });
 
 function multipartClient(overrides = {}) {
@@ -142,7 +143,7 @@ function multipartClient(overrides = {}) {
 }
 
 test('分块断线时等待在途结果，只续传失败块，仍使用同一上传编号', async () => {
-  const bytes = Buffer.alloc(900000, 5), calls = [];
+  const bytes = Buffer.alloc(409600, 5), calls = [];
   let inFlight = 0, initializations = 0, aborted = 0;
   const client = multipartClient({
     initMultipartUpload: async (key, config) => {
@@ -155,8 +156,8 @@ test('分块断线时等待在途结果，只续传失败块，仍使用同一�
     uploadPart: async (_, id, number, body, start, end) => {
       assert.equal(id, 'upload-one');
       assert.deepEqual(body, bytes);
-      assert.equal(start, (number - 1) * 225000);
-      assert.equal(end, start + 225000);
+      assert.equal(start, (number - 1) * 102400);
+      assert.equal(end, start + 102400);
       if (calls.length === 4) assert.equal(inFlight, 0);
       calls.push(number);
       if (calls.length === 1) throw Object.assign(new Error(), { name: 'ResponseTimeoutError' });
@@ -186,22 +187,22 @@ test('每轮分块和合并均受总预算限制，合并成功后不再触发�
   const client = multipartClient({
     uploadPart: async (_, __, number, bytes, start, end, options) => {
       assert.ok(end - start <= 256 * 1024);
-      assert.equal(options.timeout, number <= 4 ? 60000 : 17000);
+      assert.equal(options.timeout, number <= 8 ? 60000 : 17000);
       peak = Math.max(peak, ++active);
       await Promise.resolve();
-      if (number === 4) now += 73000;
+      if (number === 8) now += 73000;
       active--;
       return { etag: 'p' + number };
     },
     completeMultipartUpload: async (_, __, parts, config) => {
-      assert.equal(parts.length, 5);
+      assert.equal(parts.length, 9);
       assert.equal(config.timeout, 17000);
       now += 17000;
       return { res: { headers: { etag: 'saved' } } };
     },
   });
-  await createOssStorage({ env, client }).put('images/user/large', Buffer.alloc(1200000), { deadline: now + 90000, httpMetadata: { contentType: 'image/jpeg' } });
-  assert.equal(peak, 4);
+  await createOssStorage({ env, client }).put('images/user/large', Buffer.alloc(2200000), { deadline: now + 90000, httpMetadata: { contentType: 'image/jpeg' } });
+  assert.equal(peak, 8);
 });
 
 test('分块上传确认使用内容摘要，合并响应丢失不覆盖已保存文件，失败时清理分块', async () => {
@@ -220,7 +221,7 @@ test('分块上传确认使用内容摘要，合并响应丢失不覆盖已保�
   saved = false;
   await assert.rejects(storage.put('images/user/large', bytes, options), error => error.name === 'ResponseTimeoutError');
   assert.equal(attempts, 3); assert.equal(aborted, 1);
-  assert.equal(parts, 8);
+  assert.equal(parts, 16);
 });
 
 test('合并成功但响应与首次确认均丢失时仍能找回完整对象', async () => {
