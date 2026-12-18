@@ -86,7 +86,10 @@ function applyResult(project, job, result) {
       project.planVersion++;
       if (result.title && project.title === '未命名项目') project.title = result.title;
     }
-    project.messages.push({ role: 'assistant', text: result.reply, time: now(), ...project.run.config });
+    // 有效计划或修改建议可独立展示。仅附带说明为空时由服务端概括，不重发模型请求。
+    const summary = result.reply || (result.shots ? `已整理 ${result.shots.length} 张图片的创作计划，请确认画面和比例。` : '已整理修改建议，请确认修改范围。');
+    project.messages.push({ role: 'assistant', text: summary, time: now(), ...project.run.config });
+    if (!result.reply) job.replySource = 'summary';
   } else if (job.kind === 'review') {
     const target = currentVersion(shot);
     target.review = { ...result, ...project.run.config, time: now() };
@@ -117,6 +120,7 @@ async function finish(env, message, result, error) {
     }
     job.state = failure ? 'failed' : 'done';
     if (failure) {
+      job.code = failure instanceof ApiError ? failure.code : 'agent_interrupted';
       job.error = failure instanceof ApiError ? failure.message : '任务中断。请先核对我的作品和用量，未自动重新提交。';
       if (job.kind === 'image') project.shots[job.index].error = job.error;
     }

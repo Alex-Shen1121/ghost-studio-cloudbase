@@ -1,6 +1,6 @@
 import { outputEstimate } from './pricing.mjs';
 
-export const AGENT_DEFAULTS = { model: 'gpt-6-luna', effort: 'medium' };
+export const AGENT_DEFAULTS = { model: 'gpt-6.2-sol', effort: 'medium' };
 export const REFERENCE_ROLES = ['主体', '场景', '色彩', '构图', '风格'];
 export const MAX_AGENT_REFS = 4;
 export const MAX_SHOTS = 4;

@@ -1,7 +1,7 @@
 import { MAX_PROMPT_LENGTH, MAX_ANALYSIS_SECTION_LENGTH, analysisPrompt } from '../public/prompt-format.mjs';
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
-import { FACTORY_DEFAULTS, analysisEfforts, analysisCost, ANALYSIS_SECTIONS } from '../public/factory-options.mjs';
+import { FACTORY_DEFAULTS, analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE, ANALYSIS_SECTIONS } from '../public/factory-options.mjs';
 import { readTask, writeTask, publicTask, reserveTask, releaseAnalysisTask, isActiveTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
 
 const SETTINGS='settings/prompt-factory.json',ID=/^[a-zA-Z0-9_-]{12,80}$/;
@@ -134,7 +134,7 @@ async function cleanupResponse(env,owner,task){
 }
 async function saveTerminal(env,owner,task,data){
   const costUsd=analysisCost(task.model,data.usage);
-  const saved=await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:'2026-11-06'}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
+  const saved=await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:ANALYSIS_PRICING_DATE}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
   if(!saved&&!await env.BUCKET.get(`usage/${owner}/${task.id}.json`))throw new Error('分析用量尚未保存。');
   const completed=terminalResult(task,data);await writeTask(env.BUCKET,owner,completed);
   return cleanupResponse(env,owner,completed);

@@ -3,13 +3,17 @@ import { sizeError, sizePresets } from './image-options.mjs';
 
 export const FACTORY_DEFAULTS = { model: 'gpt-6-luna', effort: 'max' };
 export const ANALYSIS_SECTIONS = [['goal','任务目标'],...PROMPT_SECTIONS];
-// 2026-11-06 核对各模型官方页面，单位为每百万 Token 的美元价格。
+// 按 OpenAI 官方模型页核对，标准短上下文每百万 Token 的美元价格。
+export const ANALYSIS_PRICING_DATE = '2026-12-18';
 export const ANALYSIS_MODELS = {
   'gpt-6-luna': { input: .1, cached: .01, output: .5, none: true },
   'gpt-6-sol': { input: 2, cached: .2, output: 10, none: true },
   'gpt-6.1-sol': { input: 2, cached: .1, output: 10, none: false },
   'gpt-6.1-terra': { input: 1, cached: .05, output: 5, none: true },
   'gpt-6-astra': { input: 10, cached: 1, output: 50, none: false },
+  'gpt-6.2-sol': { input: 2, cached: .1, output: 10, none: false },
+  'gpt-6.2-astra': { input: 8, cached: .4, output: 40, none: false },
+  'gpt-6.3-astra': { input: 8, cached: .4, output: 40, none: false },
 };
 export const analysisBase = model => typeof model === 'string' ? model.replace(/-\d{4}-\d{2}-\d{2}$/, '') : '';
 export function analysisEfforts(model) { const spec=ANALYSIS_MODELS[analysisBase(model)];return spec?[...(spec.none?['none']:[]),'low','medium','high','xhigh','max']:[]; }
@@ -19,7 +23,10 @@ export function analysisCost(model,usage) {
   const cached=Math.max(0,Math.min(usage.input_tokens,usage.input_tokens_details?.cached_tokens||0));
   const writes=Math.max(0,Math.min(usage.input_tokens-cached,usage.input_tokens_details?.cache_write_tokens||0));
   const longWrites=Math.max(0,Math.min(writes,usage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens||0));
-  return ((usage.input_tokens-cached-writes)*rate.input+cached*rate.cached+(writes-longWrites)*rate.input*1.25+longWrites*rate.input*2.5+usage.output_tokens*rate.output)/1000000;
+  const input=(usage.input_tokens-cached-writes)*rate.input+cached*rate.cached+(writes-longWrites)*rate.input*1.25+longWrites*rate.input*2.5;
+  const output=usage.output_tokens*rate.output;
+  // 超过 272K 输入时，整次请求按长上下文计价，含缓存读写。
+  return (usage.input_tokens>272000 ? input*2+output*1.5 : input+output)/1000000;
 }
 export function analysisSettings(source,recommendations,model) {
   if(!model)return null;

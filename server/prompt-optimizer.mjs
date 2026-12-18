@@ -1,6 +1,6 @@
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
-import { analysisEfforts, analysisCost } from '../public/factory-options.mjs';
+import { analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE } from '../public/factory-options.mjs';
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 import { OPTIMIZER_DEFAULTS, MAX_OPTIMIZER_REQUIREMENTS, optimizerLimits, validCandidate } from '../public/optimizer-options.mjs';
 
@@ -84,7 +84,7 @@ export async function optimizePrompt(env,owner,input,requestSignal) {
     const key=await connection(env),models=await availableModels(key,AbortSignal.any([signal,AbortSignal.timeout(20000)]));
     if(!models.includes(config.model))throw new ApiError(503,'optimizer_model_unavailable',`配置的优化模型 ${config.model} 当前不可用，请联系管理员；不会自动切换模型。`);
     const data=await openai(key,'/responses',payload,signal);
-    await env.BUCKET.put(`usage/${owner}/${crypto.randomUUID()}.json`,JSON.stringify({kind:'optimization',model:config.model,usage:data.usage||null,count:0,startedAt,timestamp:Date.now(),costUsd:analysisCost(config.model,data.usage),pricingDate:'2026-11-06'}),{httpMetadata:{contentType:'application/json'}});
+    await env.BUCKET.put(`usage/${owner}/${crypto.randomUUID()}.json`,JSON.stringify({kind:'optimization',model:config.model,usage:data.usage||null,count:0,startedAt,timestamp:Date.now(),costUsd:analysisCost(config.model,data.usage),pricingDate:ANALYSIS_PRICING_DATE}),{httpMetadata:{contentType:'application/json'}});
     return optimizationResult(data);
   } finally { await env.BUCKET.put(lockKey,JSON.stringify({expires:0}),{onlyIf:{etagMatches:lock.etag}}); }
 }

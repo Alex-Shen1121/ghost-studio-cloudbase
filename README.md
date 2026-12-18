@@ -53,7 +53,7 @@
 
 后台响应使用 `store: true` 以支持关页后恢复，受 [OpenAI 数据保留规则](https://developers.openai.com/api/docs/guides/your-data) 约束；网站成功保存结果和用量后请求删除上游响应。网页关闭期间由 OpenAI 继续执行，结果在重新访问时同步至本站；长期未重新访问的响应可能随上游保留期限到期。旧版已超时且没有响应编号的任务不能自动恢复。参考 [OpenAI 后台模式](https://developers.openai.com/api/docs/guides/background)。
 
-反推是视觉重建建议，不能恢复不可见的原始提示词或原始生成参数。分析采用官方 Responses API 的图像输入和严格结构化输出，思考强度不会混入生图参数；分析用量计入共享预算，但生成图片张数保持为零。模型目录和思考强度以已核对的 GPT-6 Luna、GPT-6 Sol、GPT-6.1 Sol、GPT-6.1 Terra、GPT-6 Astra 及其日期版本为范围，再与当前密钥的可用模型取交集。参考 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)、[图像输入](https://developers.openai.com/api/docs/guides/images-vision)。
+反推是视觉重建建议，不能恢复不可见的原始提示词或原始生成参数。分析采用官方 Responses API 的图像输入和严格结构化输出，思考强度不会混入生图参数；分析用量计入共享预算，但生成图片张数保持为零。提示词工厂、提示词优化与 Agent 创作共享支持目录，实际选项以[当前密钥返回的型号](https://developers.openai.com/api/reference/resources/models/methods/list)为准。参考 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)、[结构化输出](https://developers.openai.com/api/docs/guides/structured-outputs)、[图像输入](https://developers.openai.com/api/docs/guides/images-vision)。
 
 打开网站，选择「注册账户」，填写用户名、密码和邀请码；以后使用用户名与密码登录。进入后选择模型并填写描述。图片编辑可以从作品进入，也可以上传图片。参考图支持 PNG、JPEG、WebP，最多 16 张、每张原文件不超过 8 MB；多图共用请求容量，大图自动缩放、压缩。第 1 张是编辑主图，其他图用于参考；涂选只作用于第 1 张，点击缩略图可更换首图。同一主图的选区在预览重绘、重复点击涂选及增删辅助参考图时保留；切换整图或 GIF 时不提交蒙版，切回涂选可继续使用。原图读取失败或任务接口明确拒绝后会恢复涂选，手动重试沿用原选区；提交结果不明时先查看任务中心，不自动重提。更换或移除主图、清空重置、退出登录会清除旧选区，也可使用「清除选区」主动清空；选区仅保留在当前页面中。
 
@@ -86,7 +86,9 @@ API Key 只在服务端读取。后台保存前验证模型访问，成功后使
 
 ### 后台与用量
 
-超级管理员在「后台设置 → Agent 创作」或 `#admin-agent` 配置对话模型和思考强度，默认 `gpt-6-luna` 和 `medium`。模型列表取本工作台支持的分析模型与当前密钥目录的交集。配置独立保存在 `app_settings` 的 `agent` 记录中。普通用户只能查看，后端在每次提交时保存配置快照。切换模型只影响后续请求。
+超级管理员在「后台设置 → Agent 创作」或 `#admin-agent` 配置对话模型和思考强度，未单独配置时默认使用 `gpt-6.2-sol` 和 `medium`。模型列表取本工作台支持的分析模型与当前密钥目录的交集。配置独立保存在 `app_settings` 的 `agent` 记录中。普通用户只能查看，后端在每次提交时保存配置快照。切换模型只影响后续请求。
+
+在上述三个后台设置页点击「刷新配置」，会重新请求模型目录，不会改变已保存的选项。除 GPT-6 Luna、Sol、Astra 和 GPT-6.1 Sol、Terra 外，支持 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)、[GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra)、[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 及对应日期版本。这三款使用 `low`、`medium`、`high`、`xhigh` 或 `max`，不接受 `none`。输入超过 272,000 个 Token 时，整次请求按长上下文单价估算。
 
 对话、参考图理解、计划和质检通过 OpenAI Responses API 使用结构化输出。生图和编辑复用 Images API 与私有 OSS，优先选择当前目录里的 `gpt-image-2.6-flare`，用户可在项目设置调整图像模型与画质。两类请求共用现有服务端密钥。确认页只估算图片输出。实际用量按请求标识记账，对话和质检的图片张数为零，缺少单价或用量的记录单独提示。
 
@@ -214,4 +216,4 @@ npx vercel deploy --prod --scope alex-shency
 
 本地布局（模拟候选）使用 `node scripts/design-preview.mjs --admin --references --optimizer`。真实模型验收独立于常规测试，需要在服务端安全注入 `OPENAI_API_KEY` 后运行 `OPTIMIZER_SMOKE=1 node scripts/optimizer-smoke.mjs`；该脚本调用实际服务验证有/无补充及分章长文，配置和用量仅写入内存，不修改生产数据。
 
-模型边界核对于 2026-11-07，依据 [OpenAI GPT-6.1 Sol 文档](https://developers.openai.com/api/docs/models/gpt-6.1-sol)及同目录其余模型页；后端使用保守字节上界预留完整输出空间，能力未知的型号不能使用。
+模型能力和单价已于 2026-12-18 对照 [OpenAI 模型目录](https://developers.openai.com/api/docs/models)核对。后端使用保守字节上界预留完整输出空间，能力未知的型号不能使用。

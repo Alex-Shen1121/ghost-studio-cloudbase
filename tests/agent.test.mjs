@@ -8,6 +8,8 @@ import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs'
 import { createAgentAdmin } from '../public/optimizer-admin.mjs';
 import { createTaskCenter } from '../public/tasks.mjs';
 import { estimateShots, shotStatus } from '../public/agent-options.mjs';
+import { analysisCost, analysisEfforts } from '../public/factory-options.mjs';
+import { optimizerLimits } from '../public/optimizer-options.mjs';
 import { positionShots } from '../public/agent-canvas.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
 
@@ -25,14 +27,15 @@ const usage = { input_tokens: 80, output_tokens: 120, input_tokens_details: { te
 async function setup(t) {
   const queue = [], calls = [];
   const env = await databaseEnvironment({ enqueue: async message => { queue.push(message); } });
-  const mock = { plan, review, image: () => Response.json({ data: [{ b64_json: photo }], usage }) };
+  const mock = { plan, review, models: [imageModel, 'gpt-image-1.5', 'gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol', 'unknown'], image: () => Response.json({ data: [{ b64_json: photo }], usage }) };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(options.headers.Authorization, 'Bearer ' + env.OPENAI_API_KEY);
-    if (url.endsWith('/models')) return Response.json({ data: [imageModel, 'gpt-image-1.5', 'gpt-6-luna', 'gpt-6.1-sol', 'unknown'].map(id => ({ id })) });
+    if (url.endsWith('/models')) return Response.json({ data: mock.models.map(id => ({ id })) });
     const body = JSON.parse(options.body);
     calls.push({ url, body });
     if (url.endsWith('/responses')) {
       const output = body.text.format.name === 'agent_review' ? mock.review : mock.plan;
+      if (mock.response) return Response.json(mock.response);
       return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(output) }] }], usage });
     }
     return mock.image(body);
@@ -69,7 +72,8 @@ test('后台只允许管理员从密钥目录保存 Agent 配置，任务用提�
   const { api, admin, member, create, command, calls, work, read, queue } = await setup(t);
   await api('admin/agent', undefined, member, 'GET', 403);
   const config = await api('admin/agent', undefined, admin);
-  assert.deepEqual(config, { model: 'gpt-6-luna', effort: 'medium', revision: null, models: ['gpt-6-luna', 'gpt-6.1-sol'] });
+  assert.deepEqual(config, { model: 'gpt-6.2-sol', effort: 'medium', revision: null, models: ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-sol'] });
+  assert.deepEqual((await api('agent')).config, { model: 'gpt-6.2-sol', effort: 'medium' });
   const update = { model: 'gpt-6.1-sol', effort: 'xhigh', revision: null };
   await api('admin/agent', update, member, 'PUT', 403);
   await api('admin/agent', { ...update, model: 'gpt-6-astra' }, admin, 'PUT', 400);
@@ -351,5 +355,104 @@ test('画布自适应桌面、手机与横屏，混合画幅完整落入可视�
         assert.ok(item.y - item.height / 2 >= 20 && item.y + item.height / 2 <= height);
       }
     }
+  }
+});
+
+test('刷新目录后新 GPT 仅按密钥实际返回出现在三个后台入口，不改变当前模型', async t => {
+  const { admin, api, mock, calls, create, send } = await setup(t);
+  const routes = ['admin/agent', 'admin/prompt-factory', 'admin/prompt-optimizer'];
+  mock.models = mock.models.filter(id => id !== 'gpt-6.2-sol');
+  const before = await Promise.all(routes.map(path => api(path, undefined, admin)));
+  const additions = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'];
+  mock.models.push(...additions, 'gpt-6.3-astra-healthcare', 'gpt-6.4-unknown');
+  for (const [i, path] of routes.entries()) {
+    const after = await api(path, undefined, admin);
+    assert.deepEqual([...after.models].sort(), [...before[i].models, ...additions].sort());
+    assert.equal(after.effort, before[i].effort);
+    assert.equal(after.model, before[i].model);
+    await api(path, { model: 'gpt-6.3-astra', effort: 'none', revision: null }, admin, 'PUT', 400);
+    const saved = await api(path, { model: additions[2 - i], effort: 'high', revision: null }, admin, 'PUT');
+    assert.equal(saved.model, additions[2 - i]);
+  }
+  await send(await create());
+  assert.equal(calls[0].body.model, 'gpt-6.3-astra');
+  assert.equal(calls[0].body.reasoning.effort, 'high');
+  assert.equal(calls[0].body.text.format.strict, true);
+  mock.models = ['gpt-6.2-sol'];
+  const final = await api('admin/agent', undefined, admin);
+  assert.deepEqual(final.models, ['gpt-6.2-sol']);
+  assert.equal(final.model, 'gpt-6.3-astra');
+  await api('admin/agent', { model: 'gpt-6.3-astra', effort: 'medium', revision: final.revision }, admin, 'PUT', 400);
+});
+
+test('新 GPT 的思考强度、上下文、缓存和长输入计价与对应型号匹配', () => {
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra', 'gpt-6.3-astra-2026-12-11']) {
+    assert.deepEqual(analysisEfforts(model), ['low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(optimizerLimits(model), { context: 1050000, output: 128000 });
+    const factor = model.endsWith('sol') ? 1 : 4;
+    const counts = { input_tokens: 10000, output_tokens: 1000,
+      input_tokens_details: { cached_tokens: 2000, cache_write_tokens: 3000, cache_write_tokens_details: { ttl_12h_tokens: 1000 } } };
+    assert.equal(analysisCost(model, counts), (5000 * 2 + 2000 * .1 + 2000 * 2.5 + 1000 * 5 + 1000 * 10) * factor / 1e6);
+    assert.equal(analysisCost(model, { input_tokens: 272000, output_tokens: 1000 }), (272000 * 2 + 1000 * 10) * factor / 1e6);
+    assert.equal(analysisCost(model, { input_tokens: 272001, output_tokens: 1000 }), (272001 * 4 + 1000 * 15) * factor / 1e6);
+  }
+  assert.deepEqual(analysisEfforts('gpt-6.3-astra-healthcare'), []);
+  assert.equal(analysisCost('gpt-6.3-astra', null), null);
+});
+
+test('追问后补充咖啡机宣传海报，完整计划或修改建议不因附带说明为空而丢失', async t => {
+  const { mock, create, send, command, work, read, calls, api, queue, admin } = await setup(t);
+  const saved = await api('admin/agent', { model: 'gpt-6-luna', effort: 'medium', revision: null }, admin, 'PUT');
+  mock.plan = { action: 'reply', reply: '活动主题还没写完，请补充。', shots: [], title: '', target: 0, instruction: '' };
+  let project = await send(await create(), '设计一张竖版活动海报，留出醒目的标题区域和底部信息区。活动主题是');
+  assert.equal(project.shots.length, 0);
+  mock.plan = { ...mock.plan, action: 'plan', reply: '', title: '咖啡机宣传海报',
+    shots: [{ name: '主视觉', ratio: '4:5', prompt: '竖版咖啡机宣传海报，留出醒目的标题区域和底部信息区。' }] };
+  project = await send(project, '咖啡机宣传海报');
+  assert.equal(project.activity.state, 'done', project.activity.message);
+  assert.equal(project.shots.length, 1);
+  assert.equal(project.shots[0].prompt, mock.plan.shots[0].prompt);
+  assert.equal(project.messages.at(-1).role, 'assistant');
+  assert.match(project.messages.at(-1).text, /1 张/);
+  assert.equal(calls[1].body.text.format.schema.properties.reply.minLength, 1);
+  assert.equal(calls[1].body.model, 'gpt-6-luna');
+  assert.equal(project.run.jobs[0].replySource, 'summary');
+  await api('admin/agent', { model: 'gpt-6.2-sol', effort: 'medium', revision: saved.revision }, admin, 'PUT');
+  assert.equal((await api('agent')).config.model, 'gpt-6.2-sol');
+  assert.equal((await read(project)).run.config.model, 'gpt-6-luna');
+  assert.equal(queue.length, 0);
+  assert.equal((await api('budget')).imageCount, 0);
+  await command(project, 'generate', { scope: 'main', confirm: true });
+  await work();
+  project = await read(project);
+  const original = project.shots[0].current;
+  mock.plan = { action: 'edit', target: 1, instruction: '只把背景改成咖啡色', reply: '  ', shots: [], title: '' };
+  project = await send(project, '背景改成咖啡色');
+  assert.equal(project.activity.state, 'done');
+  assert.equal(project.proposal.source, original);
+  assert.equal(project.shots[0].current, original);
+  assert.equal((await api('budget')).imageCount, 1);
+  assert.equal(queue.length, 0);
+});
+
+test('不完整响应、坏 JSON、空回复和空计划分别提示，不覆盖原计划或自动重发', async t => {
+  const { mock, create, send, queue, calls } = await setup(t);
+  let p = await send(await create());
+  const original = p.shots;
+  for (const [reply, code] of [
+    [{ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }, 'agent_incomplete'],
+    [{ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '{' }] }] }, 'agent_invalid_json'],
+    [{ action: 'reply', reply: '' }, 'agent_empty_reply'],
+    [{ action: 'plan', reply: '准备好了', shots: [] }, 'agent_empty_plan'],
+  ]) {
+    mock.response = reply.status ? { ...reply, usage } : null;
+    mock.plan = reply;
+    const before = calls.length;
+    p = await send(p, '只改画面颜色');
+    assert.equal(p.activity.state, 'failed');
+    assert.equal(p.run.jobs[0].code, code);
+    assert.deepEqual(p.shots, original);
+    assert.equal(queue.length, 0);
+    assert.equal(calls.length, before + 1);
   }
 });
