@@ -1,7 +1,7 @@
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
 import { analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE } from '../public/factory-options.mjs';
-import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion } from '../public/agent-options.mjs';
+import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion, findVersion, versionNumber } from '../public/agent-options.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 
@@ -128,21 +128,23 @@ export async function askAgent(env, owner, project, job) {
   const review = job.kind === 'review', { model, effort } = project.run.config;
   if (!analysisEfforts(model).includes(effort)) throw unavailable();
   const ratios = modelCapabilities(project.settings.imageModel).ratios;
-  const shot = project.shots[job.index], target = currentVersion(shot);
+  const shot = project.shots[job.index], target = job.source ? findVersion(shot, job.source) : currentVersion(shot);
   const context = {
     goal: project.messages.find(message => message.role === 'user')?.text,
     ...(review ? { target: shot.name, originalPrompt: shot.prompt, prompt: target.prompt, ratio: target.ratio } : {
-      messages: project.messages.slice(-24).map(({ role, text, index, reference }) => ({
+      messages: project.messages.slice(-24).map(({ role, text, index, source, reference }) => ({
         role, text, number: index == null ? null : index + 1,
+        version: source ? versionNumber(project.shots[index], source) : null,
         reference: reference ? project.refs.findIndex(ref => ref.id === reference) + 1 : null,
       })),
-      plan: project.shots.map((item, i) => ({ number: i + 1, name: item.name, ratio: item.ratio, prompt: item.prompt, lastEdit: currentVersion(item)?.instruction || '', generated: !!item.current })),
+      plan: project.shots.map((item, i) => ({ number: i + 1, name: item.name, ratio: item.ratio, prompt: item.prompt,
+        lastEdit: (item === shot ? target : currentVersion(item))?.instruction || '', generated: !!item.current })),
       selected: shot ? job.index + 1 : null,
     }),
   };
   const content = [{ type: 'input_text', text: JSON.stringify(context) }];
   const photos = [];
-  if (target) photos.push([review ? '目标成图' : '引用成图', target.id, false]);
+  if (target) photos.push([review ? '目标成图' : `本轮引用的底图为第 ${job.index + 1} 张 V${versionNumber(shot, target.id)}，以此版本为准`, target.id, false]);
   if (review && job.index > 0 && project.shots[0]?.current) photos.push(['主视觉', project.shots[0].current, false]);
   project.refs.forEach((ref, i) => photos.push([`参考图 ${i + 1} · ${ref.role}`, ref.id, true]));
   const urls = await Promise.all(photos.map(([, id, reference]) => readAgentImage(env.BUCKET, owner, id, reference)));

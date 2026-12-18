@@ -10,7 +10,7 @@ import { createTaskCenter } from '../public/tasks.mjs';
 import { estimateShots, shotStatus } from '../public/agent-options.mjs';
 import { analysisCost, analysisEfforts } from '../public/factory-options.mjs';
 import { optimizerLimits } from '../public/optimizer-options.mjs';
-import { positionShots } from '../public/agent-canvas.mjs';
+import { canvasNodes, positionShots, positionVersions } from '../public/agent-canvas.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
 
 afterEach(closeTestDatabases);
@@ -211,6 +211,58 @@ test('重复投递不重出图，单项失败单独重试，微调只新增候�
   assert.equal(queue.length, 0);
 });
 
+test('从历史版本对话和精修，助手与生图收到同一张底图，保留当前版本和全部分支', async t => {
+  const { mock, create, send, command, read, work, calls, queue, api } = await setup(t);
+  let p = await send(await create());
+  await command(p, 'generate', { scope: 'main', confirm: true });
+  await work();
+  p = await read(p);
+  const first = p.shots[0].current;
+  const another = (await readFile(new URL('../public/assets/still-life.jpg', import.meta.url))).toString('base64');
+  mock.image = () => Response.json({ data: [{ b64_json: another }], usage });
+  await command(p, 'edit', { index: 0, source: first, instruction: '背景换成餐厅', confirm: true });
+  await work();
+  p = await read(p);
+  const second = p.shots[0].pending;
+  p = await command(p, 'version', { index: 0, workId: second });
+
+  await command(p, 'message', { text: '无目标', source: first }, 400);
+  await command(p, 'message', { text: '其他图片', index: 1, source: first }, 400);
+  await command(p, 'message', { text: '不存在的版本', index: 0, source: uuid() }, 400);
+  await command(p, 'edit', { index: 1, source: first, instruction: '改图', confirm: true }, 409);
+  assert.equal(queue.length, 0);
+  mock.plan = { action: 'edit', target: 1, instruction: '背景换成书房', reply: '请确认修改。' };
+  await command(p, 'message', { index: 0, source: first, text: '从第一版改成书房' });
+  await work();
+  p = await read(p);
+  assert.equal(p.messages.at(-2).source, first);
+  assert.equal(p.proposal.source, first);
+  const content = calls.at(-1).body.input[0].content;
+  const context = JSON.parse(content[0].text);
+  assert.equal(context.messages.at(-1).version, 1);
+  assert.equal(context.plan[0].lastEdit, '');
+  assert.ok(content.at(-1).image_url.endsWith(photo));
+  const args = { ...p.proposal, confirm: true, requestId: uuid() };
+  await command(p, 'edit', args);
+  await command(p, 'edit', args);
+  assert.equal(queue.length, 1);
+  await work();
+  p = await read(p);
+  assert.ok(calls.at(-1).body.images[0].image_url.endsWith(photo));
+  const third = p.shots[0].pending;
+  assert.equal(p.shots[0].current, second);
+  assert.deepEqual(p.shots[0].versions.map(v => v.parentId), [null, first, first]);
+  assert.equal(p.proposal, null);
+  await command(p, 'edit', { index: 0, source: third, instruction: '增加台灯', confirm: true });
+  await work();
+  p = await read(p);
+  assert.equal(p.shots[0].current, second);
+  assert.equal(p.shots[0].versions[3].parentId, third);
+  assert.equal(p.shots[0].pending, p.shots[0].versions[3].id);
+  assert.equal((await api('budget')).imageCount, 4);
+  assert.equal(queue.length, 0);
+});
+
 test('名额不足只退回排队，停止后续任务后重复消息不再调用上游', async t => {
   const { env, create, send, command, work, read, queue, calls } = await setup(t);
   let p = await send(await create());
@@ -353,6 +405,39 @@ test('画布自适应桌面、手机与横屏，混合画幅完整落入可视�
         assert.ok(Math.abs(item.width / item.height - a / b) < 1e-6);
         assert.ok(item.x - item.width / 2 >= 0 && item.x + item.width / 2 <= width);
         assert.ok(item.y - item.height / 2 >= 20 && item.y + item.height / 2 <= height);
+      }
+    }
+  }
+});
+
+test('画布按来源展开多代分支和套图，旧主图的衍生图保持原连线，混合画幅不重叠', () => {
+  const shots = [
+    { ratio: '4:5', current: 'v3', pending: 'v4', versions: [
+      { id: 'v1' }, { id: 'v2', parentId: 'v1' }, { id: 'v3', parentId: 'v2' }, { id: 'v4', parentId: 'v1' },
+    ] },
+    { ratio: '16:9', current: 'detail', versions: [{ id: 'detail', parentId: 'v2' }] },
+    { ratio: '9:16', versions: [] },
+  ];
+  const nodes = canvasNodes(shots);
+  assert.deepEqual(nodes.map(n => n.key), ['v1', 'v2', 'v3', 'v4', 'detail', 'plan-2']);
+  assert.deepEqual(nodes.map(n => n.parentId), [undefined, 'v1', 'v2', 'v1', 'v2', 'v3']);
+  for (const [width, height] of [[1200, 740], [358, 420], [740, 198]]) {
+    for (const group of [nodes.slice(0, 3), nodes.slice(0, 4), nodes]) {
+      const items = positionVersions(group, width, height);
+      const [first, second, third, fourth] = items;
+      assert.ok(first.x < second.x && second.x < third.x);
+      if (!fourth) assert.equal(first.y, third.y);
+      else {
+        assert.equal(fourth.x, second.x);
+        assert.ok(fourth.y > second.y);
+      }
+      for (const [i, item] of items.entries()) {
+        const [a, b] = group[i].ratio.split(':').map(Number);
+        assert.ok(Math.abs(item.width / item.height - a / b) < 1e-6);
+        assert.ok(item.x - item.width / 2 >= 0 && item.x + item.width / 2 <= width);
+        assert.ok(item.y - item.height / 2 >= 0 && item.y + item.height / 2 <= height);
+        for (const prev of items.slice(0, i)) assert.ok(Math.abs(prev.x - item.x) > (prev.width + item.width) / 2 ||
+          Math.abs(prev.y - item.y) > (prev.height + item.height) / 2);
       }
     }
   }

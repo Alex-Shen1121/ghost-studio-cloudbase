@@ -4,7 +4,7 @@ import { activeApiKey } from './provider.mjs';
 import { readTask, TASK_LIFETIME } from './tasks.mjs';
 import { agentConfig, askAgent, readAgentImage, validateShot } from './agent-model.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
-import { agentBusy, currentVersion, MAX_AGENT_REFS, needsReview, REFERENCE_ROLES } from '../public/agent-options.mjs';
+import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, needsReview, REFERENCE_ROLES } from '../public/agent-options.mjs';
 
 const projectKey = (owner, id) => `projects/${owner}/${id}.json`;
 const uuid = () => crypto.randomUUID();
@@ -79,7 +79,7 @@ function applyResult(project, job, result) {
     if (result.proposal) {
       const target = project.shots[result.proposal.index];
       if (!target?.current || (job.index != null && result.proposal.index !== job.index)) throw invalid('未能定位要修改的图片，请使用 @ 引用目标成图。');
-      project.proposal = { ...result.proposal, source: target.current };
+      project.proposal = { ...result.proposal, source: job.source ?? target.current };
     } else project.proposal = null;
     if (result.shots) {
       project.shots = result.shots.map(item => ({ ...item, versions: [] }));
@@ -159,7 +159,8 @@ async function recover(env, owner, project) {
 
 async function generateShot(env, owner, project, job, generateImage) {
   const shot = project.shots[job.index];
-  const source = job.instruction ? shot.current : job.index > 0 ? project.shots[0].current : null;
+  // 已入队的旧精修任务没有 source，仍沿用提交时的当前版本。
+  const source = job.instruction ? job.source ?? shot.current : job.index > 0 ? project.shots[0].current : null;
   const images = await Promise.all([
     ...(source ? [readAgentImage(env.BUCKET, owner, source)] : []),
     ...project.refs.map(ref => readAgentImage(env.BUCKET, owner, ref.id, true)),
@@ -228,18 +229,20 @@ function options(input, models, shots) {
 async function startRun(env, session, project, input) {
   const { action, index } = input, shot = project.shots[index];
   const jobs = [];
-  const add = (kind, position, blocked = false, instruction) => {
-    jobs.push({ id: uuid(), kind, index: position, instruction, state: blocked ? 'blocked' : 'queued', expires: blocked ? undefined : now() + queuedTime });
+  const add = (kind, position, blocked = false, details) => {
+    jobs.push({ id: uuid(), kind, index: position, ...details, state: blocked ? 'blocked' : 'queued', expires: blocked ? undefined : now() + queuedTime });
   };
   if (action === 'message') {
     if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 8000) throw invalid('请填写 1 到 8000 字的创作需求。');
     if (index != null && !shot) throw invalid('找不到引用的图片。');
+    if (input.source != null && !findVersion(shot, input.source)) throw invalid('找不到这张图片的指定版本，请重新引用。');
+    const source = input.source ?? shot?.current;
     const reference = input.reference == null ? null : project.refs.find(ref => ref.id === input.reference);
     if (input.reference != null && (!reference || index != null)) throw invalid('请选择一张项目内的参考图或成图。');
-    project.messages.push({ role: 'user', text: input.text.trim(), time: now(), index, source: shot?.current, reference: reference?.id,
+    project.messages.push({ role: 'user', text: input.text.trim(), time: now(), index, source, reference: reference?.id,
       refs: project.refs.map(ref => ({ ...ref })) });
     project.proposal = null;
-    add('chat', index);
+    add('chat', index, false, { source });
   } else {
     if (input.confirm !== true) throw invalid('请先确认本次任务。');
     if (action === 'generate') {
@@ -259,10 +262,10 @@ async function startRun(env, session, project, input) {
         });
       }
     } else if (action === 'edit') {
-      if (!shot?.current || shot.current !== input.source || shot.pending) throw conflict();
+      if (!findVersion(shot, input.source)) throw conflict();
       if (typeof input.instruction !== 'string' || !input.instruction.trim() || input.instruction.length > 4000) throw invalid('请填写 1 到 4000 字的修改要求。');
       shot.error = '';
-      add('image', index, false, input.instruction.trim());
+      add('image', index, false, { instruction: input.instruction.trim(), source: input.source });
     } else if (action === 'review') {
       if (!Array.isArray(input.indexes) || !input.indexes.length || input.indexes.length > project.shots.length) throw invalid('请选择需要质检的图片。');
       for (const i of new Set(input.indexes)) {
@@ -361,7 +364,7 @@ export async function agentRequest(env, session, id, input, getModels) {
       project.planVersion++;
       break;
     case 'version':
-      if (!shot?.versions.some(item => item.id === input.workId)) throw invalid('找不到这个版本。');
+      if (!findVersion(shot, input.workId)) throw invalid('找不到这个版本。');
       shot.current = input.workId;
       shot.pending = null;
       shot.error = '';

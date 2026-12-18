@@ -1,4 +1,5 @@
 import { createAgentStudio } from '../public/agent-studio.mjs';
+import { canvasNodes, createCanvas } from '../public/agent-canvas.mjs';
 import * as drafts from '../public/workspace-draft.mjs';
 import * as imageFeedback from '../public/image-feedback.mjs';
 import test from 'node:test';
@@ -1094,4 +1095,122 @@ test('普通创作和 Agent 整页互切不弹窗，三种布局保持同一选�
   assert.equal(ordinary().value, '普通创作未提交');
   assert.equal(w.document.querySelector('dialog[open]'), null);
   assert.equal(calls.filter(row => row.init.method === 'POST').length, 0);
+});
+
+test('拖动只改变指定版本的位置，双指缩放以触点为中心，一键整理恢复原布局', t => {
+  const dom = new JSDOM('<div class="space"><div><svg></svg><button class="node" data-key="a"></button><button class="node" data-key="b"></button></div></div>');
+  const w = dom.window, space = w.document.querySelector('.space'), canvas = createCanvas();
+  t.after(() => { canvas.detach(); w.close(); });
+  w.ResizeObserver = class { observe() {} disconnect() {} };
+  w.HTMLElement.prototype.setPointerCapture = () => {};
+  Object.defineProperties(space, { clientWidth: { value: 360 }, clientHeight: { value: 480 } });
+  space.getBoundingClientRect = () => ({ left: 0, top: 0, width: 360, height: 480 });
+  canvas.attach(space, canvasNodes([{ ratio: '4:5', current: 'b', versions: [{ id: 'a' }, { id: 'b', parentId: 'a' }] }]));
+  const [a, b] = space.querySelectorAll('button'), links = space.querySelector('svg');
+  const initial = [a.style.left, b.style.left, links.innerHTML];
+  const touch = (el, type, id, x) => el.dispatchEvent(new w.PointerEvent(type, {
+    pointerType: 'touch', pointerId: id, isPrimary: id === 1, bubbles: true, button: 0, clientX: x, clientY: 240,
+  }));
+  touch(a, 'pointerdown', 1, 50);
+  touch(a, 'pointermove', 1, 85);
+  touch(a, 'lostpointercapture', 1, 85);
+  assert.equal(parseFloat(a.style.left), parseFloat(initial[0]) + 35);
+  assert.equal(b.style.left, initial[1]);
+  assert.notEqual(links.innerHTML, initial[2]);
+  touch(space, 'pointerdown', 1, 130);
+  touch(space, 'pointerdown', 2, 230);
+  touch(space, 'pointermove', 1, 80);
+  touch(space, 'pointermove', 2, 280);
+  assert.equal(canvas.percent(), '200%');
+  assert.equal(space.firstElementChild.style.transform, 'translate(0px,0px) scale(2)');
+  canvas.fit();
+  assert.equal(canvas.percent(), '100%');
+  assert.deepEqual([a.style.left, b.style.left, links.innerHTML], initial);
+});
+
+test('对话画布同时显示历史版本，选图不改变采用状态，确认修改锁定方案底图', async t => {
+  const id = 'project-versions-123456', posts = [];
+  const versions = works.map((work, i) => ({ ...work, quality: 'high', prompt: '提示词 V' + (i + 1),
+    parentId: i ? works[i === 3 ? 0 : i - 1].id : null, timestamp: Date.now() }));
+  const shot = { name: '咖啡机宣传主视觉', current: versions[2].id, prompt: '咖啡机', ratio: '4:5', versions: versions.slice(0, 3) };
+  const project = { id, title: '咖啡机海报', shots: [shot], refs: [], messages: [{ role: 'user', text: '做海报' }],
+    revision: 'first', planVersion: 1, settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+  const { w, app } = setup(t, { handler: (path, init) => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path === '/api/tasks' && project.activity) return Response.json({ tasks: [{ ...project.activity, revision: project.revision }] });
+    if (path !== '/api/agent/' + id) return;
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (body.action === 'message') {
+        project.messages.push({ role: 'user', text: body.text, index: body.index, source: body.source });
+        project.proposal = { index: 0, source: body.source, instruction: '背景换成餐厅' };
+        project.revision = 'proposal';
+      }
+      if (body.action === 'edit') {
+        project.proposal = null;
+        project.run = { action: 'edit', config: { model: 'gpt-6.2-sol' }, jobs: [{ index: 0, kind: 'image', state: 'running' }] };
+        project.activity = { id: 'task-edit', projectId: id, kind: 'agent', state: 'running', started: 1 };
+        project.revision = 'editing';
+      }
+    }
+    return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => w.document.querySelector('[data-action=agent-open]'));
+  w.document.querySelector('[data-action=agent-open]').click();
+  const find = selector => w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => find('.node'));
+  assert.equal(find('.world').querySelectorAll('.node').length, 3);
+  assert.equal(find('.wires').querySelectorAll('g').length, 2);
+  assert.equal(find('.node.chosen').dataset.v, versions[2].id);
+  assert.match(find('.counttext').textContent, /1 张.*3 个版本/);
+  find('.node').click();
+  assert.match(find('.quote').textContent, /V1/);
+  assert.equal(find('.node.chosen').dataset.v, versions[0].id);
+  assert.equal(find('.node-status').closest('.node').dataset.v, versions[2].id);
+  assert.equal(find('.canvas-foot [data-act=download]').dataset.v, versions[0].id);
+  find('.canvas-foot [data-act=prompt]').click();
+  assert.equal(find('#shotPrompt').value, versions[0].prompt);
+  find('dialog [data-act=close]').click();
+  find('[data-act=grid]').click();
+  assert.equal(find('.compactgrid').children.length, 3);
+  find('.view-switch [data-v=B]').click();
+  assert.equal(find('.gallery').children.length, 1);
+  assert.equal(find('.gallery img').getAttribute('src'), '/api/assets/' + shot.current);
+  find('.view-switch [data-v=A]').click();
+  find('[data-act=map]').click();
+  assert.equal(find('.node.chosen').dataset.v, versions[0].id);
+  assert.equal(posts.length, 0);
+  find('#words').value = '改成餐厅';
+  find('#words').dispatchEvent(new w.Event('input', { bubbles: true }));
+  find('[data-act=send]').click();
+  await until(() => find('[data-act=proposal]'));
+  assert.equal(posts[0].source, versions[0].id);
+  assert.equal(posts[0].index, 0);
+  assert.match(find('.quality').textContent, /V1/);
+  find(`.node[data-v="${versions[1].id}"]`).click();
+  find('[data-act=proposal]').click();
+  assert.equal(find('dialog .source-head img').getAttribute('src'), '/api/assets/' + versions[0].id);
+  assert.equal(posts.length, 1);
+  find('dialog [data-act=runEdit]').click();
+  await until(() => find('.activity'));
+  assert.equal(posts[1].source, versions[0].id);
+  assert.equal(posts[1].confirm, true);
+  shot.versions.push(versions[3]);
+  shot.pending = versions[3].id;
+  project.run.jobs[0].state = project.activity.state = 'done';
+  project.revision = 'branch';
+  await app.taskCenter.refresh();
+  await until(() => find('.node-status.pending'));
+  assert.equal(find('.world').querySelectorAll('.node').length, 4);
+  assert.equal(find('.node.chosen').dataset.v, shot.pending);
+  assert.match(find('.version-result').textContent, /V4 已生成.*基于 V1.*使用 V3/);
+  assert.equal(find('dialog[open]'), null);
+  assert.match(find('.quote').textContent, /V4/);
+  find('.node.chosen').click();
+  assert.match(find('.quote').textContent, /V4/);
+  find('.canvas-foot [data-act=compare]').click();
+  assert.match(find('.compare-stage').textContent, /V3.*V4/s);
+  assert.equal(posts.length, 2);
 });
