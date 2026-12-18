@@ -75,6 +75,18 @@ h3{font-size:14px;line-height:1.45}
 .reference img{width:100%;height:100%;object-fit:cover}
 .reference span{position:absolute;right:0;bottom:0;background:#18202bb0;color:white;border-radius:4px 0 0 0;padding:1px 4px;font-size:10px;font-weight:500}
 .editable .reference{width:49px;height:48px}
+.refs.editable{padding:6px 5px 2px 1px;gap:11px;flex-wrap:wrap}
+.ref-item{position:relative;flex:none;line-height:1}
+.ref-item>.reference{display:block}
+.ref-item .remove-ref{position:absolute;right:-7px;top:-7px;width:21px;height:21px;box-shadow:0 1px 4px #13223023;border:1px solid var(--line);border-radius:50%;background:white;color:var(--sub)}
+.ref-item .remove-ref:hover{background:var(--blush);color:var(--darkpink)}
+.ref-notice,.confirm-ref{font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.ref-notice:empty{display:none}
+.ref-notice:not(.bad){color:var(--sub)}
+.composer .ref-notice{margin:0 2px 6px}
+.confirm-ref{padding:8px 10px;border-radius:7px;background:var(--paper);margin-bottom:8px;text-align:right}
+.confirm-ref p{margin-bottom:4px;text-align:left}
+.confirm-ref .btn:last-child{color:var(--darkpink)}
 .addref{height:48px;width:48px;border:1px dashed #d1d6df}
 .assistant>p{margin:12px 0 15px;overflow-wrap:anywhere}
 .assistant.follow>p{margin-top:0}
@@ -370,6 +382,7 @@ dialog::backdrop{background:#17202e63;backdrop-filter:blur(3px)}
 .edge{position:absolute;bottom:9px;left:9px;padding:4px 9px;border-radius:6px;font-size:12px;color:white;background:#1c2335c0;z-index:3}
 .edge.after{left:auto;right:9px}
 .filedrop:after{content:"松开即可添加参考图";position:fixed;display:grid;place-items:center;inset:14px;background:#fff8fbee;color:var(--pink);font-weight:600;z-index:120;border:2px dashed var(--pink);border-radius:15px;pointer-events:none}
+dialog.filedrop:after{position:absolute;inset:8px;border-radius:10px}
 
 @media(min-width:1700px) and (min-height:920px){
   :host{--side:min(28vw,490px);--pad:28px;--subh:76px;}
@@ -689,7 +702,7 @@ dialog::backdrop{background:#17202e63;backdrop-filter:blur(3px)}
   .composer{padding:6px}
   .composer textarea{margin-bottom:1px;min-height:24px}
   .composer textarea[rows="3"]{min-height:42px;height:46px}
-  .refs.editable{display:none}
+  .composer:has(.editable){max-height:39dvh;overflow-y:auto}
   .mobile-tabs{height:35px}
   .mobile-tabs .current:after{bottom:2px}
   .film{display:none}
@@ -918,7 +931,8 @@ button[disabled]{pointer-events:none}
 
 .inspect.prep-chat .talk .paneltop{display:flex}
 @media(max-height:560px) and (min-width:761px){
-  .board-entry .dense .composer{padding:4px 8px;display:flex;align-items:center;gap:4px}
+  .board-entry .dense .composer{padding:4px 8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+  .board-entry .dense .composer :is(.refs,.ref-notice,.confirm-ref){flex-basis:100%}
   .board-entry .dense textarea{flex:1;min-width:55px;height:28px}
   .board-entry .dense .model{display:none}
   .board-entry .dense .input-actions{margin-left:auto}
@@ -1019,6 +1033,12 @@ button[disabled]{pointer-events:none}
 .generation-modal summary{cursor:pointer;color:var(--pink);width:fit-content}
 .generation-modal .source-prompt textarea{margin-top:8px}
 .generation-modal .field textarea{min-height:66px;padding:8px 10px}
+.edit-references{font-size:13px;color:var(--sub)}
+.edit-references .row{font-weight:500;margin-bottom:2px}
+.edit-references small{font-weight:400;font-size:12px;margin-left:4px;font-variant-numeric:tabular-nums}
+.edit-references .refs{margin-bottom:4px}
+.edit-references .reference{width:55px;height:55px}
+.edit-references .ref-notice{margin-top:4px}
 .output-price{display:flex;flex-direction:column;align-items:flex-start;margin-right:auto;min-width:0}
 .output-price small{font-size:12px;color:var(--sub)}
 .output-price strong{font-size:17px;line-height:1.35;font-variant-numeric:tabular-nums}

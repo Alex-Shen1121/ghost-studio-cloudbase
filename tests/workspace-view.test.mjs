@@ -1503,3 +1503,203 @@ test('Agent 精修继承自定义尺寸，切换固定尺寸模型后不提交�
   assert.equal(posts[0].count, 2);
   assert.equal(posts[0].action, 'edit');
 });
+
+async function referenceStudio(t, { refs = [], busy = false, onUpload, prepareImage } = {}) {
+  const { window: w } = new JSDOM('<main></main>', { url: 'https://workspace.test/#agent', pretendToBeVisual: true });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  w.ResizeObserver = class { observe() {} disconnect() {} };
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  w.HTMLElement.prototype.scrollIntoView = function () {};
+  const host = w.document.querySelector('main'), messages = [], requests = [];
+  const version = { ...works[0], quality: 'high', size: '1536x1024' };
+  const project = { id: 'paste-test-project', title: '测试项目', revision: 'first', refs, planVersion: 1,
+    shots: [{ name: '海报', ratio: '3:2', prompt: '竖版海报', versions: [version], current: version.id }],
+    messages: [{ role: 'user', text: '设计海报', refs: [...refs] }], fees: { chat: 0, image: 0, review: 0 },
+    settings: { imageModel: models[0].id, quality: 'high' } };
+  const config = { model: 'gpt-6.2-sol', effort: 'medium' };
+  if (busy) Object.assign(project, { activity: { state: 'running' }, run: { action: 'message', jobs: [], config } });
+  const studio = createAgentStudio({
+    esc: String, toast: text => messages.push(text), getConfig: () => ({ models }), taskCenter: { refresh() {} },
+    prepareImage: prepareImage || (async file => 'data:image/png;base64,' + w.btoa(file.name)),
+    request: async (path, init) => {
+      if (path === 'agent') return { projects: [{ id: project.id }], config };
+      assert.equal(path, 'agent/' + project.id);
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        requests.push(body);
+        assert.equal(body.revision, project.revision);
+        if (body.action === 'attach') {
+          await onUpload?.(body);
+          project.refs.push({ id: 'ref-' + requests.length, role: '主体' });
+        }
+        if (body.action === 'detach') project.refs = project.refs.filter(ref => ref.id !== body.ref);
+        project.revision = 'revision-' + requests.length;
+      }
+      return structuredClone(project);
+    },
+  });
+  studio.mount(host);
+  t.after(() => { studio.unmount(); w.close(); });
+  const find = selector => host.shadowRoot.querySelector(selector);
+  await until(() => find('#words'));
+  const file = (name = 'shot.png', type = 'image/png') => new w.File(['png'], name, { type });
+  const transfer = (selector, files, items = [], kind = 'paste', html = '') => {
+    const e = new w.Event(kind, { bubbles: true, cancelable: true, composed: true });
+    Object.defineProperty(e, kind === 'paste' ? 'clipboardData' : 'dataTransfer',
+      { value: { files, items, types: files.length ? ['Files'] : [], getData: type => type === 'text/html' ? html : '' } });
+    find(selector).dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  const openEdit = () => {
+    find('.canvas-foot [data-act=more]').click();
+    find('dialog [data-act=edit]').click();
+    find('#instruction').value = '只调整背景';
+  };
+  return { w, find, transfer, file, openEdit, requests, messages };
+}
+
+test('Agent 粘贴兼容两种图片来源，同一文件不重复上传，文字照常粘贴，缩略图可逐张移除', async t => {
+  const { w, find, transfer, file, requests } = await referenceStudio(t);
+  const draft = find('#words');
+  draft.value = '保留输入的描述';
+  draft.dispatchEvent(new w.Event('input', { bubbles: true }));
+  const item = { kind: 'file', type: 'image/png', getAsFile: () => file() };
+  assert.equal(transfer('#words', [], [{ kind: 'string', type: 'text/plain' }]), false);
+  assert.equal(transfer('#words', [], [item]), true);
+  await until(() => find('.composer .reference img'));
+  assert.equal(find('#words').value, draft.value);
+  assert.equal(transfer('#words', [file('second.png')], [item]), true);
+  await until(() => find('.composer .refs').querySelectorAll('img').length === 2);
+  assert.deepEqual(requests.map(r => r.action), ['attach', 'attach']);
+  assert.equal(find('#words').value, draft.value);
+  find('.composer .remove-ref').click();
+  await until(() => find('.composer .refs').querySelectorAll('img').length === 1);
+  assert.equal(requests[2].action, 'detach');
+  assert.equal(requests[2].ref, 'ref-1');
+  assert.match(find('.composer .reference img').src, /ref-2$/);
+});
+
+test('Agent 精修图片粘贴和拖入先预览，删除或取消不写入项目，提交依次上传再精修', async t => {
+  const { w, find, transfer, file, openEdit, requests } = await referenceStudio(t);
+  openEdit();
+  const resolution = find('[data-output=resolution]');
+  resolution.value = 'high';
+  resolution.dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.equal(transfer('#instruction', [file()]), true);
+  await until(() => find('#editRefs img'));
+  assert.equal(transfer('dialog .modal-core', [file('two.jpg', 'image/jpeg')], [], 'drop'), true);
+  await until(() => find('#editRefs').querySelectorAll('img').length === 2);
+  assert.equal(find('#instruction').value, '只调整背景');
+  assert.equal(find('[data-output=resolution]').value, 'high');
+  find('#editRefs .remove-ref').click();
+  assert.equal(find('#editRefs').querySelectorAll('img').length, 1);
+  find('dialog [data-act=close]').click();
+  openEdit();
+  assert.equal(find('#editRefs').querySelectorAll('img').length, 0);
+  assert.equal(requests.length, 0);
+  transfer('#instruction', [file('new.png')]);
+  await until(() => find('#editRefs img'));
+  find('[data-act=runEdit]').click();
+  await until(() => requests.length === 2);
+  assert.deepEqual(requests.map(r => r.action), ['attach', 'edit']);
+  assert.equal(requests[0].image, 'data:image/png;base64,' + w.btoa('new.png'));
+  assert.equal(requests[1].instruction, '只调整背景');
+  assert.equal(requests[1].source, works[0].id);
+  assert.equal(requests[1].revision, 'revision-1');
+});
+
+test('Agent 精修多图上传失败时保留参数、图片和文字，重试跳过已上传项', async t => {
+  let count = 0;
+  const { find, transfer, file, openEdit, requests } = await referenceStudio(t, { onUpload: () => {
+    if (++count === 2) throw Object.assign(new Error('图片保存失败'), { status: 503 });
+  } });
+  openEdit();
+  transfer('#instruction', [file(), file('second.png')]);
+  await until(() => find('#editRefs')?.querySelectorAll('img').length === 2);
+  find('[data-act=runEdit]').click();
+  await until(() => find('dialog[open]')?.textContent.includes('图片保存失败'));
+  assert.equal(find('#instruction').value, '只调整背景');
+  assert.equal(find('#editRefs').querySelectorAll('img').length, 2);
+  assert.deepEqual(requests.map(r => r.action), ['attach', 'attach']);
+  assert.equal(find('[data-act=runEdit]').disabled, false);
+  find('[data-act=runEdit]').click();
+  await until(() => requests.length === 4);
+  assert.deepEqual(requests.map(r => r.action), ['attach', 'attach', 'attach', 'edit']);
+  assert.equal(requests[1].image, requests[2].image);
+  assert.equal(requests[1].requestId, requests[2].requestId);
+  assert.notEqual(requests[0].image, requests[2].image);
+});
+
+test('Agent 参考图在任务执行中、读取失败时显示原因，输入草稿仍然可用', async t => {
+  const running = await referenceStudio(t, { busy: true });
+  running.transfer('#words', [running.file()]);
+  assert.match(running.find('.composer .ref-notice').textContent, /任务结束/);
+  assert.equal(running.requests.length, 0);
+  const { find, transfer, file, requests } = await referenceStudio(t, { prepareImage: async () => { throw new Error('图片已损坏'); } });
+  transfer('#words', [file()]);
+  await tick();
+  assert.match(find('.composer .ref-notice').textContent, /图片已损坏/);
+  assert.equal(find('[data-act=send]').disabled, false);
+  assert.equal(requests.length, 0);
+});
+
+test('Agent 图片只接收真实文件，提示无效粘贴、格式和大小，保留混合富文本粘贴，其他弹窗不添加图片', async t => {
+  const { find, transfer, file, requests } = await referenceStudio(t);
+  const broken = { type: 'image/png', getAsFile: () => null };
+  assert.equal(transfer('#words', [], [broken]), true);
+  assert.match(find('.ref-notice').textContent, /未读到图片/);
+  assert.equal(transfer('#words', [], [], 'paste', '<p>一段文字<img src="https://example.test/photo"></p>'), false);
+  transfer('#words', [file('clip.gif', 'image/gif')]);
+  assert.match(find('.ref-notice').textContent, /PNG、JPEG 或 WebP/);
+  transfer('#words', [{ type: 'image/png', name: 'large.png', size: 8 * 1024 * 1024 + 1 }]);
+  assert.match(find('.ref-notice').textContent, /8 MB/);
+  find('.canvas-foot [data-act=reroll]').click();
+  assert.equal(transfer('#originalPrompt', [file()]), false);
+  assert.equal(requests.length, 0);
+});
+
+test('Agent 精修图片选择文件和拖入共用四张限制，移除已有引用需确认且不关闭精修', async t => {
+  const refs = [{ id: 'prior', role: '色彩' }];
+  const { w, find, transfer, file, requests, openEdit } = await referenceStudio(t, { refs });
+  openEdit();
+  const input = find('#editFiles');
+  Object.defineProperty(input, 'files', { value: [file(), file('two.png'), file('three.webp', 'image/webp')] });
+  input.dispatchEvent(new w.Event('change', { bubbles: true }));
+  await until(() => find('#editRefs').querySelectorAll('img').length === 4);
+  assert.equal(find('[data-act=editUpload]').disabled, true);
+  transfer('#instruction', [file()], [], 'drop');
+  assert.match(find('#editRefNotice').textContent, /最多添加 4 张/);
+  find('#editRefs .remove-ref').click();
+  assert.match(find('#editRefs .confirm-ref').textContent, /历史消息/);
+  find('#editRefs [data-act=cancelRemove]').click();
+  assert.equal(requests.length, 0);
+  find('#editRefs .remove-ref').click();
+  find('#editRefs [data-act=detach]').click();
+  await until(() => find('#editRefs')?.querySelectorAll('img').length === 3);
+  assert.deepEqual(requests.map(r => r.action), ['detach']);
+  assert.equal(find('dialog').open, true);
+  assert.equal(find('#instruction').value, '只调整背景');
+  assert.equal(find('[data-act=editUpload]').disabled, false);
+  assert.equal(find('#editRefNotice').textContent, '');
+});
+
+test('Agent 精修图片读取中不能提交，关闭弹窗不带入下次编辑，缺少修改要求不会先上传', async t => {
+  let finish;
+  const reading = new Promise(resolve => { finish = resolve; });
+  const { find, transfer, file, requests, openEdit } = await referenceStudio(t, { prepareImage: () => reading });
+  openEdit();
+  transfer('#instruction', [file()]);
+  assert.equal(find('[data-act=runEdit]').disabled, true);
+  find('dialog [data-act=close]').click();
+  finish('data:image/png;base64,AA==');
+  await tick();
+  openEdit();
+  assert.equal(find('#editRefs').querySelectorAll('img').length, 0);
+  find('#instruction').value = '  ';
+  transfer('#instruction', [file()]);
+  await until(() => find('#editRefs img'));
+  find('[data-act=runEdit]').click();
+  assert.match(find('#editRefNotice').textContent, /请填写修改要求/);
+  assert.equal(requests.length, 0);
+});

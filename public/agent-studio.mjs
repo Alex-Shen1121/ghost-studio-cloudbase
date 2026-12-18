@@ -64,14 +64,15 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   let root, app, dialog, mobile, epoch = 0, config, project, projects = [];
   let layout = 'A', selected = 0, inspector = 'review', filter = 'all', mosaic = false, full = false, drawer = false;
   let mobilePane = 'talk', pin = false, saving = false, syncing = false, loaded = false, issue = '';
-  let showRefs = false, pickedId;
+  let showRefs = false, pickedId, preparingRefs = false, stagedRefs = [];
   let draft = { text: '', index: null }, dialogRevision, compareId, compareMode = 'split';
   const $ = selector => root.querySelector(selector);
   const btn = (action, text, icon = '', cls = '', extra = '') =>
     `<button type="button" data-act="${action}" class="btn ${cls}" ${extra}>${icon ? ic(icon, 16) : ''}${text}</button>`;
   const ib = (action, label, icon, cls = '', size = 17, extra = '') =>
     `<button type="button" class="ib ${cls}" data-act="${action}" aria-label="${esc(label)}" title="${esc(label)}" ${extra}>${ic(icon, size)}</button>`;
-  const busy = () => saving || agentBusy(project);
+  const busy = () => saving || preparingRefs || agentBusy(project);
+  const editPanel = () => dialog?.open && dialog.dataset.kind === 'edit' ? $('#editRefs') : null;
   const model = () => getConfig().models.find(row => row.id === project.settings.imageModel);
   const quality = code => getConfig().qualityNames?.[code] || code;
   const total = () => project.fees.chat + project.fees.image + project.fees.review + (project.fees.recommend || 0) + (project.fees.summary || 0);
@@ -223,11 +224,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       toast('项目已更新，请核对后重新操作。');
       return false;
     }
-    const post = (path, body) => request(path, { method: 'POST', body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }) });
+    const post = (path, body, requestId = crypto.randomUUID()) => request(path, { method: 'POST', body: JSON.stringify({ ...body, requestId }) });
+    const panel = editPanel();
+    const controls = dialog.querySelectorAll('button:enabled:not([data-act="close"])');
     saving = true;
     issue = '';
     app.setAttribute('aria-busy', 'true');
-    dialog.querySelectorAll('button:not([data-act="close"])').forEach(button => button.disabled = true);
+    controls.forEach(button => button.disabled = true);
+    if (panel) dialog.querySelector('.modal-core').inert = true;
     try {
       if (!project.id) {
         const result = await post('agent', project.settings);
@@ -237,10 +241,26 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         drafts.set(project.id, draft);
         remember();
       }
+      // 精修确认前只在本地预览。按顺序上传，重试时沿用未完成图片的请求标识。
+      if (action === 'edit' && stagedRefs.length) {
+        const total = stagedRefs.length;
+        while (stagedRefs.length) {
+          const { image, requestId } = stagedRefs[0];
+          referenceNotice(`正在上传参考图 ${total - stagedRefs.length + 1} / ${total}…`);
+          const saved = await post('agent/' + project.id, { action: 'attach', image, revision: project.revision }, requestId);
+          if (token !== epoch) return false;
+          project = saved;
+          if (editPanel() !== panel) return false;
+          dialogRevision = project.revision;
+          stagedRefs.shift();
+        }
+        referenceNotice('');
+      }
       const result = await post('agent/' + project.id, { action, revision: project.revision, ...args });
       if (token !== epoch) { taskCenter.refresh(); return false; }
       const newActivity = result.activity && result.activity.id !== project.activity?.id;
       project = result;
+      if (action === 'detach' && args.ref === draft.reference) draft.reference = null;
       if (action === 'message') {
         if (draft.text.trim() === args.text.trim()) {
           draft.text = '';
@@ -261,18 +281,18 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         canvas.fit();
       }
       if (['generate', 'edit', 'reroll'].includes(action)) { mobilePane = 'canvas'; drawer = false; }
-      if (dialog.open) dialog.close();
+      if (panel && action === 'detach') {
+        dialogRevision = project.revision;
+        referenceNotice('');
+      } else if (dialog.open) dialog.close();
       if (newActivity || action === 'stop') {
         taskCenter.add({ ...project.activity, workIds: [], count: 0, revision: project.revision });
       }
       return true;
     } catch (error) {
       if (token !== epoch) return false;
-      issue = error.message;
-      if (dialog.open) {
-        dialog.querySelector('.form-error').textContent = issue;
-        dialog.querySelectorAll('button').forEach(button => button.disabled = false);
-      }
+      const uploading = action === 'attach' || (action === 'edit' && stagedRefs.length > 0);
+      issue = (uploading ? '参考图上传失败。' : '') + error.message;
       if (project.id && (error.status === 409 || !error.status)) {
         const latest = await request('agent/' + project.id).catch(() => null);
         if (token !== epoch) return false;
@@ -280,10 +300,19 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         if (dialog.open && project.revision !== dialogRevision) dialog.close();
         if (!error.status) issue += ' 已尝试同步进度，未自动重发。';
       }
+      if (dialog.open) {
+        if (panel && uploading) referenceNotice(issue, true);
+        else dialog.querySelector('.form-error').textContent = issue;
+      }
       return false;
     } finally {
       if (token === epoch) {
         saving = false;
+        controls.forEach(button => button.disabled = false);
+        if (panel && panel === editPanel()) {
+          dialog.querySelector('.modal-core').inert = false;
+          renderEditRefs();
+        }
         app.removeAttribute('aria-busy');
         paint();
         if (agentBusy(project) || action === 'stop') taskCenter.refresh();
@@ -328,8 +357,40 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (!pin || !region) return '';
     return `<span class="targetBox" style="left:${region.x}%;top:${region.y}%;width:${region.width}%;height:${region.height}%"><span>1</span></span>`;
   }
-  function refs(list, editable = false) {
-    return `<div class="refs ${editable ? 'editable' : ''}">${list.map((ref, i) => `<button class="reference" data-act="reference" data-v="${ref.id}" title="图 ${i + 1} · ${esc(ref.role)}参考"><img alt="${esc(ref.role)}参考" src="${refUrl(ref.id)}"><span>${editable ? esc(ref.role) : '图 ' + (i + 1)}</span></button>`).join('')}${editable && list.length < MAX_AGENT_REFS ? ib('upload', '添加参考图', 'plus', 'addref', 18, disabled()) : ''}</div>`;
+  function refs(list, mode = 'history') {
+    const editing = mode === 'edit', editable = mode !== 'history';
+    const tiles = list.map((ref, i) => {
+      const pending = !ref.id;
+      const label = pending ? '待添加' : editable ? esc(ref.role) : '图 ' + (i + 1);
+      const preview = `<img alt="参考图 ${i + 1}" ${pending ? '' : `src="${refUrl(ref.id)}"`}><span>${label}</span>`;
+      const thumb = editing ? `<span class="reference">${preview}</span>` :
+        `<button class="reference" data-act="reference" data-v="${ref.id}" title="图 ${i + 1} · ${esc(ref.role)}参考">${preview}</button>`;
+      if (!editable) return thumb;
+      const remove = ib(pending ? 'unstage' : 'removeRef', '移除参考图 ' + (i + 1), 'close', 'remove-ref', 12,
+        `data-v="${ref.id ?? i - project.refs.length}" ${disabled()}`);
+      return `<div class="ref-item">${thumb}${remove}</div>`;
+    });
+    if (mode === 'chat' && list.length < MAX_AGENT_REFS) tiles.push(ib('upload', '添加参考图', 'plus', 'addref', 18, disabled()));
+    return `<div class="refs ${editable ? 'editable' : ''}">${tiles.join('')}</div>`;
+  }
+
+  function renderEditRefs() {
+    const panel = editPanel(), list = [...project.refs, ...stagedRefs];
+    panel.innerHTML = `<div class="row between"><span>项目参考图 <small>${list.length} / ${MAX_AGENT_REFS}</small></span>
+      ${btn('editUpload', '添加图片', 'plus', 'link', list.length >= MAX_AGENT_REFS ? 'disabled' : disabled())}</div>
+      ${list.length ? refs(list, 'edit') : ''}
+      <p class="tiny">可粘贴或拖入图片，确认生成时将新图加入项目。</p>`;
+    panel.querySelectorAll('img:not([src])').forEach((img, i) => img.src = stagedRefs[i].image);
+  }
+
+  function referenceNotice(text, error = false) {
+    const notice = editPanel() ? $('#editRefNotice') : $('.composer .ref-notice');
+    if (notice) {
+      notice.textContent = text;
+      notice.classList.toggle('bad', error);
+      if (error) notice.scrollIntoView({ block: 'nearest' });
+    }
+    if (error && !notice?.getClientRects().length) toast(text);
   }
   function composer(dense = false) {
     const shot = project.shots[draft.index];
@@ -338,8 +399,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     return `<div class="compose ${dense ? 'dense' : ''}"><div class="composer">
       ${shot ? `<div class="quote"><span>${source ? picture(shot, source) : ''}<span class="ellipsis">@${esc(shot.name)}</span>${source ? 'V' + versionNumber(shot, source.id) : ''}</span>${ib('unquote', '移除引用', 'close', '', 13)}</div>` : ''}
       ${ref ? `<div class="quote"><span><img src="${refUrl(ref.id)}" width="22" height="22" alt="">@参考图 ${project.refs.indexOf(ref) + 1} · ${esc(ref.role)}</span>${ib('unquote', '移除引用', 'close', '', 13)}</div>` : ''}
-      ${project.refs.length && (!project.messages.length || showRefs) ? refs(project.refs, true) : ''}
-      <textarea id="words" maxlength="8000" rows="${dense ? 1 : project.shots.length ? 2 : 3}" aria-label="创作需求" placeholder="${shot ? '想怎么修改这张图？' : project.shots.length ? '继续描述，输入 @ 引用图片…' : '描述你的创意，或添加参考图…'}">${esc(draft.text)}</textarea>
+      ${project.refs.length && (!project.messages.length || showRefs) ? refs(project.refs, 'chat') : ''}
+      <div class="ref-notice" role="status"></div>
+      <textarea id="words" maxlength="8000" rows="${dense ? 1 : project.shots.length ? 2 : 3}" aria-label="创作需求" placeholder="${shot ? '描述修改要求，也可粘贴或拖入参考图…' : project.shots.length ? '继续描述，粘贴参考图或输入 @ 引用图片…' : '描述你的创意，或粘贴、拖入参考图…'}">${esc(draft.text)}</textarea>
       <div class="input-actions">${project.messages.length && project.refs.length ? ib('toggleRefs', '管理参考图', showRefs ? 'minus' : 'plus', '', 19, disabled()) : ib('upload', '上传参考图', 'plus', '', 19, disabled())}${ib('mention', '引用图片', 'at')}
         <button class="model" data-act="settings" aria-label="生成设置" title="生图模型 · ${esc(project.settings.imageModel)}">${ic('image', 14)}<span>生图</span>${esc(modelName(project.settings.imageModel).replace('GPT Image', 'Image'))}${ic('down', 13)}</button>
         <span class="grow"></span><button data-act="send" class="send" title="发送（Enter）" aria-label="发送" ${disabled()}>${ic('send', 18)}</button>
@@ -655,13 +717,13 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       $('#outputCost').textContent = money(total);
       const submit = dialog.querySelector('.modal-foot .primary');
       submit.textContent = (mainFirst ? '先生成主图 ' : kind === 'reroll' ? '确认抽 ' : '确认生成 ') + count + ' 张';
-      submit.disabled = busy() || rows.some(row => row.error);
       const outputs = project.shots.map(() => null), counts = project.shots.map(() => 1);
       for (const row of rows) {
         outputs[row.index] = row.output;
         counts[row.index] = row.count;
       }
-      confirmation = { outputs, ...(kind === 'confirm' ? { counts } : { count }) };
+      confirmation = rows.some(row => row.error) ? null : { outputs, ...(kind === 'confirm' ? { counts } : { count }) };
+      submit.disabled = busy() || !confirmation;
     });
   }
   const recommendOption = '<div id="recommendOption" hidden><label class="checkline"><input type="checkbox" id="autoRecommend" checked>生成后由 AI 自动推荐</label><p class="tiny" id="recommendHint"></p></div>';
@@ -728,14 +790,18 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const version = source ? findVersion(shot, source) : picked(shot);
     if (!version) return toast('找不到所选版本，请刷新项目。');
     selected = i;
+    stagedRefs = [];
     show('edit', '创建新版本', `<div class="form"><div class="source-head">${picture(shot, version)}<div><h3>${esc(shot.name)} ${versionTag(shot, version.id)}</h3>
         <p>原图 ${sizeLabel(shot, version)} · ${esc(quality(version.quality))}画质 · ${esc(modelName(version.model))}</p></div></div>
       <label class="field">修改要求<textarea rows="3" maxlength="4000" id="instruction" data-focus placeholder="只改动哪些部分？哪些细节需要保留？">${esc(instruction)}</textarea></label>
+      <div class="edit-references"><div id="editRefs"></div><div id="editRefNotice" class="ref-notice" role="status"></div>
+        <input hidden type="file" id="editFiles" accept="image/png,image/jpeg,image/webp" multiple></div>
       <div id="imageParameters"></div>
       <p class="tiny" id="countHint"></p>${recommendOption}${summaryOption()}
       ${shot.error ? '<p class="bad">上次请求可能已经计费，请核对作品和用量后再确认。</p>' : ''}
       <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成，采用前仍使用 V${versionNumber(shot, shot.current)}。所有旧版都会保留，输入费用另计。</p></div>`,
     outputFooter + close() + btn('runEdit', '确认生成', '', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`), 'generation-modal');
+    renderEditRefs();
     setupParameters([shot], version);
   }
 
@@ -853,18 +919,64 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       project.refs.length < MAX_AGENT_REFS ? btn('upload', '添加参考图', 'plus', '', disabled()) : '');
   }
   async function upload(files) {
-    const token = epoch;
-    if (busy() || !files.length) return;
-    if (files.length + project.refs.length > MAX_AGENT_REFS) return toast(`最多添加 ${MAX_AGENT_REFS} 张参考图。`);
-    const error = referenceFilesError(files, project.refs.length);
-    if (error) return toast(error);
-    for (const file of files) {
-      const id = project.id;
-      const image = await prepareImage(file);
-      if (token !== epoch || project.id !== id || !await command('attach', { image })) return;
+    if (!loaded || !files.length) return;
+    if (busy()) return referenceNotice(agentBusy(project) ? '正在执行创作任务，请等任务结束后再添加参考图。' : '正在处理图片，请稍后再添加。', true);
+    const token = epoch, panel = editPanel();
+    const count = project.refs.length + (panel ? stagedRefs.length : 0);
+    if (files.length + count > MAX_AGENT_REFS) return referenceNotice(`最多添加 ${MAX_AGENT_REFS} 张参考图，当前已有 ${count} 张。`, true);
+    const error = referenceFilesError(files, count);
+    if (error) return referenceNotice(error, true);
+    preparingRefs = true;
+    const submit = panel ? $('[data-act="runEdit"]') : $('[data-act="send"]');
+    if (submit) submit.disabled = true;
+    let failure = '';
+    try {
+      for (const [i, file] of files.entries()) {
+        const id = project.id;
+        referenceNotice(`${panel ? '正在读取' : '正在上传'}参考图 ${i + 1} / ${files.length}…`);
+        const image = await prepareImage(file);
+        if (token !== epoch || project.id !== id || panel !== editPanel()) return;
+        if (panel) {
+          stagedRefs.push({ image, requestId: crypto.randomUUID() });
+        } else {
+          showRefs = true;
+          if (!await command('attach', { image })) return;
+        }
+      }
+    } catch (error) {
+      failure = '参考图读取失败。' + error.message;
+    } finally {
+      if (token === epoch) {
+        preparingRefs = false;
+        if (panel && panel === editPanel()) {
+          renderEditRefs();
+          submit.disabled = busy() || !confirmation;
+          $('#instruction').focus({ preventScroll: true });
+        } else if (!panel && !dialog.open) {
+          jumpToChat();
+        }
+        if (panel === editPanel()) referenceNotice(failure, !!failure);
+      }
     }
-    showRefs = true;
-    jumpToChat();
+  }
+  function receiveImages(event) {
+    if (!loaded || (dialog.open && !editPanel())) return;
+    const data = event.clipboardData || event.dataTransfer;
+    if (!data) return;
+    // 同一张截图可能同时出现在 files 和 items 中。只有文件列表为空时才从 items 取图。
+    const files = Array.from(data.files || []);
+    if (!files.length) {
+      const images = Array.from(data.items || []).filter(item => item.type.startsWith('image/'));
+      files.push(...images.map(item => item.getAsFile()).filter(Boolean));
+      if (!files.length) {
+        if (data.getData?.('text/plain')?.trim()) return;
+        if (images.length) event.preventDefault();
+        else if (!/<img\b/i.test(data.getData?.('text/html') || '')) return;
+        return referenceNotice('未读到图片文件，请复制图片本身、粘贴截图或选择本地文件。', true);
+      }
+    }
+    event.preventDefault();
+    upload(files).catch(errorNotice);
   }
   async function download(all, versionId, index) {
     const shots = all ? completed() : [project.shots[index]];
@@ -888,7 +1000,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (act === 'standard') return normalMode();
     if (act === 'reload') return init();
     if (act === 'close') return dialog.close();
-    if (saving || !loaded) return;
+    if (saving || preparingRefs || !loaded) return;
     switch (act) {
       case 'home': full = drawer = false; break;
       case 'tasks': openTasks(); return;
@@ -955,6 +1067,24 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
           <p class="tiny">按模型返回的用量和已知单价估算，最终以供应商账单为准。${project.fees.unpriced ? '另有 ' + project.fees.unpriced + ' 笔缺少用量或单价，未计入合计。' : ''}</p></div>`);
       case 'toggleRefs': showRefs = !showRefs; break;
       case 'upload': dialog.close(); $('#files').click(); return;
+      case 'editUpload': return $('#editFiles').click();
+      case 'unstage':
+        stagedRefs.splice(Number(v), 1);
+        referenceNotice('');
+        return renderEditRefs();
+      case 'removeRef': {
+        const inHistory = project.messages.some(message => message.refs?.some(ref => ref.id === v)) ||
+          project.shots.some(item => [...item.versions, ...(item.candidates?.items || [])].some(version => version.inputs?.refs.includes(v)));
+        if (!inHistory && !editPanel()) return command('detach', { ref: v });
+        const strip = button.closest('.refs');
+        strip.parentElement.querySelector('.confirm-ref')?.remove();
+        const number = project.refs.findIndex(ref => ref.id === v) + 1;
+        strip.insertAdjacentHTML('afterend', `<div class="confirm-ref" role="alert"><p>从项目移除参考图 ${number}？${inHistory ? '历史消息和版本将不再引用它，已有成图会保留。' : '移除后立即生效。'}</p>
+          ${btn('cancelRemove', '取消', '', 'quiet small')}${btn('detach', '确认移除', '', 'small', `data-v="${v}"`)}</div>`);
+        strip.nextElementSibling.querySelector('[data-act=cancelRemove]').focus();
+        return;
+      }
+      case 'cancelRemove': return button.closest('.confirm-ref').remove();
       case 'reference': {
         const ref = project.refs.find(item => item.id === v);
         if (!ref) return;
@@ -1067,8 +1197,15 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'edit': return edit(i, '', v);
       case 'reroll': return reroll(i, v);
       case 'runReroll': return command('reroll', { index: i, source: v, ...confirmation, autoRecommend: $('#autoRecommend').checked, confirm: true });
-      case 'runEdit': return command('edit', { index: i, source: v, instruction: $('#instruction').value,
-        ...confirmation, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
+      case 'runEdit': {
+        const instruction = $('#instruction');
+        if (!instruction.value.trim()) {
+          instruction.focus();
+          return referenceNotice('请填写修改要求。', true);
+        }
+        return command('edit', { index: i, source: v, instruction: instruction.value,
+          ...confirmation, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
+      }
       case 'compare': compareMode = 'split'; return compare(i, v);
       case 'sideBySide':
       case 'slider': compareMode = act === 'slider' ? 'slider' : 'split'; return compare(i, compareId);
@@ -1092,6 +1229,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <input hidden type="file" id="files" accept="image/png,image/jpeg,image/webp" multiple><dialog aria-labelledby="dialogTitle"></dialog>`;
     app = $('#app');
     dialog = $('dialog');
+    dialog.addEventListener('close', () => {
+      if (dialog && !dialog.open) {
+        stagedRefs = [];
+        $('#editRefs')?.replaceChildren();
+      }
+    });
     mobile = host.ownerDocument.defaultView.matchMedia('(max-width:760px)');
     mobile.addEventListener('change', resize);
     root.addEventListener('click', event => {
@@ -1134,23 +1277,27 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         $('#qualityField').innerHTML = field('quality', '生成画质', choices, choices.includes(previous) ? previous : 'high', quality);
       }
       if (target.id === 'auto') command('settings', { ...project.settings, autoReview: target.checked }).catch(errorNotice);
-      if (target.id === 'files') {
+      if (target.id === 'files' || target.id === 'editFiles') {
         const files = Array.from(target.files);
         target.value = '';
         upload(files).catch(errorNotice);
       }
     });
-    root.addEventListener('dragover', event => { event.preventDefault(); app.classList.add('filedrop'); });
-    root.addEventListener('dragleave', () => app.classList.remove('filedrop'));
-    root.addEventListener('drop', event => {
+    root.addEventListener('dragover', event => {
+      if (!event.dataTransfer.types.includes('Files')) return;
       event.preventDefault();
-      app.classList.remove('filedrop');
-      if (!dialog.open) upload([...event.dataTransfer.files]).catch(errorNotice);
+      if (!dialog.open || editPanel()) (dialog.open ? dialog : app).classList.add('filedrop');
     });
-    root.addEventListener('paste', event => {
-      const files = Array.from(event.clipboardData?.files || []);
-      if (files.length && !dialog.open) { event.preventDefault(); upload(files).catch(errorNotice); }
+    root.addEventListener('dragleave', event => {
+      if (root.contains(event.relatedTarget)) return;
+      (dialog.open ? dialog : app).classList.remove('filedrop');
     });
+    root.addEventListener('drop', event => {
+      (dialog.open ? dialog : app).classList.remove('filedrop');
+      if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+      receiveImages(event);
+    });
+    root.addEventListener('paste', receiveImages);
     root.addEventListener('error', ({ target }) => {
       if (target.tagName === 'IMG') {
         target.alt = '原图已删除或暂时无法读取';
@@ -1164,7 +1311,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     mobile?.removeEventListener('change', resize);
     canvas.detach();
     dialog?.close();
-    loaded = saving = syncing = false;
+    loaded = saving = syncing = preparingRefs = false;
+    stagedRefs = [];
     root = app = dialog = null;
   }
   function reset() {
