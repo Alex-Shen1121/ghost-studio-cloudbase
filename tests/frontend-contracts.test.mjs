@@ -36,7 +36,7 @@ test('Agent 队列适配器只向处理器传递约定的消息对象', async ()
   const source = await read('api/agent-worker.js');
   assert.match(source, /export default \{\s*fetch: handleCallback\(async message =>/s);
   assert.match(source, /await processAgentJob\(\{[\s\S]*\}, message, generateAgentImage\)/);
-  assert.match(source, /visibilityTimeoutSeconds: 300/);
+  assert.match(source, /visibilityTimeoutSeconds: WORKER_VISIBILITY_TIMEOUT_SECONDS/);
   assert.match(source, /retry: error => \(\{ afterSeconds: error\.code === 'task_limit' \? 15 : 30 \}\)/);
 });
 

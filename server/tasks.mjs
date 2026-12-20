@@ -1,6 +1,9 @@
 import { ApiError } from './errors.mjs';
 
 export const MAX_ACTIVE_TASKS = 3;
+// 队列锁必须覆盖函数最长运行时间，避免 300 秒边界触发第二个消费者；状态任务会在 330 秒后由刷新或重投收敛。
+export const WORKER_MAX_DURATION_SECONDS = 300;
+export const WORKER_VISIBILITY_TIMEOUT_SECONDS = 600;
 // Worker 最长运行 300 秒，任务状态多保留 30 秒供刷新或重投恢复；超时任务不自动重新计费。
 export const TASK_LIFETIME = 330_000;
 const managedAnalysis = task => task.kind === 'analysis' && task.analysisMode === 'background';

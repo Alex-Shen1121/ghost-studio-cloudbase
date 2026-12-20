@@ -1,8 +1,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { reserveTask, listTasks, TASK_LIFETIME } from '../server/tasks.mjs';
-import { WORKER_MAX_DURATION_SECONDS, WORKER_VISIBILITY_TIMEOUT_SECONDS } from '../api/agent-worker.js';
+import { reserveTask, listTasks, TASK_LIFETIME, WORKER_MAX_DURATION_SECONDS, WORKER_VISIBILITY_TIMEOUT_SECONDS } from '../server/tasks.mjs';
 import { createTaskCenter } from '../public/tasks.mjs';
 import { processSelected, downloadName, downloadArchive } from '../public/bulk-actions.mjs';
 import { unzipSync } from 'fflate';
@@ -15,6 +14,7 @@ async function taskBucket() { const env=await databaseEnvironment();const admin=
 test('Worker 可见性锁覆盖 Vercel 函数时限，避免 300 秒边界重复消费', async () => {
   const vercel = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url)));
   assert.equal(vercel.functions['api/agent-worker.js'].maxDuration, WORKER_MAX_DURATION_SECONDS);
+  assert.equal(WORKER_VISIBILITY_TIMEOUT_SECONDS, 600);
   assert.ok(WORKER_VISIBILITY_TIMEOUT_SECONDS > WORKER_MAX_DURATION_SECONDS);
   assert.ok(TASK_LIFETIME > WORKER_MAX_DURATION_SECONDS * 1000);
 });
