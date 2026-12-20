@@ -523,6 +523,24 @@ test('提示词工厂用 Luna max 识图，原图与结果隔离，重复提交�
   const listing=await(await handleApi(request('tasks',null,cookie),env)).json();assert.equal(listing.tasks[0].kind,'analysis');assert.equal(listing.tasks[0].count,0);assert.equal(listing.tasks[0].analysisId,body.requestId);assert.equal(JSON.stringify(listing).includes('base64'),false);assert.equal(JSON.stringify(result).includes(env.OPENAI_API_KEY),false);
 });
 
+test('反推提交响应丢失进入未知状态，幂等键留存且禁止重复 POST', async t => {
+  const env=await environment(),background=[];env.waitUntil=promise=>background.push(promise);const cookie=await unlock(env);
+  let calls=0,idempotencyKey;
+  mockOpenAI(t,(url,options)=>{
+    if(url.endsWith('/responses')){calls++;idempotencyKey=options.headers['Idempotency-Key'];throw new Error('模拟提交响应丢失');}
+    throw new Error('不应查询没有 responseId 的任务');
+  });
+  const body={requestId:crypto.randomUUID(),image:imageData,width:1536,height:1024};
+  assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,202);
+  await Promise.all(background);
+  const result=await(await handleApi(request('prompt-factory/'+body.requestId,null,cookie),env)).json();
+  assert.equal(result.state,'unknown');assert.match(result.notice,/禁止自动重试/);assert.equal(result.analysis,null);
+  assert.match(idempotencyKey,/^[a-f0-9]{64}$/);assert.equal(calls,1);assert.equal(JSON.stringify(result).includes(idempotencyKey),false);
+  assert.equal((await handleApi(request('prompt-factory',body,cookie),env)).status,200);
+  assert.equal((await handleApi(request('prompt-factory',{...body,requestId:crypto.randomUUID()},cookie),env)).status,409);
+  assert.equal(calls,1);
+});
+
 test('反推直传先验图，签发不占任务，按账户、请求及内容确认后只反推一次',async t=>{
   const {factoryFixture}=await import('../scripts/factory-fixture.mjs');
   const background=[],env=await environment({waitUntil:promise=>background.push(promise)});

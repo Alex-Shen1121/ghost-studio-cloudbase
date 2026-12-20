@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { handleApi, generateAgentImage } from '../server/api.mjs';
 import { processAgentJob } from '../server/agent.mjs';
+import { AGENT_IMAGE_BYTE_BUDGET, loadAgentImages } from '../server/agent-model.mjs';
 import { reserveTask } from '../server/tasks.mjs';
 import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
 import { createAgentAdmin } from '../public/optimizer-admin.mjs';
@@ -67,6 +68,21 @@ async function setup(t) {
   };
   return { queue, calls, mock, env, admin, member, api, request, create, command, work, read, send };
 }
+
+test('Agent 视觉图片串行读取并受总字节预算约束', async () => {
+  const bytes = Buffer.alloc(1024, 1), active = { value: 0 }, peak = { value: 0 };
+  const bucket = { get: async () => {
+    active.value++; peak.value = Math.max(peak.value, active.value);
+    await new Promise(resolve => setImmediate(resolve)); active.value--;
+    return { size: bytes.length, httpMetadata: { contentType: 'image/jpeg' }, body: new Response(bytes).body };
+  } };
+  const images = await loadAgentImages(bucket, 'owner', [['底图', 'one', false], ['参考图', 'two', true], ['参考图', 'three', true]], { maxBytes: 4096 });
+  assert.equal(peak.value, 1);
+  assert.equal(images.length, 3);
+  assert.ok(images.every(image => image.startsWith('data:image/jpeg;base64,')));
+  await assert.rejects(loadAgentImages(bucket, 'owner', [['参考图', 'large', true]], { maxBytes: 512 }), error => error.code === 'agent_images_too_large');
+  await assert.rejects(loadAgentImages(bucket, 'owner', Array.from({ length: 2 }, (_, index) => ['参考图', String(index), true]), { maxBytes: AGENT_IMAGE_BYTE_BUDGET, maxPayloadBytes: 100 }), error => error.code === 'references_too_large');
+});
 
 test('新 Agent 项目优先选择 Sunburst，目录中没有时继续使用可用模型',()=>{
   const sunburst='gpt-image-2.6-sunburst';
@@ -404,6 +420,25 @@ test('超时只回查已有图片，重复投递和刷新不会重建付费请�
   assert.equal((await read(p)).shots[0].versions.length, 1);
   assert.equal((await api('budget')).imageCount, 1);
   assert.equal(calls.length, 2);
+});
+
+test('Worker 重投遇到已过期运行任务只收敛失败状态，不重复调用上游', async t => {
+  const { create, send, command, read, queue, calls, env } = await setup(t);
+  let project = await send(await create());
+  project = await command(project, 'generate', { scope: 'main', confirm: true });
+  const message = queue.shift(), path = `projects/${message.owner}/${project.id}.json`, stored = await (await env.BUCKET.get(path)).json();
+  stored.run.jobs[0].state = 'running';
+  stored.run.jobs[0].expires = Date.now() - 1;
+  stored.activity.expires = stored.run.jobs[0].expires;
+  await env.BUCKET.put(path, JSON.stringify(stored));
+  const before = calls.length;
+  await processAgentJob(env, message, generateAgentImage);
+  project = await read(project);
+  assert.equal(calls.length, before);
+  assert.equal(project.run.jobs[0].state, 'failed');
+  assert.match(project.run.jobs[0].error, /超时/);
+  await processAgentJob(env, message, generateAgentImage);
+  assert.equal((await read(project)).run.jobs[0].state, 'failed');
 });
 
 test('画布自适应桌面、手机与横屏，混合画幅完整落入可视区域', () => {

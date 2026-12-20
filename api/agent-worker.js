@@ -5,6 +5,9 @@ import { processAgentJob } from '../server/agent.mjs';
 import { enqueue } from '../server/agent-queue.mjs';
 
 const bucket = createApplicationStorage();
+// 队列锁必须覆盖函数最长运行时间，避免 300 秒边界触发第二个消费者。状态任务会在 330 秒后由刷新或重投收敛。
+export const WORKER_MAX_DURATION_SECONDS = 300;
+export const WORKER_VISIBILITY_TIMEOUT_SECONDS = 600;
 
 export default {
   fetch: handleCallback(async message => {
@@ -15,7 +18,7 @@ export default {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY, enqueue,
     }, message, generateAgentImage);
   }, {
-    visibilityTimeoutSeconds: 300,
+    visibilityTimeoutSeconds: WORKER_VISIBILITY_TIMEOUT_SECONDS,
     retry: error => ({ afterSeconds: error.code === 'task_limit' ? 15 : 30 }),
   }),
 };

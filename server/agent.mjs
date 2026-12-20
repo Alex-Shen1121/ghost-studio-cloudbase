@@ -3,8 +3,9 @@ import { ApiError, safeErrorDetails } from './errors.mjs';
 import { decodeReference } from './prompt-factory.mjs';
 import { activeApiKey } from './provider.mjs';
 import { readTask, TASK_LIFETIME } from './tasks.mjs';
-import { agentConfig, askAgent, readAgentImage, validateShot } from './agent-model.mjs';
+import { agentConfig, askAgent, loadAgentImages, validateShot } from './agent-model.mjs';
 import { countError, MAX_IMAGE_COUNT, modelCapabilities } from '../public/image-options.mjs';
+import { MAX_REFERENCE_PAYLOAD } from '../public/media-options.mjs';
 import { imageOutput } from './image-output.mjs';
 import { agentBusy, currentVersion, findVersion, MAX_AGENT_REFS, missingSummaries, needsReview, outputDefaults, recommendationLimit, REFERENCE_ROLES } from '../public/agent-options.mjs';
 
@@ -194,10 +195,11 @@ async function generateShot(env, owner, project, job, generateImage) {
   const source = original ? (original.inputs ? original.inputs.source : original.parentId) :
     job.instruction ? job.source ?? shot.current : job.index > 0 ? project.shots[0].current : null;
   const refs = original?.inputs?.refs ?? project.refs.map(ref => ref.id);
-  const images = await Promise.all([
-    ...(source ? [readAgentImage(env.BUCKET, owner, source)] : []),
-    ...refs.map(id => readAgentImage(env.BUCKET, owner, id, true)),
-  ]);
+  const photos = [
+    ...(source ? [['底图', source, false]] : []),
+    ...refs.map(id => ['参考图', id, true]),
+  ];
+  const images = await loadAgentImages(env.BUCKET, owner, photos, { maxPayloadBytes: MAX_REFERENCE_PAYLOAD });
   const prompt = original ? original.prompt : [
     job.instruction ? `在图 1 的基础上进行局部修改，只改指定部分，其余保持不变。\n${job.instruction}` : shot.prompt,
     source && !job.instruction ? '图 1 是已确认的主视觉，延续主体、材质、光线与风格，按上述要求重新构图。' : '',
@@ -224,7 +226,13 @@ export async function processAgentJob(env, message, generateImage) {
     }
     return true;
   });
-  if (!claimed) return;
+  if (!claimed) {
+    // 队列锁到期后的重投只负责收敛超时状态，不再次调用模型。正常执行中的消息不会进入这里。
+    const current = await load(env.BUCKET, owner, projectId);
+    const job = current.project.run?.jobs.find(item => item.id === jobId);
+    if (job && active(job) && Number.isFinite(job.expires) && job.expires <= now()) await recover(env, owner, current.project);
+    return;
+  }
   const { project } = claimed, job = project.run.jobs.find(item => item.id === jobId);
   if (job.state !== 'running') return dispatch(env, owner, project, claimed.ready);
   let result, failure;

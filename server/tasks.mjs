@@ -1,10 +1,11 @@
 import { ApiError } from './errors.mjs';
 
 export const MAX_ACTIVE_TASKS = 3;
-// 比生产函数的 300 秒上限多留一段状态同步时间；超时任务不自动重新计费。
+// Worker 最长运行 300 秒，任务状态多保留 30 秒供刷新或重投恢复；超时任务不自动重新计费。
 export const TASK_LIFETIME = 330_000;
 const managedAnalysis = task => task.kind === 'analysis' && task.analysisMode === 'background';
-const activeStates = new Set(['queued', 'running', 'saving']);
+// submitting 和 unknown 代表提交结果没有确认，必须继续阻止新反推，不能按失败自动重提。
+const activeStates = new Set(['queued', 'running', 'saving', 'submitting', 'unknown']);
 const interruptedMessage = task => task.kind === 'analysis' ? '反推任务执行超时或已中断，未能保存完整提示词，请重新提交。' : '任务执行超时或已中断。请先检查我的作品，确认结果后再重新提交。';
 
 export function isActiveTask(task) { return activeStates.has(task.state); }

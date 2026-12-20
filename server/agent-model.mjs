@@ -3,9 +3,14 @@ import { activeApiKey } from './provider.mjs';
 import { analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE } from '../public/factory-options.mjs';
 import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion, findVersion, imageRatio, recommendationLimit, versionNumber } from '../public/agent-options.mjs';
 import { modelCapabilities } from '../public/image-options.mjs';
+import { MAX_REFERENCE_PAYLOAD } from '../public/media-options.mjs';
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
 
 const SETTINGS = 'settings/agent.json';
+// Responses API 目前只接受 data URL 或公开 URL。项目图片是私有 OSS，不能把对象地址交给上游。
+// 预算按解码字节计算，串行读图后再组装请求，避免同时保留多份 Buffer。
+export const AGENT_IMAGE_BYTE_BUDGET = 16 * 1024 * 1024;
+export const AGENT_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
 const conflict = () => new ApiError(409, 'agent_config_conflict', 'Agent 配置已更新，请刷新后再保存。');
 const unavailable = () => new ApiError(503, 'agent_model_unavailable', '当前密钥无法使用配置的 Agent 模型，请联系管理员检查模型和思考强度。');
 async function openai(key, payload) {
@@ -119,11 +124,39 @@ function parseResult(result, review, ratios) {
   return response;
 }
 
-export async function readAgentImage(bucket, owner, id, reference = false) {
+function closeImageBody(file) {
+  return file?.body?.cancel?.().catch?.(() => {}) || Promise.resolve();
+}
+
+function imageBudgetError(payload) {
+  return payload ? new ApiError(413, 'references_too_large', '引用图片总大小过大，请压缩或减少图片后重试。') :
+    new ApiError(413, 'agent_images_too_large', 'Agent 引用图片总大小过大，请压缩或减少图片后重试。');
+}
+
+export async function readAgentImage(bucket, owner, id, reference = false, budget) {
   const file = await bucket.get(`${reference ? 'agent-images' : 'images'}/${owner}/${id}`);
   if (!file) throw new ApiError(404, 'missing_asset', '引用的图片已删除或不可用，请重新选择。');
+  const declared = Number(file.size);
+  const maxBytes = budget?.maxBytes ?? AGENT_IMAGE_MAX_BYTES;
+  const maxPayloadBytes = budget?.maxPayloadBytes;
+  if (Number.isFinite(declared) && (declared > maxBytes || (budget && budget.used + declared > budget.maxBytes))) {
+    await closeImageBody(file);
+    throw imageBudgetError(maxPayloadBytes);
+  }
   const bytes = Buffer.from(await new Response(file.body).arrayBuffer());
-  return `data:${file.httpMetadata.contentType};base64,${bytes.toString('base64')}`;
+  if (bytes.length > maxBytes || (budget && budget.used + bytes.length > budget.maxBytes)) throw imageBudgetError(maxPayloadBytes);
+  const image = `data:${file.httpMetadata.contentType};base64,${bytes.toString('base64')}`;
+  if (maxPayloadBytes && budget.payload + image.length > maxPayloadBytes) throw imageBudgetError(maxPayloadBytes);
+  if (budget) { budget.used += bytes.length; budget.payload += image.length; }
+  return image;
+}
+
+export async function loadAgentImages(bucket, owner, photos, options = {}) {
+  const budget = { maxBytes: options.maxBytes ?? AGENT_IMAGE_BYTE_BUDGET, maxPayloadBytes: options.maxPayloadBytes, used: 0, payload: 0 };
+  const images = [];
+  // 一次只读取一张，Buffer 在转换为 data URL 后即可释放。data URL 本身仍由请求体持有。
+  for (const [, id, reference] of photos) images.push(await readAgentImage(bucket, owner, id, reference, budget));
+  return images;
 }
 
 function agentInput(project, job) {
@@ -202,7 +235,7 @@ export async function askAgent(env, owner, project, job) {
   const { context, photos, instructions, name, schema, parse } = ['recommend', 'summary'].includes(job.kind)
     ? selectionInput(project, job) : agentInput(project, job);
   const content = [{ type: 'input_text', text: JSON.stringify(context) }];
-  const urls = await Promise.all(photos.map(([, id, reference]) => readAgentImage(env.BUCKET, owner, id, reference)));
+  const urls = await loadAgentImages(env.BUCKET, owner, photos);
   photos.forEach(([label], index) => content.push({ type: 'input_text', text: label }, { type: 'input_image', image_url: urls[index], detail: 'auto' }));
   const data = await openai(env.OPENAI_API_KEY, {
     model, reasoning: { effort }, store: false, safety_identifier: owner, truncation: 'disabled',
