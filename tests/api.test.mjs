@@ -79,6 +79,8 @@ test('生成结果持久保存、可收藏与读取，并隔离不同浏览器�
   assert.equal((await handleApi(request('assets/'+id,null,other),env)).status,404);
   assert.equal((await handleApi(request('works/'+id,{favorite:true},other,'PATCH'),env)).status,404);
   const favorite=await(await handleApi(request('works/'+id,{favorite:true},cookie,'PATCH'),env)).json();assert.equal(favorite.work.favorite,true);
+  const trace=await handleApi(request('works?limit=1',null,cookie,'GET',{'X-Request-Id':'trace-001'}),env);assert.equal(trace.headers.get('X-Request-Id'),'trace-001');assert.equal((await trace.json()).works.length,1);
+  assert.equal((await handleApi(request('works/'+id,{favorite:false},cookie,'PATCH',{'Sec-Fetch-Site':'cross-site'}),env)).status,403);
 });
 
 test('图片编辑使用指定模型与参考图，非法图片不会被转发',async t=>{
@@ -415,6 +417,19 @@ test('多参考图完整按顺序发送，兼容单图并拒绝非法或超量�
   const masked=imagePayload(input({mode:'edit',images:[second,imageData],mask:second}),capability,'owner');assert.equal(masked.mask.image_url,second);assert.equal(masked.images[0].image_url,second);
 });
 
+test('普通生图参考图同时校验 PNG、JPEG、WebP 魔数，拒绝伪造 MIME 与 GIF 冒充',()=>{
+  const model=capabilities('gpt-image-2.6-flare');
+  const valid={
+    png:'data:image/png;base64,'+Buffer.from('89504e470d0a1a0a','hex').toString('base64'),
+    jpeg:'data:image/jpeg;base64,'+Buffer.from('ffd8ffe0','hex').toString('base64'),
+    webp:'data:image/webp;base64,'+Buffer.from('524946460000000057454250','hex').toString('base64'),
+  };
+  for(const image of Object.values(valid))assert.equal(imagePayload(input({mode:'edit',image}),model,'owner').images[0].image_url,image);
+  const gif='data:image/gif;base64,'+Buffer.from('474946383961','hex').toString('base64');
+  for(const image of [gif,valid.png.replace('image/png','image/jpeg'),valid.jpeg.replace('image/jpeg','image/png'),valid.webp.replace('image/webp','image/png')])assert.throws(()=>imagePayload(input({mode:'edit',image}),model,'owner'),/图片/);
+  assert.throws(()=>imagePayload(input({mode:'edit',image:gif,mask:valid.png}),model,'owner'),/图片/);
+});
+
 test('GIF 生成和参考图动图保留原始字节、真实尺寸与动画参数，作品和广场可读取',async t=>{
   const env=await environment(),cookie=await unlock(env);let sent;
   const gif=Buffer.from('47494638396101000100800000000000ffffff21f90400140000002c000000000100010000020244010021f90400140000002c00000000010001000002024c01003b','hex');
@@ -457,6 +472,23 @@ test('GIF 保存超时仅重传图片，持续失败区分保存错误并且不�
   }
   assert.equal(calls,2);assert.equal(uploads,4);assert.equal(logs.length,1);assert.equal(JSON.stringify(logs).includes('不可公开'),false);
   assert.equal(logs[0][1].name,'ResponseTimeoutError');assert.equal(logs[0][1].stage,'upload');
+});
+
+test('作品元数据登记失败只清理未登记图片，删除失败保留原错误并记录结构化告警',async t=>{
+  const env=await environment(),cookie=await unlock(env),deleted=[],warnings=[];let failed=false;
+  mockOpenAI(t,()=>Response.json({data:Array.from({length:2},()=>({b64_json:fixture.toString('base64')}))}));
+  const put=env.BUCKET.put.bind(env.BUCKET),remove=env.BUCKET.delete.bind(env.BUCKET);
+  t.mock.method(env.BUCKET,'put',async(key,value,options)=>{
+    if(key.startsWith('works/')&&!failed){failed=true;throw Object.assign(new Error('元数据写入失败详情'),{code:'metadata_write_failed'});}
+    return put(key,value,options);
+  });
+  t.mock.method(env.BUCKET,'delete',async keys=>{deleted.push(...(Array.isArray(keys)?keys:[keys]));throw Object.assign(new Error('删除失败详情'),{code:'cleanup_failed'});});
+  t.mock.method(console,'warn',(...args)=>warnings.push(args));
+  const response=await handleApi(request('images',input({count:2}),cookie),env);assert.equal(response.status,500);assert.equal(failed,true);
+  assert.equal(deleted.length,1);assert.match(deleted[0],/^images\//);assert.equal(warnings.length,1);assert.equal(warnings[0][1].stage,'cleanup_unregistered');assert.equal(warnings[0][1].code,'cleanup_failed');
+  const works=await(await handleApi(request('works',null,cookie),env)).json();assert.equal(works.works.length,1);
+  assert.equal(JSON.stringify(await response.json()).includes('元数据写入失败详情'),false);
+  await remove([]).catch(()=>{});
 });
 
 test('GIF 限制由服务端校验，静态图片不会携带动画参数，拒绝损坏或静态伪装输出',async t=>{
@@ -620,6 +652,8 @@ test('生成历史合并旧空间和任务快照，分页无重复且不包含�
   for(const forbidden of ['password','salt','registrationInvite','不应出现在接口','example.invalid','分析参考图','反推内容'])assert.equal(JSON.stringify({first,second}).includes(forbidden),false);
   assert.equal((await handleApi(request(path+'?cursor=invalid',null,admin),env)).status,400);
   assert.equal((await(await handleApi(request('works',null,member),env)).json()).works.length,28);
+  const worksPage=await(await handleApi(request('works?limit=1',null,member),env)).json();assert.equal(worksPage.works.length,1);assert.ok(worksPage.cursor);
+  const worksNext=await(await handleApi(request('works?limit=1&cursor='+encodeURIComponent(worksPage.cursor),null,member),env)).json();assert.equal(worksNext.works.length,1);assert.notEqual(worksNext.works[0].id,worksPage.works[0].id);
 });
 
 test('旧反推记录读取时直接整理为分章节提示词，不重新调用模型或覆盖原记录',async t=>{

@@ -22,10 +22,15 @@ export { ApiError } from './errors.mjs';
 const API_ORIGIN = 'https://api.openai.com/v1';
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_IMAGE = 3 * 1024 * 1024;
+const MAX_WORKS_PAGE = 100;
+const DEFAULT_WORKS_PAGE = MAX_WORKS_PAGE;
+const MAX_LEGACY_FILE_BYTES = 8 * 1024 * 1024;
 const ID = /^[a-zA-Z0-9_-]{12,80}$/;
+const CURSOR_ID = /^[a-zA-Z0-9_-]{1,100}$/;
 const QUALITY_NAMES = { low: '快速', medium: '标准', high: '精细', xhigh: '极精细', max: '最高' };
 let modelCache = null;
 const SESSION_COOKIE = 'yingjian_session';
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,100}$/;
 
 
 function json(value, status = 200) {
@@ -99,10 +104,12 @@ async function upstream(env, path, body, timeout = 240_000) {
 }
 
 async function availableModels(env, refresh = false) {
-  if (!refresh && modelCache?.key === env.OPENAI_API_KEY && Date.now() - modelCache.at < 300_000) return modelCache.models;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(env.OPENAI_API_KEY || ''));
+  const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  if (!refresh && modelCache?.fingerprint === fingerprint && Date.now() - modelCache.at < 300_000) return modelCache.models;
   const data = await upstream(env, '/models', undefined, 20_000);
   const models = (data.data || []).map(row => row.id).filter(id => /^gpt-image-/.test(id) || id === 'chatgpt-image-latest').sort((a, b) => b.localeCompare(a, 'en', { numeric: true })).map(capabilities);
-  modelCache = { key: env.OPENAI_API_KEY, at: Date.now(), models };
+  modelCache = { fingerprint, at: Date.now(), models };
   return models;
 }
 
@@ -110,6 +117,14 @@ function validateImage(data, mask = false) {
   if (typeof data !== 'string' || data.length > MAX_IMAGE * 1.38) throw new ApiError(413, 'image_too_large', '图片过大，请缩小后再试。');
   const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(data);
   if (!match || (mask && match[1] !== 'png')) throw new ApiError(400, 'invalid_image', mask ? '选区需要带透明通道的 PNG 图片。' : '请使用 PNG、JPEG 或 WebP 图片。');
+  let bytes;
+  try { bytes = Buffer.from(match[2], 'base64'); } catch { throw new ApiError(400, 'invalid_image', '图片内容无法读取，请重新选择 PNG、JPEG 或 WebP 图片。'); }
+  const valid = match[1] === 'png'
+    ? bytes.length >= 8 && Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    : match[1] === 'jpeg'
+      ? bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+      : bytes.length >= 12 && Buffer.from(bytes.subarray(0, 4)).toString('ascii') === 'RIFF' && Buffer.from(bytes.subarray(8, 12)).toString('ascii') === 'WEBP';
+  if (!valid) throw new ApiError(400, 'invalid_image', mask ? '选区需要带透明通道的 PNG 图片。' : '图片内容与声明格式不一致，请使用 PNG、JPEG 或 WebP 图片。');
   return data;
 }
 
@@ -208,9 +223,18 @@ async function submitGeneration(env, owner, input, background, agent) {
 }
 
 async function executeGeneration(env, owner, input, payload, task, release) {
-  const startedAt = task.started, works = [];
+  const startedAt = task.started, works = [], unregistered = new Set();
   let stage = 'generate';
   let saveStarted, longestUploadMs = 0, metadataMs = 0;
+  const cleanupUnregistered = async () => {
+    await Promise.all([...unregistered].map(async key => {
+      try { await env.BUCKET.delete(key); }
+      catch (error) {
+        try { console.warn('未登记图片清理失败', { taskId: task.id, stage: 'cleanup_unregistered', key, ...safeErrorDetails(error), requestId: input.requestId }); } catch {}
+      }
+    }));
+    unregistered.clear();
+  };
   try {
     task.state = 'running';
     await writeTask(env.BUCKET, owner, task);
@@ -222,19 +246,23 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     await writeTask(env.BUCKET, owner, task);
     saveStarted = Date.now();
     const outputs = data.data.slice(0, input.count);
+    const uploadKeys = new Map();
     async function upload(result, index) {
       const { bytes, mime, animation } = decodeImage(result.b64_json, payload.output_format);
       const id = crypto.randomUUID();
       const timestamp = saveStarted;
       const resultSize = animation ? `${animation.width}x${animation.height}` : data.size || payload.size;
       const record = { id, batchId: input.requestId, batchIndex: index, batchCount: Math.min(data.data.length, input.count), title: task.title || input.prompt.trim().slice(0, 16) + (input.count > 1 ? ` · ${index + 1}` : ''), prompt: input.prompt.trim(), image: `/api/assets/${id}`, ratio: animation ? ratioOf(resultSize) : input.ratio === 'custom' ? ratioOf(payload.size) : input.ratio, customSize: !animation && input.ratio === 'custom', quality: QUALITY_NAMES[input.quality], qualityCode: input.quality, style: '不限定', model: input.model, created: dateText(timestamp), timestamp, favorite: false, sample: false, live: true, mime, fileBytes: bytes.byteLength, complexity: payload.complexity || null, size: resultSize, outputFormat: payload.output_format, referenceCount: payload.images?.length || 0, ...(animation ? { frameCount: animation.frameCount, durationMs: animation.durationMs, requestedFrameCount: payload.frame_count, frameDurationMs: payload.frame_duration_ms } : {}), parentId: input.parentId || null };
+      const key = `images/${owner}/${id}`;
+      uploadKeys.set(index, key);
       const beforeUpload = Date.now();
       try {
-        await env.BUCKET.put(`images/${owner}/${id}`, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+        await env.BUCKET.put(key, bytes, { deadline: startedAt + 280000, httpMetadata: { contentType: mime, cacheControl: 'private, max-age=3600' } });
+        unregistered.add(key);
       } finally {
         longestUploadMs = Math.max(longestUploadMs, Date.now() - beforeUpload);
       }
-      return record;
+      return { record, key };
     }
     // 只并行上传同一次模型响应的静态图（最多 10 张）。GIF 单张可能很大，仍逐张处理。
     const pending = new Map(), limit = payload.output_format === 'gif' ? 1 : outputs.length;
@@ -242,16 +270,17 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     while (next < outputs.length || pending.size) {
       while (next < outputs.length && pending.size < limit) {
         const index = next++;
-        pending.set(index, upload(outputs[index], index).then(record => ({ index, record }), error => ({ index, error })));
+        pending.set(index, upload(outputs[index], index).then(({ record, key }) => ({ index, record, key }), error => ({ index, error })));
       }
       // 哪张先传完就先登记哪张。单张出错不取消其余上传，作品记录仍逐条写入。
-      const { index, record, error } = await Promise.race(pending.values());
+      const { index, record, key, error } = await Promise.race(pending.values());
       pending.delete(index);
-      if (error) { failure ??= { error, stage: error.code === 'invalid_output' ? 'decode' : 'upload' }; continue; }
+      if (error) { const failedKey = uploadKeys.get(index); if (failedKey) unregistered.add(failedKey); failure ??= { error, stage: error.code === 'invalid_output' ? 'decode' : 'upload' }; continue; }
       const beforeRecord = Date.now();
       try {
         await putJSON(env.BUCKET, `works/${owner}/${record.id}.json`, record);
         works.push(record);
+        unregistered.delete(key);
       } catch (error) { failure ??= { error, stage: 'save_work' }; }
       metadataMs += Date.now() - beforeRecord;
     }
@@ -266,7 +295,10 @@ async function executeGeneration(env, owner, input, payload, task, release) {
     return result;
   } catch (error) {
     const saving = task.state === 'saving';
-    if (saving) console.error('图片结果保存失败', { taskId: task.id, stage, requested: input.count, saved: works.length, elapsedMs: Date.now() - startedAt, saveMs: saveStarted && Date.now() - saveStarted, longestUploadMs, metadataMs, ...safeErrorDetails(error) });
+    if (saving) {
+      await cleanupUnregistered();
+      console.error('图片结果保存失败', { taskId: task.id, stage, requested: input.count, saved: works.length, elapsedMs: Date.now() - startedAt, saveMs: saveStarted && Date.now() - saveStarted, longestUploadMs, metadataMs, ...safeErrorDetails(error), requestId: input.requestId });
+    }
     await writeTask(env.BUCKET, owner, { ...task, state: 'failed', result: { works }, code: error.code || (saving ? 'image_save_failed' : 'internal_error'), message: error instanceof ApiError ? error.message : saving ? '模型已返回结果，但图片保存失败。请先检查我的作品，避免重复生成。' : '任务暂时未能完成，请检查作品后再试。', completed: Date.now() }).catch(() => {});
     throw error;
   } finally { await release().catch(() => {}); }
@@ -279,21 +311,61 @@ async function ownWork(env, session, id) {
   }
   return null;
 }
+async function boundedBodySize(body, limit) {
+  const reader = body?.getReader?.();
+  if (!reader) return null;
+  let size = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) return size;
+      size += chunk.value.byteLength;
+      if (size > limit) { await reader.cancel(); return null; }
+    }
+  } finally { reader.releaseLock?.(); }
+}
 async function enrichBytes(env, record, space, key, etag) {
   if (Number.isFinite(record.fileBytes)) return;
   const image = await env.BUCKET.get(`images/${space}/${record.id}`);
   if (!image) return;
   if (Number.isFinite(image.size)) { record.fileBytes = image.size; await image.body?.cancel(); }
-  else record.fileBytes = (await new Response(image.body).arrayBuffer()).byteLength;
+  else record.fileBytes = await boundedBodySize(image.body, MAX_LEGACY_FILE_BYTES);
+  if (!Number.isFinite(record.fileBytes)) return;
   await putJSON(env.BUCKET, key, record, { onlyIf: { etagMatches: etag } });
+}
+function worksLimit(value) {
+  if (value === null || value === '') return DEFAULT_WORKS_PAGE;
+  if (!/^\d+$/.test(value) || Number(value) < 1) throw new ApiError(400, 'invalid_page', '分页参数不正确。');
+  return Math.min(Number(value), MAX_WORKS_PAGE);
+}
+function decodeWorksCursor(value, spaces) {
+  if (!value) return null;
+  try {
+    if (value.length > 700 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
+    const cursor = JSON.parse(Buffer.from(value, 'base64url').toString());
+    if (cursor.v !== 1 || !Number.isFinite(cursor.time) || !Number.isInteger(cursor.batchIndex) || !CURSOR_ID.test(cursor.id || '') || !/^[A-Za-z0-9_-]{1,100}$/.test(cursor.space || '') || !spaces.includes(cursor.space)) throw new Error();
+    return cursor;
+  } catch { throw new ApiError(400, 'invalid_cursor', '分页位置已失效，请重新加载作品。'); }
+}
+function encodeWorksCursor(row) {
+  const record = row.data;
+  const time = Number(record.timestamp), batchIndex = Number(record.batchIndex);
+  return Buffer.from(JSON.stringify({ v: 1, time: Number.isFinite(time) ? time : 0, batchIndex: Number.isInteger(batchIndex) ? batchIndex : 0, id: record.id, space: row.space })).toString('base64url');
 }
 
 export async function handleApi(request, env) {
-  const url = new URL(request.url);
+  const suppliedRequestId = request.headers.get('x-request-id');
+  const requestId = REQUEST_ID.test(suppliedRequestId || '') ? suppliedRequestId : crypto.randomUUID();
   try {
+    const response = await (async () => {
+    const url = new URL(request.url);
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
       const origin = request.headers.get('origin');
-      if (origin && origin !== url.origin) throw new ApiError(403, 'origin_denied', '请从本站页面发起操作。');
+      const fetchSite = request.headers.get('sec-fetch-site')?.toLowerCase();
+      const referer = request.headers.get('referer');
+      let refererOrigin = null;
+      try { refererOrigin = referer ? new URL(referer).origin : null; } catch { refererOrigin = ''; }
+      if ((origin && origin !== url.origin) || (!origin && referer && refererOrigin !== url.origin) || fetchSite === 'cross-site') throw new ApiError(403, 'origin_denied', '请从本站页面发起操作。');
     }
     if (url.pathname === '/api/unlock') throw new ApiError(410, 'account_required', '网站已升级为账号登录，请使用邀请码注册。');
     if (['/api/auth/register', '/api/auth/login'].includes(url.pathname) && request.method === 'POST') {
@@ -395,12 +467,14 @@ export async function handleApi(request, env) {
     if (url.pathname === '/api/tasks' && request.method === 'POST') return await generate(request, env, owner, true);
     if (url.pathname === '/api/images' && request.method === 'POST') return await generate(request, env, owner);
     if (url.pathname === '/api/works' && request.method === 'GET') {
-      const [rows, shared] = await Promise.all([env.BUCKET.works.list(session.spaces), sharedIds(env, session)]);
-      const works = (await Promise.all(rows.map(async ({ data: record, space, etag }) => {
+      const limit = worksLimit(url.searchParams.get('limit')), cursor = decodeWorksCursor(url.searchParams.get('cursor'), session.spaces);
+      const [rows, shared] = await Promise.all([env.BUCKET.works.list(session.spaces, { cursor, limit }), sharedIds(env, session)]);
+      const page = rows.slice(0, limit).sort((a, b) => compareWorks(a.data, b.data) || a.space.localeCompare(b.space));
+      const works = (await Promise.all(page.map(async ({ data: record, space, etag }) => {
         await enrichBytes(env, record, space, `works/${space}/${record.id}.json`, etag);
         return { ...record, shared: shared.has(record.id) };
       }))).sort(compareWorks);
-      return json({ works, cursor: null });
+      return json({ works, cursor: rows.length > limit && page.length ? encodeWorksCursor(page.at(-1)) : null });
     }
     const asset = /^\/api\/assets\/([a-zA-Z0-9_-]{12,80})$/.exec(url.pathname);
     if (asset && request.method === 'GET') {
@@ -435,8 +509,13 @@ export async function handleApi(request, env) {
       } finally { await release(); }
     }
     throw new ApiError(404, 'not_found', '没有找到这个接口。');
+    })();
+    response.headers.set('X-Request-Id', requestId);
+    return response;
   } catch (error) {
     // 不返回上游原始报错、请求头或堆栈，避免泄漏密钥。
-    return json({ error: { code: error instanceof ApiError ? error.code : 'internal_error', message: error instanceof ApiError ? error.message : '服务暂时不可用，请稍后再试。' } }, error instanceof ApiError ? error.status : 500);
+    const response = json({ error: { code: error instanceof ApiError ? error.code : 'internal_error', message: error instanceof ApiError ? error.message : '服务暂时不可用，请稍后再试。', requestId } }, error instanceof ApiError ? error.status : 500);
+    response.headers.set('X-Request-Id', requestId);
+    return response;
   }
 }

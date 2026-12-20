@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS work_history (
   model text GENERATED ALWAYS AS (data->>'model') STORED, batch_id text GENERATED ALWAYS AS (data->>'batchId') STORED,
   etag text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(space_id,id)
 );
+CREATE INDEX IF NOT EXISTS work_history_owner_recent ON work_history(space_id,
+  (CASE WHEN data->>'timestamp' ~ '^-?[0-9]+$' THEN (data->>'timestamp')::bigint ELSE 0 END) DESC,id);
 CREATE TABLE IF NOT EXISTS usage_events (
   space_id text NOT NULL REFERENCES account_spaces(space_id), id text NOT NULL, data jsonb NOT NULL,
   kind text GENERATED ALWAYS AS (coalesce(data->>'kind','image')) STORED,

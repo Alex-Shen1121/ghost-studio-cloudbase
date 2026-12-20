@@ -30,6 +30,7 @@ export function createApplicationStorage({ databaseUrl = process.env.DATABASE_UR
     get projects() { return database().projects; },
     get tasks() { return database().tasks; },
     get works() { return database().works; },
+    get history() { return database().history; },
     get posts() { return database().posts; },
     get statistics() { return database().statistics; },
     signReferenceUpload: images.signReferenceUpload,

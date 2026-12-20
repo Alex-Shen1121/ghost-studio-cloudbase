@@ -15,6 +15,8 @@ const errors = {
   analysis_busy: [429, '已有一个图片反推正在执行，请完成后再提交。'], task_limit: [429, '每个账户最多同时执行 3 个生图任务，请等其中一个完成后再提交。'],
 };
 const tables = { projects: 'agent_projects', jobs: 'tasks', works: 'works', history: 'work_history', usage: 'usage_events' };
+const WORKS_PAGE_MAX = 100;
+const HISTORY_PAGE_MAX = 24;
 function route(key) {
   if (typeof key !== 'string' || !key.endsWith('.json') || key.includes('\0') || key.length > 1024) throw new Error('结构化记录路径不正确');
   const parts = key.slice(0, -5).split('/');
@@ -118,7 +120,61 @@ export function createDatabaseStorage(sql) {
       async release(owner, kind, token, requestId = null) { await query('DELETE FROM task_slots WHERE account_id=$1 AND kind=$2 AND token=$3 AND ($4::text IS NULL OR request_id=$4)', [owner, kind, token, requestId]); },
     },
     works: {
-      async list(spaces) { return query('SELECT space_id AS space,data,etag FROM works WHERE space_id=ANY($1::text[]) ORDER BY created_at DESC,id', [spaces]); },
+      async list(spaces, { cursor = null, limit = 24 } = {}) {
+        if (!Array.isArray(spaces) || !Number.isInteger(limit) || limit < 1 || limit > WORKS_PAGE_MAX) throw new ApiError(400, 'invalid_page', '分页参数不正确。');
+        const batchIndex = "CASE WHEN data->>'batchIndex' ~ '^-?[0-9]+$' THEN (data->>'batchIndex')::integer ELSE 0 END";
+        return query(`WITH recent AS (
+            SELECT space_id AS space,id,data,etag,created_at,${batchIndex} AS batch_index
+            FROM works WHERE space_id=ANY($1::text[])
+          )
+          SELECT space,id,data,etag,created_at AS timestamp,batch_index AS "batchIndex" FROM recent
+          WHERE $2::bigint IS NULL OR created_at<$2
+            OR (created_at=$2 AND (batch_index>$3 OR (batch_index=$3 AND (id>$4 OR (id=$4 AND space>$5)))))
+          ORDER BY created_at DESC,batch_index ASC,id ASC,space ASC LIMIT $6`,
+          [spaces, cursor?.time ?? null, cursor?.batchIndex ?? 0, cursor?.id ?? '', cursor?.space ?? '', limit + 1]);
+      },
+    },
+    history: {
+      async list(spaces, { cursor = null, limit = HISTORY_PAGE_MAX } = {}) {
+        if (!Array.isArray(spaces) || !Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_MAX) throw new ApiError(400, 'invalid_page', '分页参数不正确。');
+        const rows = await query(`WITH source AS (
+            SELECT h.space_id,h.id,h.data,true AS deleted,0 AS priority
+            FROM work_history h
+            WHERE h.space_id=ANY($1::text[]) AND jsonb_typeof(h.data)='object'
+              AND coalesce(h.data->>'sample','false')<>'true' AND h.id~'^[A-Za-z0-9_-]{1,100}$'
+            UNION ALL
+            SELECT t.space_id,w->>'id',
+              jsonb_build_object('prompt',t.data->>'prompt','model',coalesce(NULLIF(t.data->>'model',''),t.data->'result'->>'model'),
+                'timestamp',CASE WHEN coalesce(t.data->>'completed',t.data->>'started')~'^-?[0-9]+$' THEN (coalesce(t.data->>'completed',t.data->>'started'))::bigint ELSE 0 END)||w,true,1
+            FROM tasks t CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.data->'result'->'works')='array' THEN t.data->'result'->'works' ELSE '[]'::jsonb END) w
+            WHERE t.space_id=ANY($1::text[]) AND coalesce(t.data->>'kind','image')<>'analysis'
+              AND jsonb_typeof(w)='object' AND w->>'id'~'^[A-Za-z0-9_-]{1,100}$' AND coalesce(w->>'sample','false')<>'true'
+            UNION ALL
+            SELECT w.space_id,w.id,w.data,false,2
+            FROM works w
+            WHERE w.space_id=ANY($1::text[]) AND coalesce(w.data->>'sample','false')<>'true'
+          ), merged AS (
+            SELECT source.space_id,source.id,jsonb_object_agg(fields.key,fields.value ORDER BY source.priority) AS data,
+              bool_and(source.deleted) AS deleted
+            FROM source CROSS JOIN LATERAL jsonb_each(source.data) fields
+            GROUP BY source.space_id,source.id
+          ), rows AS (
+            SELECT space_id,id,data,deleted,
+              CASE WHEN data->>'timestamp'~'^-?[0-9]+$' THEN (data->>'timestamp')::bigint ELSE 0 END AS timestamp,
+              space_id||'/'||id AS sort_key
+            FROM merged
+          ), counted AS (
+            SELECT rows.*,count(*) OVER() AS total,count(*) FILTER(WHERE deleted) OVER() AS deleted_count FROM rows
+          )
+          SELECT space_id AS space,id,data,deleted,timestamp,sort_key,total,deleted_count FROM counted
+          WHERE $2::bigint IS NULL OR timestamp<$2 OR (timestamp=$2 AND sort_key>$3)
+          ORDER BY timestamp DESC,sort_key ASC LIMIT $4`,
+          [spaces, cursor?.time ?? null, cursor?.sortKey ?? '', limit + 1]);
+        return {
+          rows: rows.map(row => ({ space: row.space, id: row.id, data: row.data, deleted: row.deleted, timestamp: Number(row.timestamp), sortKey: row.sort_key })),
+          total: Number(rows[0]?.total || 0), deletedCount: Number(rows[0]?.deleted_count || 0), truncated: rows.length > limit,
+        };
+      },
     },
     posts: {
       async list(cursor) {
@@ -190,16 +246,23 @@ export function createDatabaseStorage(sql) {
   };
 }
 
-const ACCOUNT_COUNTS = `WITH
-paid AS (
- SELECT u.space_id,u.id,u.image_count AS count,coalesce(nullif(u.model,''),t.data->'result'->>'model',
-   (SELECT CASE WHEN count(DISTINCT w->>'model')=1 THEN min(w->>'model') END FROM jsonb_array_elements(coalesce(t.data->'result'->'works','[]')) w)) AS model
- FROM usage_events u LEFT JOIN tasks t ON (t.space_id,t.id)=(u.space_id,u.id) WHERE u.image_count IS NOT NULL
+// 账本必须继续保留任务、用量和删除后的作品三条去重路径。先物化任务作品快照，避免同一批 JSONB 在 paid/completed 两条路径重复展开。
+const ACCOUNT_COUNTS = `WITH task_works AS MATERIALIZED (
+ SELECT t.space_id,t.id,t.state,t.data,w FROM tasks t
+ CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.data->'result'->'works')='array' THEN t.data->'result'->'works' ELSE '[]'::jsonb END) w
+ WHERE t.state='done' OR EXISTS(SELECT 1 FROM usage_events u WHERE u.space_id=t.space_id AND u.id=t.id AND u.image_count IS NOT NULL)
+), task_models AS (
+ SELECT space_id,id,CASE WHEN count(DISTINCT w->>'model')=1 THEN min(w->>'model') END AS model
+ FROM task_works GROUP BY space_id,id
+), paid AS (
+ SELECT u.space_id,u.id,u.image_count AS count,coalesce(nullif(u.model,''),t.data->'result'->>'model',tm.model) AS model
+ FROM usage_events u LEFT JOIN tasks t ON (t.space_id,t.id)=(u.space_id,u.id)
+ LEFT JOIN task_models tm ON (tm.space_id,tm.id)=(u.space_id,u.id) WHERE u.image_count IS NOT NULL
 ), completed AS (
- SELECT t.space_id,t.id,w FROM tasks t CROSS JOIN LATERAL jsonb_array_elements(coalesce(t.data->'result'->'works','[]')) w WHERE t.state='done'
+ SELECT space_id,id,w,data FROM task_works WHERE state='done'
 ), completed_counts AS (
- SELECT c.space_id,1 AS count,coalesce(nullif(c.w->>'model',''),t.data->'result'->>'model') AS model FROM completed c
- JOIN tasks t ON (t.space_id,t.id)=(c.space_id,c.id) WHERE NOT EXISTS(SELECT 1 FROM paid p WHERE (p.space_id,p.id)=(c.space_id,c.id))
+ SELECT c.space_id,1 AS count,coalesce(nullif(c.w->>'model',''),c.data->'result'->>'model') AS model FROM completed c
+ WHERE NOT EXISTS(SELECT 1 FROM paid p WHERE (p.space_id,p.id)=(c.space_id,c.id))
 ), remaining AS (
  SELECT DISTINCT ON(space_id,id) space_id,id,data FROM (SELECT space_id,id,data,1 AS priority FROM works UNION ALL SELECT space_id,id,data,0 FROM work_history) all_works ORDER BY space_id,id,priority DESC
 ), standalone AS (
