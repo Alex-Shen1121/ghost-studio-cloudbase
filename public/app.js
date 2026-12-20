@@ -1,11 +1,7 @@
-import { createAgentStudio } from './agent-studio.mjs';
 import { createDraftStorage, restoreDraft } from './workspace-draft.mjs';
 import { imageFailureHTML, updateImageFeedback, retryImage } from './image-feedback.mjs';
-import { createPromptOptimizer } from './prompt-optimizer.mjs';
 import { MAX_PROMPT_LENGTH } from './prompt-format.mjs';
-import { createPromptFactory } from './prompt-factory.js';
 import { createTaskCenter, activeTask, taskLabel } from './tasks.mjs';
-import { processSelected, downloadArchive } from './bulk-actions.mjs';
 import { changelogHTML } from './changelog.mjs';
 import { MAX_REFERENCE_IMAGES, MAX_REFERENCE_PAYLOAD, GIF_DEFAULTS, gifError, supportsGif, mediaExtension, animationSummary, referenceFilesError, prepareReferences } from './media-options.mjs';
 import { compareWorks, workSelection, stepWork } from './work-selection.mjs';
@@ -14,7 +10,6 @@ import { formatBytes } from './pricing.mjs';
 import { enhanceSelects, closeSelectMenu } from './select-menu.mjs';
 import { commonRatios, ratioProfiles, sizePresets, sizeError, dimensions, ratioOf, isExperimental, countError, MAX_IMAGE_COUNT } from './image-options.mjs';
 import { dimensionLimits, fitDimensions } from './image-dimensions.mjs';
-import { createInviteAdmin } from './admin.js';
 /* Ghost Studio 图片工作台：账号与邀请码校验、图像 API 与作品存储均由服务端处理。 */
 const icons = {
   create:'<path d="M12 3v5m0 8v5M3 12h5m8 0h5M5.5 5.5 9 9m6 6 3.5 3.5m0-13L15 9m-6 6-3.5 3.5"/>',
@@ -67,6 +62,29 @@ const initial = {works:[],defaultQuality:'快速',selectedModel:''};
 let state=structuredClone(initial);
 let route='create', prompt=architecturePrompt, ratio='3:2', quality=state.defaultQuality, count=1;
 let promptRevision=0;
+const featureStyles={workspace:['design.css','studio-modes.css','optimizer.css'],factory:['factory.css'],accounts:['account-history.css'],adminFactory:['factory.css'],adminOptimizer:['optimizer.css']};
+const featureImports={
+  agent:()=>globalThis.createAgentStudio?Promise.resolve({createAgentStudio:globalThis.createAgentStudio}):import('./agent-studio.mjs'),
+  admin:()=>globalThis.createInviteAdmin?Promise.resolve({createInviteAdmin:globalThis.createInviteAdmin}):import('./admin.js'),
+  factory:()=>globalThis.createPromptFactory?Promise.resolve({createPromptFactory:globalThis.createPromptFactory}):import('./prompt-factory.js'),
+  optimizer:()=>globalThis.createPromptOptimizer?Promise.resolve({createPromptOptimizer:globalThis.createPromptOptimizer}):import('./prompt-optimizer.mjs'),
+  bulk:()=>globalThis.processSelected&&globalThis.downloadArchive?Promise.resolve({processSelected:globalThis.processSelected,downloadArchive:globalThis.downloadArchive}):import('./bulk-actions.mjs'),
+};
+const featurePromises=new Map();
+const lazyStyles=new Set();
+function ensureStyles(names){
+  for(const name of names){
+    if(lazyStyles.has(name))continue;
+    const link=document.createElement('link');link.rel='stylesheet';link.href=name;link.dataset.featureStyle=name;
+    document.head.append(link);lazyStyles.add(name);
+  }
+}
+function loadFeature(name){
+  if(!featurePromises.has(name))featurePromises.set(name,featureImports[name]());
+  return featurePromises.get(name);
+}
+const optimizerStub={invalidateUndo(){},undoHTML(){return '';},closed(){},reset(){}};
+let agentStudio=null, inviteAdmin=null, factory=null, optimizer=optimizerStub;
 function setPrompt(value){invalidateHandoff();prompt=value;promptRevision++;optimizer.invalidateUndo();scheduleDraftSave();}
 function syncPrompt(){const input=document.getElementById('prompt');if(input)input.value=prompt;const button=document.querySelector('[data-action=opt-open]');if(button){button.disabled=!prompt.trim();button.title=prompt.trim()?'优化已有提示词':'请先输入描述';}const hint=document.getElementById('opt-prompt-hint');if(hint)hint.hidden=Boolean(prompt.trim());const undo=document.getElementById('opt-undo');if(undo)undo.innerHTML=optimizer.undoHTML();}
 let resolution='standard',lastRatio='3:2',customWidth=1536,customHeight=1024;
@@ -116,7 +134,48 @@ function prepareAccountDraft(){
 
 const taskCenter=createTaskCenter({request:apiRequest,onChange:updateTaskUI,onFinished:finishTasks});
 const app=document.getElementById('app'), modal=document.getElementById('modal');
-// 选图期间可能刚好收到历史记录。把文件控件留在重绘区域外，确保浏览器仍能交付选中的文件。
+async function getAgentStudio(){
+  if(agentStudio)return agentStudio;
+  const {createAgentStudio}=await loadFeature('agent');
+  agentStudio=createAgentStudio({
+    request:apiRequest, toast, esc, taskCenter, openTasks, getConfig:()=>apiSettings,
+    normalMode:()=>{location.hash=workspaceRoute;},
+    prepareImage:prepareAgentImage,
+  });
+  return agentStudio;
+}
+async function getInviteAdmin(){
+  if(inviteAdmin)return inviteAdmin;
+  const {createInviteAdmin}=await loadFeature('admin');
+  inviteAdmin=createInviteAdmin({request:apiRequest,esc,icon,toast,openDialog,closeDialog,onProviderChanged:refreshModels,budgetHTML:()=>community.budgetAdminHTML(),getUser:()=>apiSettings.user,rerender:()=>{if(apiSettings.authenticated&&route.startsWith('admin'))render();}});
+  return inviteAdmin;
+}
+async function getFactory(){
+  if(factory)return factory;
+  const {createPromptFactory}=await loadFeature('factory');
+  factory=createPromptFactory({request:apiRequest,esc,icon,toast,rerender:()=>{if(apiSettings.authenticated&&route==='factory')renderFactory();},prepareImage:prepareFactoryImage,sourceData:async source=>(await editInput(source,null,3.6*1024*1024)).image,getModels:()=>apiSettings.models,getSelectedModel:()=>selectedModel,getTasks:()=>taskCenter.snapshot(),onTask:task=>{taskCenter.add(task);taskCenter.refresh();},onHandoff:useFactoryPrompt});
+  return factory;
+}
+function buildOptimizer(createPromptOptimizer){
+  optimizer=createPromptOptimizer({request:apiRequest,esc,icon,toast,openDialog,closeDialog,getPrompt:()=>prompt,getVersion:()=>promptRevision,getContext:()=>({mode:route==='edit'?'edit':'generate',outputFormat}),setPrompt,onChange:syncPrompt});
+  return optimizer;
+}
+function getOptimizerReady(){
+  if(optimizer!==optimizerStub)return optimizer;
+  if(globalThis.createPromptOptimizer)return buildOptimizer(globalThis.createPromptOptimizer);
+  return null;
+}
+async function getOptimizer(){
+  if(optimizer!==optimizerStub)return optimizer;
+  const {createPromptOptimizer}=await loadFeature('optimizer');
+  return buildOptimizer(createPromptOptimizer);
+}
+async function getBulkActions(){return loadFeature('bulk');}
+function useFeature(current,loader,callback){
+  if(current){try{return Promise.resolve(callback(current));}catch(error){return Promise.reject(error);}}
+  return loader().then(callback);
+}
+// 选图期间可能刚好收到历史记录。把文件控件留在重绘区域外，确保浏览器仍能交付文件。
 for(const id of ['upload','factory-upload']){
   const picker=document.createElement('input');
   picker.type='file';picker.id=id;picker.hidden=true;picker.multiple=id==='upload';
@@ -124,20 +183,12 @@ for(const id of ['upload','factory-upload']){
   picker.onchange=()=>{
     const files=[...picker.files];picker.value='';
     if(!apiSettings.authenticated||!files.length)return;
-    if(id==='factory-upload'&&route==='factory')factory.files(files);
+    if(id==='factory-upload'&&route==='factory')useFeature(factory,getFactory,instance=>instance.files(files)).catch(error=>toast(error.message));
     if(id==='upload'&&['create','edit'].includes(route))handleFiles(files);
   };
   app.after(picker);
 }
-const agentStudio=createAgentStudio({
-  request:apiRequest, toast, esc, taskCenter, openTasks, getConfig:()=>apiSettings,
-  normalMode:()=>{location.hash=workspaceRoute;},
-  prepareImage:prepareAgentImage,
-});
-const inviteAdmin=createInviteAdmin({request:apiRequest,esc,icon,toast,openDialog,closeDialog,onProviderChanged:refreshModels,budgetHTML:()=>community.budgetAdminHTML(),getUser:()=>apiSettings.user,rerender:()=>{if(apiSettings.authenticated&&route.startsWith('admin'))render();}});
 const community=createCommunity({request:apiRequest,esc,icon,toast,openDialog,closeDialog,rerender:(reason)=>{if(reason==='budget'&&route==='agent')return;if(apiSettings.authenticated&&!busy){if(reason==='budget'&&['create','edit'].includes(route))updateSizeSummary();else render();}},getUser:()=>apiSettings.user,getModels:()=>apiSettings.models,getWorks:()=>state.works,onAccount:session=>{invalidateHandoff();pendingHandoff=null;authEpoch++;apiSettings={...apiSettings,...session};render();},onReuse:reuseDescription});
-const factory=createPromptFactory({request:apiRequest,esc,icon,toast,rerender:()=>{if(apiSettings.authenticated&&route==='factory')renderFactory();},prepareImage:prepareFactoryImage,sourceData:async source=>(await editInput(source,null,3.6*1024*1024)).image,getModels:()=>apiSettings.models,getSelectedModel:()=>selectedModel,getTasks:()=>taskCenter.snapshot(),onTask:task=>{taskCenter.add(task);taskCenter.refresh();},onHandoff:useFactoryPrompt});
-const optimizer=createPromptOptimizer({request:apiRequest,esc,icon,toast,openDialog,closeDialog,getPrompt:()=>prompt,getVersion:()=>promptRevision,getContext:()=>({mode:route==='edit'?'edit':'generate',outputFormat}),setPrompt,onChange:syncPrompt});
 function persist(){if(!apiSettings.user?.id)return;try{localStorage.setItem(STORAGE+':'+apiSettings.user.id,JSON.stringify({defaultQuality:state.defaultQuality,defaultModel:apiSettings.defaultModel,selectedModel}));}catch{}}
 function current(){return state.works.find(w=>w.id===selectedId)||samples.find(w=>w.id===selectedId)||state.works[0]||samples[0];}
 function brand(){return '<a class="brand" href="#create" aria-label="Ghost Studio 创作工作台"><img src="assets/mark.svg" alt=""><strong>Ghost Studio</strong></a>';}
@@ -146,7 +197,7 @@ function navigationItems(){return apiSettings.role==='admin'?[...navigation,['ad
 function navLinks(){return navigationItems().map(([key,ico,label])=>`<a class="nav-item" href="#${key}" ${route===key||(['edit','agent'].includes(route)&&key==='create')||(key==='admin'&&route.startsWith('admin'))?'aria-current="page"':''}>${icon(ico)}<span>${label}</span></a>`).join('');}
 function shell(content){
   closeSelectMenu();previewObserver?.disconnect();cancelAnimationFrame(previewFrame);
-  agentStudio.unmount();
+  agentStudio?.unmount();
   document.body.classList.toggle('agent-view',route==='agent');
   const workspace=['create','edit'].includes(route);document.body.classList.toggle('workspace-view',workspace);document.documentElement.classList.toggle('workspace-view',workspace);
   app.innerHTML=`<div class="app-shell"><header class="topbar">${brand()}<nav class="top-navigation" aria-label="主要导航">${navigation.slice(0,4).map(([key,ico,label])=>`<a href="#${key}" ${route===key||(['edit','agent'].includes(route)&&key==='create')?'aria-current="page"':''}>${label}</a>`).join('')}</nav><div class="topbar-actions"><button class="task-center-button" data-action="tasks" aria-label="打开任务中心">${taskButtonHTML()}</button><button class="account-menu-button" data-action="menu" aria-label="打开账户与更多导航"><span class="account-initial">${icon('user')}</span><span class="account-menu-name">${esc(apiSettings.user?.displayName||'我的账户')}</span>${icon('down')}</button></div></header><div class="main-wrap"><main class="main" id="main">${content}</main></div><nav class="bottom-nav" style="--nav-count:5" aria-label="手机导航">${navigation.slice(0,5).map(([key,ico,label])=>`<a href="#${key}" ${route===key||(['edit','agent'].includes(route)&&key==='create')?'aria-current="page"':''}>${icon(ico)}<span>${label}</span></a>`).join('')}</nav></div>`;
@@ -313,11 +364,40 @@ function renderLibrary(){shell(header('我的作品','每一次灵感，都有�
 
 const templates=[['头像写真','一张自然、松弛、有温度的个人头像。','自然光下的人像写真，干净的浅灰背景，柔和侧光，胶片摄影，真实皮肤质感，安静放松。','4:5'],['文章封面','为一个主题找到合适的视觉表达。','一本打开的书，纸张化为轻盈的白鸟飞向天空，极简编辑插画，柔和蓝色，留出标题空间。','3:2'],['产品摄影','让产品成为画面的中心。','一瓶琥珀色香水放在天然石材上，柔和阳光透过玻璃，米白背景，精致商业产品摄影。','4:5'],['手机壁纸','留一片风景在日常里。','层叠的蓝绿色山峰，晨雾，辽阔的天空，静谧胶片摄影，无人物，无文字。','9:16']];
 function renderTemplates(){shell(header('灵感模板','从一个好想法开始。')+`<section class="template-feature" aria-label="精选灵感">${samples.map((w,i)=>`<article class="template-card"><img src="${w.image}" alt="${esc(w.title)}"><div class="template-info"><div class="inline"><h2>${i?'艺术静物':'建筑与空间'}</h2><span class="spacer"></span><span class="small muted">${w.ratio}</span></div><p>${i?'让光线、色彩与材质，讲述一个小故事。':'在真实与想象之间，建一处属于你的地方。'}</p><button class="btn" data-action="use-template" data-template="${w.id}">使用这个灵感 ${icon('arrow')}</button></div></article>`).join('')}</section><div class="section-heading"><h2>你也可以从这里开始</h2></div><section class="template-list" aria-label="用途模板">${templates.map(([name,desc],i)=>`<div class="template-row"><div><h3>${name}</h3><p>${desc}</p></div><button class="btn ghost" data-action="use-template" data-template="${i}" aria-label="使用${name}模板">${icon('arrow')}</button></div>`).join('')}</section>`);}
-function render(){if(bootState==='checking'||bootState==='unavailable'){renderBoot();return;}if(!apiSettings.authenticated){renderGate();return;}if(['create','edit'].includes(route))renderWorkspace();else if(route==='agent'){shell('<div id="agent-studio"></div>');agentStudio.mount(document.getElementById('agent-studio'));}else if(route==='factory')renderFactory();else if(route==='library')renderLibrary();else if(route.startsWith('admin'))renderAdmin();else if(['square','budget','account'].includes(route))renderCommunity();else if(route==='changelog')shell(header('更新日志','Ghost Studio 的每一步变化。',`<a class="btn" href="#create">返回工作台</a>`)+changelogHTML(esc));else renderTemplates();}
+function routeStyles(){
+  ensureStyles(['design.css']);
+  if(['create','edit'].includes(route))ensureStyles(featureStyles.workspace);
+  if(route==='factory')ensureStyles(featureStyles.factory);
+  if(route==='admin-accounts')ensureStyles(featureStyles.accounts);
+  if(route==='admin-factory')ensureStyles(featureStyles.adminFactory);
+  if(route==='admin-optimizer')ensureStyles(featureStyles.adminOptimizer);
+  if(route==='agent')ensureStyles(['studio-modes.css']);
+}
+function featureLoading(title){return `<section class="empty-state" role="status"><div class="spinner"></div><h2>正在加载${title}</h2><p>页面即将准备好，请稍候。</p></section>`;}
+function renderAgent(){
+  shell(`<div id="agent-studio">${featureLoading('Agent 创作')}</div>`);
+  getAgentStudio().then(instance=>{if(route==='agent')instance.mount(document.getElementById('agent-studio'));}).catch(error=>{if(route==='agent')toast(error.message);});
+}
+function renderFactory(){
+  if(!factory){
+    shell(header('提示词工厂','从一张画面，提炼下一次创作的提示词。',`<a class="btn" href="#create">返回工作台</a>`)+featureLoading('提示词工厂'));
+    getFactory().then(()=>{if(route==='factory')renderFactory();}).catch(error=>{if(route==='factory')toast(error.message);});
+    return;
+  }
+  shell(header('提示词工厂','从一张画面，提炼下一次创作的提示词。',`<a class="btn" href="#create">返回工作台</a>`)+factory.html());factory.ensureLoaded();
+}
+function renderAdmin(){
+  if(apiSettings.role!=='admin'){shell(header('无法访问','此页面仅对超级管理员开放。',`<a class="btn" href="#create">返回创作</a>`));return;}
+  if(!inviteAdmin){
+    shell(header('后台设置','管理访问方式与图片服务。',`<a class="btn" href="#create">返回创作</a>`)+featureLoading('后台设置'));
+    getInviteAdmin().then(()=>{if(route.startsWith('admin'))renderAdmin();}).catch(error=>{if(route.startsWith('admin'))toast(error.message);});
+    return;
+  }
+  inviteAdmin.selectTab(route==='admin-agent'?'agent':route==='admin-optimizer'?'optimizer':route==='admin-factory'?'factory':route==='admin-api'?'provider':route==='admin-budget'?'budget':route==='admin-accounts'?'accounts':'invites');shell(header('后台设置','管理访问方式与图片服务。',`<a class="btn" href="#create">${icon('create')}返回创作</a>`)+inviteAdmin.html());inviteAdmin.ensureLoaded();
+}
+function render(){if(bootState==='checking'||bootState==='unavailable'){renderBoot();return;}if(!apiSettings.authenticated){renderGate();return;}routeStyles();if(['create','edit'].includes(route))renderWorkspace();else if(route==='agent')renderAgent();else if(route==='factory')renderFactory();else if(route==='library')renderLibrary();else if(route.startsWith('admin'))renderAdmin();else if(['square','budget','account'].includes(route))renderCommunity();else if(route==='changelog')shell(header('更新日志','Ghost Studio 的每一步变化。',`<a class="btn" href="#create">返回工作台</a>`)+changelogHTML(esc));else renderTemplates();}
 function navigate(){const previousRoute=route;closeSelectMenu();const next=location.hash.slice(1).split('?')[0]||'create';if(next==='register')authMode='register';route=['create','edit','agent','library','templates','admin','admin-api','admin-budget','admin-accounts','square','budget','account','changelog','factory','admin-factory','admin-optimizer','admin-agent'].includes(next)?next:'create';if(['create','edit'].includes(route)&&route!==workspaceRoute)invalidateHandoff();if(route==='edit'&&!pendingDraft&&!missingReferences&&apiSettings.authenticated&&previousRoute!=='edit'&&!references.length&&selectedId!==null&&current().mime!=='image/gif')setEditSource(current());if(route==='edit'&&previousRoute!=='edit'&&references.length)previewSource=true;if(route==='edit'&&!pendingDraft&&prompt===architecturePrompt)setPrompt('保留建筑的结构，把午后光线改成柔和的日落氛围。');if(modal.open)closeDialog();delete modal.dataset.viewer;render();window.scrollTo(0,0);}
-function renderFactory(){shell(header('提示词工厂','从一张画面，提炼下一次创作的提示词。',`<a class="btn" href="#create">返回工作台</a>`)+factory.html());factory.ensureLoaded();}
 function renderCommunity(){const meta={square:['分享广场','灵感，在彼此之间流动。'],budget:['图片额度','查看共享预算，估算下一幅画面的成本。'],account:['账户设置','管理你的登录信息与对外昵称。']}[route];shell(header(meta[0],meta[1],`<a class="btn" href="#create">${icon('create')}开始创作</a>`)+(route==='square'?community.squareHTML():route==='budget'?community.budgetHTML():community.accountHTML()));if(route==='square')community.ensureSquare();}
-function renderAdmin(){inviteAdmin.selectTab(route==='admin-agent'?'agent':route==='admin-optimizer'?'optimizer':route==='admin-factory'?'factory':route==='admin-api'?'provider':route==='admin-budget'?'budget':route==='admin-accounts'?'accounts':'invites');if(apiSettings.role!=='admin'){shell(header('无法访问','此页面仅对超级管理员开放。',`<a class="btn" href="#create">返回创作</a>`));return;}shell(header('后台设置','管理访问方式与图片服务。',`<a class="btn" href="#create">${icon('create')}返回创作</a>`)+inviteAdmin.html());inviteAdmin.ensureLoaded();}
 function toast(message){const el=document.getElementById('toast');el.textContent=message;el.classList.add('visible');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('visible'),3500);}
 function openDialog(title,body,classes=''){closeSelectMenu();delete modal.dataset.viewer;modal.className=classes;modal.innerHTML=`<header class="dialog-heading"><h2 id="dialog-title">${title}</h2><button class="icon-btn" data-action="close-modal" aria-label="关闭弹窗">${icon('close')}</button></header>${body}`;if(!modal.open)modal.showModal();enhanceSelects(modal);}
 function closeDialog(){pendingHandoff=null;optimizer.closed();closeSelectMenu();modal.close();}
@@ -378,7 +458,7 @@ function setupCanvas(){
   c.onpointermove=paint;c.onpointerup=()=>{down=false;};c.onpointercancel=()=>{down=false;};
 }
 async function copyText(text){try{await navigator.clipboard.writeText(text);toast('已复制');}catch{openDialog('复制内容',`<div class="form-field"><label for="copy-content">长按或选中复制</label><input id="copy-content" readonly value="${esc(text)}"></div>`);document.getElementById('copy-content').select();}}
-function doAction(action,button){if(action==='agent-open'){location.hash='agent';return;}if(action==='handoff-confirm'){applyFactoryHandoff();return;}if(action==='handoff-undo'){undoFactoryHandoff();return;}if(action.startsWith('opt-')){({ 'opt-open':optimizer.open,'opt-start':optimizer.start,'opt-cancel':optimizer.cancel,'opt-apply':optimizer.apply,'opt-undo':optimizer.undo })[action]?.();return;}if(action==='optimizer-admin-refresh'||action==='agent-admin-refresh'){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}if(action==='factory-admin-refresh'){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}if(action.startsWith('factory-')){factory.action(action,button).catch(error=>toast(error.message));return;}if((busy||referenceLoading)&&['new','select','continue-edit','edit-work','use-work','square-reuse','use-template','remove-upload','reference-primary','edit-area','edit-whole','clear-mask'].includes(action))return;if(action==='auth-mode'){authMode=button.dataset.mode;apiSettings.error='';renderGate();return;}if(action.startsWith('square-')||action.startsWith('budget-')){community.action(action,button).catch(error=>toast(error.message));return;}if(action.startsWith('invite-')||action.startsWith('admin-account-')){if(apiSettings.role==='admin')inviteAdmin.handleAction(action,button);return;}if(['preview-source','preview-result','select','previous-work','next-work','task-results','remove-upload','reference-primary','edit-whole','edit-area','clear-mask'].includes(action))invalidateHandoff();const id=button.dataset.id;switch(action){
+function doAction(action,button){if(action==='agent-open'){location.hash='agent';return;}if(action==='handoff-confirm'){applyFactoryHandoff();return;}if(action==='handoff-undo'){undoFactoryHandoff();return;}if(action.startsWith('opt-')){ensureStyles(['optimizer.css']);const method={'opt-open':'open','opt-start':'start','opt-cancel':'cancel','opt-apply':'apply','opt-undo':'undo'}[action];useFeature(getOptimizerReady(),getOptimizer,instance=>instance[method]?.()).catch(error=>toast(error.message));return;}if(action==='optimizer-admin-refresh'||action==='agent-admin-refresh'||action==='factory-admin-refresh'){if(apiSettings.role==='admin')useFeature(inviteAdmin,getInviteAdmin,instance=>instance.handleAction(action,button)).catch(error=>toast(error.message));return;}if(action.startsWith('factory-')){useFeature(factory,getFactory,instance=>instance.action(action,button)).catch(error=>toast(error.message));return;}if((busy||referenceLoading)&&['new','select','continue-edit','edit-work','use-work','square-reuse','use-template','remove-upload','reference-primary','edit-area','edit-whole','clear-mask'].includes(action))return;if(action==='auth-mode'){authMode=button.dataset.mode;apiSettings.error='';renderGate();return;}if(action.startsWith('square-')||action.startsWith('budget-')){community.action(action,button).catch(error=>toast(error.message));return;}if(action.startsWith('invite-')||action.startsWith('admin-account-')){if(apiSettings.role==='admin')useFeature(inviteAdmin,getInviteAdmin,instance=>instance.handleAction(action,button)).catch(error=>toast(error.message));return;}if(['preview-source','preview-result','select','previous-work','next-work','task-results','remove-upload','reference-primary','edit-whole','edit-area','clear-mask'].includes(action))invalidateHandoff();const id=button.dataset.id;switch(action){
   case 'menu':openDialog('你的创作空间',`<nav class="nav-list">${navLinks()}<a class="nav-item" href="#account" ${route==='account'?'aria-current="page"':''}>${icon('settings')}账户设置</a></nav><button class="btn wide" data-action="logout">${icon('lock')}退出空间</button>`,'menu-dialog');break;
   case 'tasks':openTasks();break;
   case 'task-refresh':taskCenter.refresh();break;
@@ -429,8 +509,8 @@ function doAction(action,button){if(action==='agent-open'){location.hash='agent'
   case 'confirm-delete':deleteWork(id);break;
 }}
 document.addEventListener('click',e=>{const action=e.target.closest('[data-action]');if(action){doAction(action.dataset.action,action);return;}const opt=e.target.closest('button[data-option]');if(opt){invalidateHandoff();if(opt.dataset.option==='outputFormat'){if(busy||referenceLoading)return;outputFormat=opt.dataset.value;if(outputFormat==='gif'){drawing=false;editMask=null;}else if(dimensionFromReference)applyPrimaryDimensions();renderWorkspace();return;}if(opt.dataset.option==='ratio')applyRatio(opt.dataset.value);updateParameters();}});
-document.addEventListener('input',e=>{if(e.target.matches('#prompt,#brush-size,[data-gif],[data-dimension],[data-option]'))invalidateHandoff();if(['opt-intent','opt-candidate'].includes(e.target.id)){optimizer.input(e.target);return;}if(e.target.dataset.factoryField){factory.input(e.target);return;}if(e.target.dataset.gif){if(e.target.dataset.gif==='frames')frameCount=e.target.valueAsNumber;else frameDurationMs=e.target.valueAsNumber;document.querySelectorAll(`[data-gif=${e.target.dataset.gif}]`).forEach(el=>{if(el!==e.target)el.value=e.target.value;});updateSizeSummary();}if(e.target.dataset.option==='count'){count=e.target.valueAsNumber;document.querySelectorAll('[data-option=count]').forEach(el=>{if(el!==e.target)el.value=e.target.value;});const summary=document.getElementById('summary-count');if(summary)summary.textContent=countError(count)?'数量待设置':count+(outputFormat==='gif'?' 段':' 张');updateSizeSummary();}if(route.startsWith('admin'))inviteAdmin.handleInput(e.target);if(e.target.id==='prompt'){setPrompt(e.target.value);syncPrompt();document.getElementById('prompt-error').textContent='';}if(e.target.id==='search'){query=e.target.value;selectedWorks.clear();updateSelection();}if(e.target.id==='brush-size')brushSize=Number(e.target.value);if(e.target.dataset.dimension)editDimensionInput(e.target);});
-document.addEventListener('change',e=>{const el=e.target;if(el.matches('#image-model,[data-option],[data-dimension-lock],[data-dimension]'))invalidateHandoff();if(el.dataset.dimension){editDimensionInput(el,true);return;}if(el.hasAttribute('data-dimension-lock')){toggleDimensionLock(el.checked);return;}if(el.dataset.factoryField){factory.input(el);return;}if(el.hasAttribute('data-factory-config')||el.hasAttribute('data-optimizer-config')||el.hasAttribute('data-agent-config')){inviteAdmin.handleInput(el);return;}if(el.dataset.selectWork){toggleWorkSelection(el.dataset.selectWork);return;}if(el.dataset.estimate){community.change(el);return;}if(el.dataset.option==='complexity'){complexity=el.value;updateParameters();}if(el.dataset.option==='ratio'){applyRatio(el.value);updateParameters();}if(el.dataset.option==='resolution'){stopFollowingReference();const previous=requestedSize();if(el.value==='custom'){if(ratio!=='custom'){lastRatio=ratio;const value=dimensions(previous);if(value)setDimensionValues(value,dimensionLock);}ratio='custom';resolution='custom';}else{ratio=presetRatio();lastRatio=ratio;resolution=el.value;}updateParameters();}if(el.dataset.option==='quality'){quality=el.value;updateParameters();}if(el.id==='image-model'){setModel(el.value);renderWorkspace();}});
+document.addEventListener('input',e=>{if(e.target.matches('#prompt,#brush-size,[data-gif],[data-dimension],[data-option]'))invalidateHandoff();if(['opt-intent','opt-candidate'].includes(e.target.id)){useFeature(getOptimizerReady(),getOptimizer,instance=>instance.input(e.target)).catch(error=>toast(error.message));return;}if(e.target.dataset.factoryField){useFeature(factory,getFactory,instance=>instance.input(e.target)).catch(error=>toast(error.message));return;}if(e.target.dataset.gif){if(e.target.dataset.gif==='frames')frameCount=e.target.valueAsNumber;else frameDurationMs=e.target.valueAsNumber;document.querySelectorAll(`[data-gif=${e.target.dataset.gif}]`).forEach(el=>{if(el!==e.target)el.value=e.target.value;});updateSizeSummary();}if(e.target.dataset.option==='count'){count=e.target.valueAsNumber;document.querySelectorAll('[data-option=count]').forEach(el=>{if(el!==e.target)el.value=e.target.value;});const summary=document.getElementById('summary-count');if(summary)summary.textContent=countError(count)?'数量待设置':count+(outputFormat==='gif'?' 段':' 张');updateSizeSummary();}if(route.startsWith('admin'))useFeature(inviteAdmin,getInviteAdmin,instance=>instance.handleInput(e.target)).catch(error=>toast(error.message));if(e.target.id==='prompt'){setPrompt(e.target.value);syncPrompt();document.getElementById('prompt-error').textContent='';}if(e.target.id==='search'){query=e.target.value;selectedWorks.clear();updateSelection();}if(e.target.id==='brush-size')brushSize=Number(e.target.value);if(e.target.dataset.dimension)editDimensionInput(e.target);});
+document.addEventListener('change',e=>{const el=e.target;if(el.matches('#image-model,[data-option],[data-dimension-lock],[data-dimension]'))invalidateHandoff();if(el.dataset.dimension){editDimensionInput(el,true);return;}if(el.hasAttribute('data-dimension-lock')){toggleDimensionLock(el.checked);return;}if(el.dataset.factoryField){useFeature(factory,getFactory,instance=>instance.input(el)).catch(error=>toast(error.message));return;}if(el.hasAttribute('data-factory-config')||el.hasAttribute('data-optimizer-config')||el.hasAttribute('data-agent-config')){useFeature(inviteAdmin,getInviteAdmin,instance=>instance.handleInput(el)).catch(error=>toast(error.message));return;}if(el.dataset.selectWork){toggleWorkSelection(el.dataset.selectWork);return;}if(el.dataset.estimate){community.change(el);return;}if(el.dataset.option==='complexity'){complexity=el.value;updateParameters();}if(el.dataset.option==='ratio'){applyRatio(el.value);updateParameters();}if(el.dataset.option==='resolution'){stopFollowingReference();const previous=requestedSize();if(el.value==='custom'){if(ratio!=='custom'){lastRatio=ratio;const value=dimensions(previous);if(value)setDimensionValues(value,dimensionLock);}ratio='custom';resolution='custom';}else{ratio=presetRatio();lastRatio=ratio;resolution=el.value;}updateParameters();}if(el.dataset.option==='quality'){quality=el.value;updateParameters();}if(el.id==='image-model'){setModel(el.value);renderWorkspace();}});
 async function handleFiles(files){
   if(busy||referenceLoading||!files.length)return;
   const error=referenceFilesError(files,references.length);if(error){toast(error);return;}
@@ -442,12 +522,12 @@ async function handleFiles(files){
   finally{referenceLoading=false;if(apiSettings.authenticated&&['create','edit'].includes(route))renderWorkspace();}
 }
 document.addEventListener('dragover',e=>{if(['create','edit','factory'].includes(route))e.preventDefault();});
-document.addEventListener('drop',e=>{if(route==='factory'&&apiSettings.authenticated&&e.dataTransfer.files.length){e.preventDefault();factory.files([...e.dataTransfer.files]);return;}if(['create','edit'].includes(route)&&e.dataTransfer.files.length){e.preventDefault();handleFiles([...e.dataTransfer.files]);}});
-document.addEventListener('paste',e=>{if(route==='factory'&&apiSettings.authenticated){const files=[...(e.clipboardData?.items||[])].filter(item=>item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();factory.files(files);}return;}if(['create','edit'].includes(route)){const files=[...(e.clipboardData?.items||[])].filter(item=>item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();handleFiles(files);}}});
-document.addEventListener('submit',e=>{if(e.target.id==='auth-form'){e.preventDefault();authenticateForm(e.target);}if(['account-form','budget-form'].includes(e.target.id)){e.preventDefault();community.submit(e.target);}if(['invite-batch-form','invite-add-form','invite-edit-form','api-key-form','factory-settings-form','optimizer-settings-form','agent-settings-form'].includes(e.target.id)){e.preventDefault();if(apiSettings.role==='admin')inviteAdmin.handleSubmit(e.target);}});
+document.addEventListener('drop',e=>{if(route==='factory'&&apiSettings.authenticated&&e.dataTransfer.files.length){e.preventDefault();useFeature(factory,getFactory,instance=>instance.files([...e.dataTransfer.files])).catch(error=>toast(error.message));return;}if(['create','edit'].includes(route)&&e.dataTransfer.files.length){e.preventDefault();handleFiles([...e.dataTransfer.files]);}});
+document.addEventListener('paste',e=>{if(route==='factory'&&apiSettings.authenticated){const files=[...(e.clipboardData?.items||[])].filter(item=>item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();useFeature(factory,getFactory,instance=>instance.files(files)).catch(error=>toast(error.message));}return;}if(['create','edit'].includes(route)){const files=[...(e.clipboardData?.items||[])].filter(item=>item.type.startsWith('image/')).map(item=>item.getAsFile()).filter(Boolean);if(files.length){e.preventDefault();handleFiles(files);}}});
+document.addEventListener('submit',e=>{if(e.target.id==='auth-form'){e.preventDefault();authenticateForm(e.target);}if(['account-form','budget-form'].includes(e.target.id)){e.preventDefault();community.submit(e.target);}if(['invite-batch-form','invite-add-form','invite-edit-form','api-key-form','factory-settings-form','optimizer-settings-form','agent-settings-form'].includes(e.target.id)){e.preventDefault();if(apiSettings.role==='admin')useFeature(inviteAdmin,getInviteAdmin,instance=>instance.handleSubmit(e.target)).catch(error=>toast(error.message));}});
 modal.addEventListener('cancel',()=>{pendingHandoff=null;optimizer.closed();});
 modal.addEventListener('close',()=>{if(!modal.open){pendingHandoff=null;optimizer.closed();}});
-modal.addEventListener('click',e=>{const button=e.target.closest('[data-opt-direction]');if(button)optimizer.direction(button.dataset.optDirection);});
+modal.addEventListener('click',e=>{const button=e.target.closest('[data-opt-direction]');if(button)useFeature(getOptimizerReady(),getOptimizer,instance=>instance.direction(button.dataset.optDirection)).catch(error=>toast(error.message));});
 modal.addEventListener('click',e=>{if(e.target===modal){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeDialog();}});
 window.addEventListener('hashchange',navigate);
 window.addEventListener('pagehide',saveDraft);
@@ -475,6 +555,7 @@ function setModel(id){
   persist();
 }
 function renderGate(){
+  ensureStyles(['design.css']);
   closeSelectMenu();previewObserver?.disconnect();cancelAnimationFrame(previewFrame);document.body.classList.remove('workspace-view');document.documentElement.classList.remove('workspace-view');
   const registering=authMode==='register';
   app.innerHTML=`<div class="auth-shell"><header class="auth-bar">${brand()}<span class="small muted">给想象，留一个位置。</span></header><main class="main auth-main" id="main"><section class="join-layout"><div class="join-photo"><img src="assets/architecture.jpg" alt="通向大海的粉色拱门"><div class="join-photo-caption"><h2>从一句描述，到一幅画面。</h2><p>生成、修改，也和朋友分享灵感。</p></div></div><div class="join-form-wrap"><nav class="auth-tabs" aria-label="登录或注册"><button data-action="auth-mode" data-mode="login" aria-pressed="${!registering}">登录</button><button data-action="auth-mode" data-mode="register" aria-pressed="${registering}">注册账户</button></nav><h1>${registering?'为灵感安个家':'回到你的创作空间'}</h1><p class="page-sub">${registering?'凭邀请码加入，注册后即可使用全部创作功能。':'使用用户名和密码登录 Ghost Studio。'}</p><form class="join-form" id="auth-form"><div class="form-field"><label for="auth-username">用户名</label><input id="auth-username" name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_]{3,32}" autocomplete="username" placeholder="3–32 位字母、数字或下划线" spellcheck="false"></div>${registering?`<div class="form-field"><label for="auth-display">昵称 · 可选</label><input id="auth-display" name="displayName" maxlength="32" placeholder="分享时展示的名字" autocomplete="nickname"></div>`:''}<div class="form-field"><label for="auth-password">密码</label><input id="auth-password" name="password" type="password" required minlength="10" maxlength="128" autocomplete="${registering?'new-password':'current-password'}" placeholder="至少 10 个字符"></div>${registering?`<div class="form-field"><label for="auth-invite">邀请码</label><input id="auth-invite" name="inviteCode" required maxlength="128" autocomplete="off" placeholder="输入朋友分享的邀请码" spellcheck="false"><p class="hint">每个邀请码仅能注册一个账户，绑定后不能更换。</p></div>`:''}<p class="error-inline" id="auth-error" role="alert">${esc(apiSettings.error)}</p><button class="btn primary wide" type="submit" ${apiSettings.loading?'disabled':''}>${apiSettings.loading?'正在连接…':registering?'注册并开始创作':'登录 Ghost Studio'} ${icon('arrow')}</button></form><p class="join-foot">作品保存在你的账户中，支持跨设备登录。</p></div></section></main></div>`;
@@ -489,8 +570,8 @@ async function apiRequest(path,options={}){
   if(!response.ok){if(response.status===401&&apiSettings.authenticated){resetSession();apiSettings.error='登录已失效，请重新登录。';render();}const error=new Error(data.error?.message||'操作失败，请稍后重试。');error.code=data.error?.code;error.status=response.status;throw error;}
   return data;
 }
-function resetSession(){agentStudio.reset();document.body.classList.remove('agent-view');invalidateHandoff();pendingHandoff=null;workspaceRoute='create';saveDraft();draftOwner=null;pendingDraft=null;draftBaseline='';draftNotice='';missingReferences=0;prompt=architecturePrompt;promptRevision++;ratio=lastRatio='3:2';resolution='standard';setDimensionValues({width:1536,height:1024});quality='快速';count=1;complexity='high';selectedModel='';outputFormat='jpeg';frameCount=GIF_DEFAULTS.frameCount;frameDurationMs=GIF_DEFAULTS.frameDurationMs;draftMode='create';authEpoch++;bootState='ready';apiSettings={authenticated:false,role:null,user:null,enabled:false,models:[],loading:false,error:''};taskCenter.stop();state.works=[];selectedWorks.clear();selectionMode=false;latestSubmission=null;busy=false;referenceLoading=false;bulkBusy=false;clearReferences();community.reset();inviteAdmin.reset();factory.reset();optimizer.reset();selectedId='architecture';closeDialog();}
-function renderBoot(){closeSelectMenu();document.body.classList.remove('workspace-view');document.documentElement.classList.remove('workspace-view');app.innerHTML=`<div class="boot-shell"><header>${brand()}</header><main id="main" class="boot-content" role="status">${bootState==='unavailable'?`<h1>暂时无法连接</h1><p>${esc(apiSettings.error||'请检查网络后重试。')}</p><button class="btn" data-action="retry-session">${icon('refresh')}重新连接</button>`:`<div class="spinner"></div><h1>正在进入创作空间</h1><p>加载你的账户与作品…</p>`}</main></div>`;}
+function resetSession(){agentStudio?.reset();document.body.classList.remove('agent-view');invalidateHandoff();pendingHandoff=null;workspaceRoute='create';saveDraft();draftOwner=null;pendingDraft=null;draftBaseline='';draftNotice='';missingReferences=0;prompt=architecturePrompt;promptRevision++;ratio=lastRatio='3:2';resolution='standard';setDimensionValues({width:1536,height:1024});quality='快速';count=1;complexity='high';selectedModel='';outputFormat='jpeg';frameCount=GIF_DEFAULTS.frameCount;frameDurationMs=GIF_DEFAULTS.frameDurationMs;draftMode='create';authEpoch++;bootState='ready';apiSettings={authenticated:false,role:null,user:null,enabled:false,models:[],loading:false,error:''};taskCenter.stop();state.works=[];selectedWorks.clear();selectionMode=false;latestSubmission=null;busy=false;referenceLoading=false;bulkBusy=false;clearReferences();community.reset();inviteAdmin?.reset();factory?.reset();optimizer.reset();selectedId='architecture';closeDialog();}
+function renderBoot(){ensureStyles(['design.css']);closeSelectMenu();document.body.classList.remove('workspace-view');document.documentElement.classList.remove('workspace-view');app.innerHTML=`<div class="boot-shell"><header>${brand()}</header><main id="main" class="boot-content" role="status">${bootState==='unavailable'?`<h1>暂时无法连接</h1><p>${esc(apiSettings.error||'请检查网络后重试。')}</p><button class="btn" data-action="retry-session">${icon('refresh')}重新连接</button>`:`<div class="spinner"></div><h1>正在进入创作空间</h1><p>加载你的账户与作品…</p>`}</main></div>`;}
 
 async function loadWorks(){
   const revision=worksRevision,works=[];let cursor;
@@ -689,8 +770,8 @@ function taskRowsHTML(){
 }
 function updateTaskUI(){
   if(!apiSettings.authenticated)return;
-  factory.observe(taskCenter.snapshot().tasks);
-  agentStudio.observe(taskCenter.snapshot().tasks);
+  factory?.observe(taskCenter.snapshot().tasks);
+  agentStudio?.observe(taskCenter.snapshot().tasks);
   updatePreviewStatus();
   const reset=document.querySelector('.reset-workspace');if(reset){reset.disabled=busy||referenceLoading;reset.title=reset.disabled?'正在提交或读取参考图，完成后可重置':'清空提示词、参考图和预览，恢复默认生成参数';}
   const button=document.querySelector('.task-center-button');if(button){button.innerHTML=taskButtonHTML();button.setAttribute('aria-label',`打开任务中心，${taskCenter.snapshot().totalActiveCount} 个任务执行中`);}
@@ -707,7 +788,7 @@ async function finishTasks(tasks){
   try{
     if(tasks.some(task=>task.workIds.length||task.kind==='agent'&&task.model.startsWith('gpt-image')))await loadWorks();
     if(epoch!==authEpoch)return;
-    if(tasks.some(task=>task.kind==='analysis'))await factory.finished(tasks);
+    if(tasks.some(task=>task.kind==='analysis')){const instance=await getFactory();if(epoch!==authEpoch)return;await instance.finished(tasks);}
     if(epoch!==authEpoch)return;
     const latest=tasks.find(task=>task.id===latestSubmission?.id);
     const work=latest?.workIds.map(id=>state.works.find(w=>w.id===id)).find(Boolean);
@@ -720,7 +801,7 @@ async function finishTasks(tasks){
   }catch(error){if(epoch===authEpoch)toast(error.message);}
 }
 async function cancelAnalysisTask(id,button){button.disabled=true;try{const result=await apiRequest('prompt-factory/'+id+'/cancel',{method:'POST',body:'{}'});taskCenter.add(result);await taskCenter.refresh();toast(result.state==='done'?'反推已完成，结果已保存。':activeTask(result)?result.notice||'正在停止反推…':'已停止反推。');}catch(error){toast(error.message);}finally{button.disabled=false;}}
-async function showTaskResults(id){try{const task=taskCenter.snapshot().tasks.find(task=>task.id===id);if(!task)return;if(task.projectId){closeDialog();const hash='#agent?project='+task.projectId;if(location.hash===hash)render();else location.hash=hash;return;}if(task.kind==='analysis'){closeDialog();await factory.open(id);if(route==='factory')renderFactory();else location.hash='factory';return;}await loadWorks();const work=task.workIds.map(id=>state.works.find(w=>w.id===id)).find(Boolean);if(!work){toast('这组作品已删除。');return;}selectedId=work.id;latestSubmission=null;previewSource=false;drawing=false;closeDialog();if(route==='create')renderWorkspace();else location.hash='create';}catch(error){toast(error.message);}}
+async function showTaskResults(id){try{const task=taskCenter.snapshot().tasks.find(task=>task.id===id);if(!task)return;if(task.projectId){closeDialog();const hash='#agent?project='+task.projectId;if(location.hash===hash)render();else location.hash=hash;return;}if(task.kind==='analysis'){closeDialog();await (await getFactory()).open(id);if(route==='factory')renderFactory();else location.hash='factory';return;}await loadWorks();const work=task.workIds.map(id=>state.works.find(w=>w.id===id)).find(Boolean);if(!work){toast('这组作品已删除。');return;}selectedId=work.id;latestSubmission=null;previewSource=false;drawing=false;closeDialog();if(route==='create')renderWorkspace();else location.hash='create';}catch(error){toast(error.message);}}
 window.addEventListener('focus',()=>{if(apiSettings.authenticated)taskCenter.refresh();});
 document.addEventListener('visibilitychange',()=>{if(apiSettings.authenticated)taskCenter.refresh();});
 
@@ -729,6 +810,8 @@ function toggleWorkSelection(id){if(bulkBusy||!selectionMode)return;if(selectedW
 async function bulkAction(action){
   if(bulkBusy||!selectedWorks.size)return;
   const works=filteredWorks().filter(work=>selectedWorks.has(work.id));if(!works.length)return;
+  let processSelected,downloadArchive;
+  try{({processSelected,downloadArchive}=await getBulkActions());}catch(error){toast(error.message);return;}
   const epoch=authEpoch;bulkBusy=true;renderLibrary();
   try{
     if(action==='download'){
