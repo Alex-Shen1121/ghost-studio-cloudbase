@@ -7,7 +7,7 @@ import { AGENT_IMAGE_BYTE_BUDGET, loadAgentImages } from '../server/agent-model.
 import { reserveTask } from '../server/tasks.mjs';
 import { databaseEnvironment, closeTestDatabases } from './database-fixture.mjs';
 import { createAgentAdmin } from '../public/optimizer-admin.mjs';
-import { createTaskCenter } from '../public/tasks.mjs';
+import { createTaskCenter, taskCost, taskLabel, taskStage } from '../public/tasks.mjs';
 import { defaultImageOptions, estimateShots, missingSummaries, recommendationLimit, shotStatus } from '../public/agent-options.mjs';
 import { analysisCost, analysisEfforts } from '../public/factory-options.mjs';
 import { optimizerLimits } from '../public/optimizer-options.mjs';
@@ -128,6 +128,52 @@ test('后台只允许管理员从密钥目录保存 Agent 配置，任务用提�
   assert.equal(calls[1].body.reasoning.effort, update.effort);
   assert.equal((await api('budget')).imageCount, 0);
   assert.ok((await api('budget')).spentUsd > 0);
+});
+
+test('Agent project.ui 状态按账户和项目隔离，版本冲突与图片内容均被拒绝，旧项目可补写状态', async t => {
+  const { env, api, admin, member, create } = await setup(t);
+  let project = await create();
+  const owner = (await api('session')).user.id;
+  const state = { layout: 'B', draft: { text: '保留草稿', source: 'work-id' }, canvas: { zoom: 1.2, offsets: [['work-id', { x: 20, y: 30 }]] } };
+  const saved = await api('agent/' + project.id, { action: 'state', revision: project.revision, value: state });
+  assert.equal(saved.project.ui.layout, 'B');
+  assert.equal(saved.state.draft.text, '保留草稿');
+  assert.notEqual(saved.revision, project.revision);
+  project = await api('agent/' + project.id);
+  assert.equal(project.ui.canvas.offsets[0][0], 'work-id');
+  await api('agent/' + project.id, { action: 'state', revision: 'stale-revision', value: state }, member, 'POST', 409);
+  await api('agent/' + project.id, { action: 'state', revision: project.revision, value: { draft: { image: 'data:image/png;base64,敏感内容' } } }, member, 'POST', 400);
+  await api('agent/' + project.id, { action: 'state', revision: project.revision, value: state }, admin, 'POST', 404);
+
+  const key = `projects/${owner}/${project.id}.json`, file = await env.BUCKET.get(key), legacy = await file.json();
+  legacy.ui = { layout: 'B', draft: { image: 'data:image/png;base64,旧敏感内容' } };
+  assert.ok(await env.BUCKET.put(key, JSON.stringify(legacy), { onlyIf: { etagMatches: file.etag } }));
+  project = await api('agent/' + project.id);
+  assert.deepEqual(project.ui, { version: 1 });
+  const migrated = await api('agent/' + project.id, { action: 'state', revision: project.revision, state: { layout: 'C' } });
+  assert.equal(migrated.project.ui.layout, 'C');
+
+  const accountState = await api('agent/state', { revision: null, state: { draft: { text: '账户草稿' } } }, member, 'POST');
+  assert.equal((await api('agent/state')).state.draft.text, '账户草稿');
+  await api('agent/state', { revision: null, state: { draft: { text: '覆盖' } } }, member, 'POST', 409);
+  assert.equal(accountState.state.draft.text, '账户草稿');
+});
+
+test('Agent 生图记录 attempt、血缘和费用授权，并把血缘写入作品', async t => {
+  const { api, create, send, command, work, read } = await setup(t);
+  let project = await send(await create());
+  project = await command(project, 'generate', { scope: 'main', confirm: true });
+  await work();
+  project = await read(project);
+  const job = project.run.jobs.find(item => item.kind === 'image');
+  assert.equal(job.attempts.length, 1);
+  assert.equal(job.attempts[0].status, 'succeeded');
+  assert.equal(project.attempts.find(item => item.jobId === job.id).id, job.attempts[0].id);
+  assert.equal(project.lineage.some(item => item.jobId === job.id), true);
+  assert.equal(project.feeAuthorizations.find(item => item.requestId === job.id).attemptId, job.attempts[0].id);
+  const works = (await api('works')).works;
+  assert.equal(works[0].lineage.jobId, job.id);
+  assert.equal(works[0].lineage.feeAuthorizationId, job.feeAuthorizationId);
 });
 
 test('项目、参考图、会话和版本按账户隔离，编辑计划带版本条件，主图确认后再扩图', async t => {
@@ -331,6 +377,37 @@ test('后台视图和普通生图名额互相独立，未知价格不伪造估�
   assert.equal(center.snapshot().totalActiveCount, 2);
   assert.equal(estimateShots(plan.shots, modelCapabilities('gpt-image-unknown'), 'high'), null);
   assert.ok(estimateShots(plan.shots, modelCapabilities(imageModel), 'high') > 0);
+});
+
+test('任务快照兼容旧字段并展示阶段、费用状态和候选到达通知', async () => {
+  let rows = [
+    { id: 'agent-plan', kind: 'agent', state: 'queued', phase: 'planning', progress: '0/8', workIds: [] },
+    { id: 'agent-main', kind: 'agent', state: 'running', phase: 'main_visual', costUsd: 0.012, workIds: [] },
+    { id: 'agent-derivative', kind: 'agent', state: 'running', phase: 'derivatives', billingState: 'in_flight', workIds: [] },
+    { id: 'image-failed', kind: 'image', state: 'failed', workIds: [], error: '模拟失败' },
+  ];
+  const arrivals = [];
+  const center = createTaskCenter({
+    request: async () => ({ tasks: structuredClone(rows), maxActive: 3 }),
+    onCandidate: async tasks => arrivals.push(...tasks),
+    schedule() {},
+    cancel() {},
+  });
+  await center.start();
+  const first = center.snapshot().tasks;
+  assert.equal(taskStage(first[0]), '计划');
+  assert.equal(taskLabel(first[0]), '排队中 · 计划');
+  assert.equal(taskLabel(first[1]), '正在创作 · 主视觉');
+  assert.equal(taskCost(first[1]).state, 'known');
+  assert.equal(first[1].costLabel, '$0.012');
+  assert.match(first[2].costLabel, /计费处理中/);
+  assert.match(first[3].notice, /费用未知/);
+
+  rows = [{ ...rows[2], candidateCount: 3 }];
+  await center.refresh();
+  assert.equal(arrivals.length, 1);
+  assert.match(arrivals[0].candidateNotice, /3 张候选图已到达/);
+  assert.equal(center.snapshot().tasks[0].candidateCount, 3);
 });
 
 test('计划校验失败保留原内容，错误参考图、越权参数和重复提交不触发生成', async t => {

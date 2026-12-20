@@ -13,7 +13,7 @@ function presetRatio(model, size) {
 // 每次打开确认框都从计划或所选版本重新初始化。切换节点只换可见面板，不丢失其他节点的输入。
 export function mountParameters(container, entries, { models, modelName, qualityName, money, esc }, onUpdate) {
   const modelById = id => models.find(model => model.id === id);
-  const rows = entries.map(({ index, name, defaults, count }) => {
+  const rows = entries.map(({ index, name, defaults, count, fallback }) => {
     const model = modelById(defaults.model);
     const size = defaults.size || model?.sizes[defaults.ratio];
     const { width, height } = dimensions(size) || {};
@@ -21,7 +21,7 @@ export function mountParameters(container, entries, { models, modelName, quality
     const preset = model && defaults.ratio !== 'custom' && sizePresets(model, ratio).find(item => item.size === size);
     return { index, name, count, model, modelId: defaults.model, quality: defaults.quality,
       complexity: defaults.complexity || 'high', ratio, resolution: preset?.id || 'custom',
-      width, height, lock: aspect(width, height), note: '' };
+      width, height, lock: aspect(width, height), note: fallback ? '沿用上次失败批次确认的参数' : '' };
   });
   const initial = rows.map(row => ({ ...row }));
   const option = (value, label, current) => `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(label)}</option>`;

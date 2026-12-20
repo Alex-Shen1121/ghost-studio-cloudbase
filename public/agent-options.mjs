@@ -27,7 +27,9 @@ export function defaultImageOptions(models, preferred) {
   const model = models.find(row => row.id === DEFAULT_IMAGE_MODEL) || models.find(row => row.id === preferred) || models[0];
   return { imageModel: model?.id || '', quality: model?.qualities.includes('high') ? 'high' : model?.qualities[0], autoReview: false };
 }
-export function outputDefaults(shot, settings, version) {
+export function outputDefaults(shot, settings, version, failedJob) {
+  // 失败任务仍保留确认时的参数快照。补做必须先复用这份快照，页面确认时再允许修改。
+  if (failedJob?.state === 'failed' && failedJob.output) return { ...failedJob.output };
   if (version) return { model: version.model, quality: version.quality, ratio: version.customSize ? 'custom' : version.ratio,
     size: version.size, complexity: version.complexity ?? undefined };
   return shot.plannedOutput || { model: settings.imageModel, quality: settings.quality, ratio: shot.ratio };

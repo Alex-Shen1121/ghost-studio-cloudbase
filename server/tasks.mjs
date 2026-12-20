@@ -30,7 +30,7 @@ export function publicTask(task) {
     count: ['agent', 'analysis'].includes(task.kind) ? 0 : task.count || task.result?.works?.length || 1,
     outputFormat: task.outputFormat || first?.outputFormat || 'jpeg',
     workIds: (task.result?.works || []).map(work => work.id),
-    error: task.state === 'failed' ? task.message || '这次任务未能完成，请检查作品后重新提交。' : null,
+    error: ['failed', 'unknown'].includes(task.state) ? task.message || (task.state === 'unknown' ? '任务状态暂未确认，请先核对用量后再操作。' : '这次任务未能完成，请检查作品后重新提交。') : null,
   };
 }
 
@@ -50,6 +50,7 @@ export async function listTasks(bucket, owner) {
   const tasks = await Promise.all(rows.map(async row => {
     let task = { ...row.data, id: row.id };
     if (task.kind === 'agent') {
+      if (task.state === 'unknown') return { ...publicTask(task), revision: row.etag };
       if (isActiveTask(task) && task.expires <= Date.now()) return publicTask({ ...task, state: 'failed', message: '任务已超时，请进入项目核对结果。' });
       return { ...publicTask(task), revision: row.etag };
     }

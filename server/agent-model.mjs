@@ -25,7 +25,9 @@ async function openai(key, payload) {
     });
     data = await response.json();
   } catch {
-    throw new ApiError(502, 'agent_connection', signal.aborted ? 'Agent 等待超时，未自动重发请求。' : 'Agent 连接中断，未自动重发请求。');
+    const error = new ApiError(502, signal.aborted ? 'agent_timeout' : 'agent_connection', signal.aborted ? 'Agent 等待超时，未自动重发请求。' : 'Agent 连接中断，未自动重发请求。');
+    error.uncertain = Boolean(payload);
+    throw error;
   }
   if (response.ok) return data;
   if (response.status === 401) throw new ApiError(502, 'invalid_api_key', '密钥验证失败，请联系管理员。');
@@ -88,6 +90,9 @@ function readOutput(data) {
   if (data?.status === 'incomplete') {
     const reason = data.incomplete_details?.reason === 'max_output_tokens' ? '输出达到长度上限' : '模型未完成输出';
     throw new ApiError(502, 'agent_incomplete', reason + '，已保留原计划和成图，未自动重发。');
+  }
+  if (!['completed', 'incomplete', 'failed', 'cancelled'].includes(data?.status)) {
+    throw new ApiError(502, 'agent_response_unknown', 'Agent 响应状态暂未确认，已保留原计划和成图，未自动重发。');
   }
   if (data?.status !== 'completed' || !Array.isArray(data.output)) throw invalid();
   const content = data.output.filter(row => row.type === 'message').flatMap(row => row.content || []);
@@ -229,7 +234,7 @@ function selectionInput(project, job) {
   return { context, photos, instructions, name: 'agent_' + job.kind, schema, parse };
 }
 
-export async function askAgent(env, owner, project, job) {
+export async function askAgent(env, owner, project, job, options = {}) {
   const { model, effort } = project.run.config;
   if (!analysisEfforts(model).includes(effort)) throw unavailable();
   const { context, photos, instructions, name, schema, parse } = ['recommend', 'summary'].includes(job.kind)
@@ -242,8 +247,14 @@ export async function askAgent(env, owner, project, job) {
     instructions, input: [{ role: 'user', content }],
     text: { format: { type: 'json_schema', name, strict: true, schema } },
   });
+  const attempt = options.attempt || job.attempts?.at(-1) || {};
   const usage = { kind: 'agent_' + job.kind, model, effort, count: 0, usage: data.usage || null,
-    costUsd: analysisCost(model, data.usage), pricingDate: ANALYSIS_PRICING_DATE, startedAt: job.started, timestamp: Date.now() };
+    costUsd: analysisCost(model, data.usage), pricingDate: ANALYSIS_PRICING_DATE, startedAt: job.started, timestamp: Date.now(),
+    provider: attempt.provider || 'openai.responses', requestId: job.id, runId: attempt.runId || project.run?.id || null,
+    nodeId: attempt.nodeId || job.nodeId || job.id, attemptId: attempt.id || null,
+    upstreamResponseId: data.id || data.response_id || null, responseStatus: data.status || null,
+    feeAuthorization: { id: attempt.id ? `fee-${attempt.id}` : `fee-${job.id}`, status: Number.isFinite(analysisCost(model, data.usage)) ? 'authorized' : 'unpriced', requestId: job.id },
+  };
   await env.BUCKET.put(`usage/${owner}/${job.id}.json`, JSON.stringify(usage), { onlyIf: { etagDoesNotMatch: '*' } });
   return parse(readOutput(data));
 }

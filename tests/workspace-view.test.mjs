@@ -1595,17 +1595,18 @@ test('Agent 精修继承自定义尺寸，切换固定尺寸模型后不提交�
   assert.equal(posts[0].action, 'edit');
 });
 
-async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUpload, prepareImage, direct } = {}) {
+async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUpload, prepareImage, direct, mobile = false, candidates } = {}) {
   const { window: w } = new JSDOM('<main></main>', { url: 'https://workspace.test/#agent', pretendToBeVisual: true });
-  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  w.matchMedia = () => ({ matches: mobile, addEventListener() {}, removeEventListener() {} });
   w.ResizeObserver = class { observe() {} disconnect() {} };
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   w.HTMLElement.prototype.scrollIntoView = function () {};
   const host = w.document.querySelector('main'), messages = [], requests = [];
   const version = { ...works[0], quality: 'high', size: '1536x1024' };
+  const shot = { name: '海报', ratio: '3:2', prompt: '竖版海报', versions: [version], current: version.id, ...(candidates ? { candidates } : {}) };
   const project = { id: 'paste-test-project', title: '测试项目', revision: 'first', refs, planVersion: 1,
-    shots: [{ name: '海报', ratio: '3:2', prompt: '竖版海报', versions: [version], current: version.id }],
+    shots: [shot],
     messages: [{ role: 'user', text: '设计海报', refs: [...refs] }], fees: { chat: 0, image: 0, review: 0 },
     settings: { imageModel: models[0].id, quality: 'high' } };
   const config = { model: 'gpt-6.2-sol', effort: 'medium' };
@@ -1651,6 +1652,32 @@ async function referenceStudio(t, { refs = [], busy = false, onUpload, afterUplo
   };
   return { w, find, transfer, file, openEdit, requests, messages };
 }
+
+test('Agent 移动视图的画布、候选和任务入口保持键盘焦点与返回路径', async t => {
+  const candidates = { id: 'keyboard-batch', requested: 2, returned: 2, items: works.slice(0, 2) };
+  const { w, find } = await referenceStudio(t, { mobile: true, candidates });
+  const shadow = w.document.querySelector('main').shadowRoot;
+  assert.ok(find('.mobile-tabs'));
+  const node = find('.batch-node');
+  assert.equal(node.tagName, 'BUTTON');
+  assert.equal(node.tabIndex, 0);
+  node.focus();
+  assert.equal(shadow.activeElement, node);
+  node.click();
+  const candidate = find('.pick-image');
+  assert.equal(candidate.tagName, 'BUTTON');
+  assert.equal(candidate.getAttribute('aria-pressed'), 'false');
+  assert.ok(candidate.getAttribute('aria-label'));
+  candidate.focus();
+  assert.equal(shadow.activeElement, candidate);
+  candidate.click();
+  assert.equal(candidate.getAttribute('aria-pressed'), 'true');
+  find('[data-act=close]').click();
+  find('[data-act=full]').click();
+  assert.ok(find('.workspace').classList.contains('focus'));
+  shadow.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(find('.workspace').classList.contains('focus'), false);
+});
 
 test('Agent 粘贴兼容两种图片来源，同一文件不重复上传，文字照常粘贴，缩略图可逐张移除', async t => {
   const { w, find, transfer, file, requests } = await referenceStudio(t);
@@ -1974,4 +2001,81 @@ test('Agent 直传失败先回查，仅在存储端明确缺失时走原通道�
   assert.ok(!requests[2].preferDirect);
   assert.equal(new Set(requests.slice(0, 3).map(item => item.requestId)).size, 1);
   assert.equal(requests.at(-1).instruction, '只调整背景');
+});
+
+test('Agent 失败补做沿用失败批次参数和数量，确认前可调整且不自动提交', async t => {
+  const id = 'agent-failed-retry-1';
+  const output = { model: models[0].id, quality: 'medium', ratio: '16:9', size: '1792x1008', complexity: 'low' };
+  const project = { id, title: '失败补做', shots: [{ name: '主视觉', prompt: '海报', ratio: '4:5', versions: [], error: '保存失败' }],
+    messages: [{ role: 'user', text: '做一张海报' }], revision: 'failed', planVersion: 1, refs: [],
+    settings: { imageModel: models[1].id, quality: 'high' }, fees: { image: .12, chat: 0, review: 0 },
+    activity: { state: 'failed', message: '图片保存失败' }, run: { action: 'generate', jobs: [{ index: 0, kind: 'image', state: 'failed', count: 4, output, error: '图片保存失败' }] } };
+  const { w } = setup(t, { handler: path => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path === '/api/agent/' + id) return Response.json(project);
+  } });
+  w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => w.document.querySelector('[data-action=agent-open]'));
+  w.document.querySelector('[data-action=agent-open]').click();
+  const find = selector => w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => find('.canvas-foot [data-act=generate]'));
+  find('.canvas-foot [data-act=generate]').click();
+  await until(() => find('dialog[open] #imageParameters'));
+  assert.equal(find('[data-output=model]').value, output.model);
+  assert.equal(find('[data-output=quality]').value, output.quality);
+  assert.equal(find('[data-output=complexity]').value, output.complexity);
+  assert.equal(find('[data-output=count]').value, '4');
+  assert.match(find('dialog').textContent, /失败批次确认的模型、画质、尺寸、比例、数量和复杂度/);
+  assert.equal(w.document.querySelectorAll('#agent-studio').length, 1);
+});
+
+test('Agent 草稿与布局按账户和项目恢复，候选迟到显示横幅且不抢弹窗焦点', async t => {
+  const id = 'agent-ui-state-1', version = { ...works[0], quality: 'high', size: '1536x1024' };
+  const project = { id, title: '状态恢复', shots: [{ name: '主视觉', prompt: '海报', ratio: '3:2', versions: [version], current: version.id }],
+    messages: [{ role: 'user', text: '做一张海报' }], revision: 'ready', planVersion: 1, refs: [],
+    settings: { imageModel: models[0].id, quality: 'high' }, fees: { image: 0, chat: 0, review: 0 } };
+  const handler = path => {
+    if (path === '/api/agent') return Response.json({ projects: [{ id }], config: { model: 'gpt-6.2-sol', effort: 'medium' } });
+    if (path === '/api/tasks' && project.activity) return Response.json({ tasks: [{ ...project.activity, kind: 'agent', projectId: id, revision: project.revision }] });
+    if (path === '/api/agent/' + id) return Response.json(project);
+  };
+  const first = setup(t, { handler });
+  first.w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => first.w.document.querySelector('[data-action=agent-open]'));
+  first.w.document.querySelector('[data-action=agent-open]').click();
+  const findFirst = selector => first.w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => findFirst('#words'));
+  findFirst('#words').value = '保留这个草稿';
+  findFirst('#words').dispatchEvent(new first.w.Event('input', { bubbles: true }));
+  findFirst('.view-switch [data-v=B]').click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const restored = setup(t, { handler, storage: storageSnapshot(first.w) });
+  restored.w.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  await until(() => restored.w.document.querySelector('[data-action=agent-open]'));
+  restored.w.document.querySelector('[data-action=agent-open]').click();
+  const findRestored = selector => restored.w.document.querySelector('#agent-studio')?.shadowRoot.querySelector(selector);
+  await until(() => findRestored('#words'));
+  assert.equal(findRestored('#words').value, '保留这个草稿');
+  assert.equal(findRestored('.view-switch .current').dataset.v, 'B');
+
+  project.activity = { id: 'candidate-task', projectId: id, state: 'running', started: 1 };
+  project.run = { action: 'reroll', jobs: [{ index: 0, kind: 'image', state: 'running', count: 3 }] };
+  project.revision = 'running';
+  await restored.app.taskCenter.refresh();
+  const root = restored.w.document.querySelector('#agent-studio').shadowRoot;
+  root.querySelector('#words').focus();
+  root.querySelector('#words').value = '用户正在继续输入';
+  root.querySelector('#words').dispatchEvent(new restored.w.Event('input', { bubbles: true }));
+  project.shots[0].candidates = { id: 'late-batch', requested: 3, items: works.slice(1, 4) };
+  project.run.jobs[0].state = 'done';
+  project.activity.state = 'done';
+  project.revision = 'candidate';
+  await restored.app.taskCenter.refresh();
+  await until(() => root.querySelector('.candidate-notice'));
+  assert.equal(root.querySelector('dialog[open]'), null);
+  assert.match(root.querySelector('.candidate-notice').textContent, /打开选图/);
+  assert.equal(root.activeElement?.id, 'words');
+  root.querySelector('.candidate-notice [data-act=openCandidates]').click();
+  await until(() => root.querySelector('dialog[open] .pick-panel'));
+  assert.equal(root.querySelector('.candidate-notice'), null);
 });

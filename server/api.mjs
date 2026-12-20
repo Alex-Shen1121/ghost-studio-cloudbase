@@ -417,7 +417,7 @@ export async function handleApi(request, env) {
     }
     configured(env);
     const owner = session.id;
-    const agent = /^\/api\/agent(?:\/([a-zA-Z0-9_-]{12,80}))?$/.exec(url.pathname);
+    const agent = /^\/api\/agent(?:\/(state|[a-zA-Z0-9_-]{12,80}))?$/.exec(url.pathname);
     if (agent && ['GET', 'POST'].includes(request.method)) {
       const getModels = async () => {
         const key = await activeApiKey(env);

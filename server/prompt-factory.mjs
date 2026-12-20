@@ -14,6 +14,17 @@ const submissionKey = (env,owner,id) => createHmac('sha256',env.SESSION_SECRET |
   .update(JSON.stringify(['prompt-factory',owner,id])).digest('hex');
 const unknownSubmissionMessage = '反推提交状态暂未确认，已禁止自动重试，请先核对上游用量或联系管理员处理。';
 const uncertainSubmission = error => !error?.code || ['analysis_request_timeout','analysis_connection','analysis_response_unreadable','invalid_background_response'].includes(error.code);
+const createAttempt = (task, status = 'submitting') => ({
+  id: crypto.randomUUID(), requestId: task.id, runId: task.id, nodeId: 'analysis', jobId: task.id,
+  provider: 'openai.responses.background', status, upstreamResponseId: task.responseId || null,
+  startedAt: Date.now(), completedAt: null, retryCount: Number(task.retryCount) || 0, retries: Number(task.retryCount) || 0,
+});
+function updateAttempt(task, patch) {
+  const attempt = task.attempts?.at(-1);
+  if (!attempt) return;
+  Object.assign(attempt, patch);
+  if (patch.status && ['succeeded', 'failed', 'unknown', 'cancelled'].includes(patch.status)) attempt.completedAt ||= Date.now();
+}
 export const FACTORY_INSTRUCTIONS=`你是一名视觉分析师与图片生成提示词编辑。依据用户上传的原图，用简体中文写出详细、分章节、可以直接用于重建画面的生图提示词。输出规定的 JSON；每个字段是对应章节的完整正文，服务端会原样拼接章节，不能另写一段压缩摘要。
 
 goal｜任务目标：简要说明图片用途和视觉重点。用户补充用途优先；没有指定时标明用途属于推测。这里是分析备注，最终六章正文仍须自足，尤其在风格章节明确作品类型与用途。
@@ -127,7 +138,7 @@ export async function submitAnalysis(env,owner,input,timing={}){
   const fileBytes=bytes.length;
   const metadata={mime,width:input.width,height:input.height,name:typeof input.name==='string'?input.name.slice(0,160):'上传的原图',fileBytes};
   const release=await reserveTask(env.BUCKET,owner,input.requestId,{kind:'analysis',lifetime:ANALYSIS_LIFETIME}),started=Date.now();
-  const task={id:input.requestId,kind:'analysis',analysisMode:'background',leaseToken:release.token,submissionKey:submissionKey(env,owner,input.requestId),state:'queued',started,expires:started+TASK_LIFETIME,model:config.model,effort:config.effort,count:0,notes:{goal:input.goal?.trim()||'',constraints:input.constraints?.trim()||''},prompt:input.goal?.trim()||'从原图反推提示词',source:metadata};
+  const task={id:input.requestId,kind:'analysis',analysisMode:'background',leaseToken:release.token,submissionKey:submissionKey(env,owner,input.requestId),state:'queued',started,expires:started+TASK_LIFETIME,model:config.model,effort:config.effort,count:0,attempts:[],notes:{goal:input.goal?.trim()||'',constraints:input.constraints?.trim()||''},prompt:input.goal?.trim()||'从原图反推提示词',source:metadata};
   try{
     if(!direct){
       await env.BUCKET.put(key,bytes,{httpMetadata:{contentType:mime}});
@@ -153,8 +164,13 @@ function terminalResult(task,data){
     if(data.status!=='completed')throw new ApiError(502,'analysis_failed','OpenAI 后台分析未能完成，请稍后再试。');
     let parsed;try{parsed=JSON.parse(content.filter(item=>item.type==='output_text').map(item=>item.text).join(''));}catch{throw new ApiError(502,'invalid_analysis','未能读取图片分析结果，请重新分析。');}
     const analysis=validateAnalysis(parsed);
-    return {...base,prompt:analysis.title,state:'done',result:{analysis,costUsd:analysisCost(task.model,data.usage),analysisId:task.id}};
-  }catch(error){return {...base,state:'failed',code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能完成，请稍后再试。'};}
+    updateAttempt(base, { status: 'succeeded', upstreamResponseId: data.id || base.responseId || null, responseStatus: data.status });
+    return {...base,prompt:analysis.title,state:'done',result:{analysis,costUsd:analysisCost(task.model,data.usage),analysisId:task.id,
+      lineage:{version:1,runId:task.id,nodeId:'analysis',requestId:task.id,model:task.model,inputSnapshot:{source:task.source,notes:task.notes},output:{analysisId:task.id},feeAuthorizationId:task.feeAuthorization?.id || null,createdAt:task.started}}};
+  }catch(error){
+    updateAttempt(base, { status: 'failed', error: error.code || 'internal_error', upstreamResponseId: data.id || base.responseId || null, responseStatus: data.status });
+    return {...base,state:'failed',code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能完成，请稍后再试。'};
+  }
 }
 async function cleanupResponse(env,owner,task){
   try{
@@ -167,7 +183,9 @@ async function cleanupResponse(env,owner,task){
 }
 async function saveTerminal(env,owner,task,data){
   const costUsd=analysisCost(task.model,data.usage);
-  const saved=await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:ANALYSIS_PRICING_DATE}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
+  const attempt=task.attempts?.at(-1), feeAuthorization=attempt?{id:`fee-${attempt.id}`,status:Number.isFinite(costUsd)?'authorized':'unpriced',requestId:task.id}:null;
+  if (feeAuthorization) task.feeAuthorization = feeAuthorization;
+  const saved=await env.BUCKET.put(`usage/${owner}/${task.id}.json`,JSON.stringify({kind:'analysis',model:task.model,usage:data.usage||null,count:0,startedAt:task.started,timestamp:Date.now(),costUsd,pricingDate:ANALYSIS_PRICING_DATE,provider:'openai.responses.background',requestId:task.id,runId:task.id,nodeId:'analysis',attemptId:attempt?.id||null,upstreamResponseId:data.id||task.responseId||null,responseStatus:data.status||null,feeAuthorization}),{onlyIf:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
   if(!saved&&!await env.BUCKET.get(`usage/${owner}/${task.id}.json`))throw new Error('分析用量尚未保存。');
   const completed=terminalResult(task,data);await writeTask(env.BUCKET,owner,completed);
   return cleanupResponse(env,owner,completed);
@@ -175,12 +193,13 @@ async function saveTerminal(env,owner,task,data){
 async function executeAnalysis(env,owner,input,task){
   let submissionStarted=false;
   try{
-    task={...task,state:'submitting',submittingAt:Date.now(),nextPollAt:Date.now()+ANALYSIS_SUBMIT_GRACE};
+    task={...task,state:'submitting',submittingAt:Date.now(),nextPollAt:Date.now()+ANALYSIS_SUBMIT_GRACE,attempts:[...(task.attempts||[]),createAttempt(task)]};
     await writeTask(env.BUCKET,owner,task);
     // 上游是否真正支持该幂等键需在隔离环境核实。即使不支持，本地 submitting 状态也禁止重复付费提交。
     submissionStarted=true;
     const data=await openai(env,'/responses',{model:task.model,reasoning:{effort:task.effort},instructions:FACTORY_INSTRUCTIONS,input:[{role:'user',content:[{type:'input_text',text:`原图尺寸：${task.source.width}×${task.source.height}。\n用户补充用途：${input.goal?.trim()||'未指定，请依据画面合理推测并标注'}\n用户补充约束：${input.constraints?.trim()||'未指定，请总结必须保留和应避免的内容'}`},{type:'input_image',image_url:input.image,detail:'high'}]}],text:{format:{type:'json_schema',name:'image_prompt_analysis',strict:true,schema:ANALYSIS_SCHEMA}},max_output_tokens:32768,background:true,store:true,safety_identifier:owner},'POST',{idempotencyKey:task.submissionKey});
     if(data.id&&RESPONSE_ID.test(data.id))task.responseId=data.id;
+    updateAttempt(task,{upstreamResponseId:task.responseId||null,responseStatus:data.status||null,status:['queued','in_progress'].includes(data.status)?'submitted':'succeeded'});
     task.expires=task.started+ANALYSIS_LIFETIME;
     if(['queued','in_progress'].includes(data.status)){
       if(!task.responseId)throw new ApiError(502,'invalid_background_response','分析服务没有返回后台任务编号，请联系管理员。');
@@ -190,8 +209,9 @@ async function executeAnalysis(env,owner,input,task){
     await saveTerminal(env,owner,task,data);
   }catch(error){
     // 已取得任务编号时只恢复查询，不再次创建请求，也不把同步异常当成模型失败。
-    if(task.responseId){await writeTask(env.BUCKET,owner,{...task,state:'running',syncMessage:'后台任务已提交，结果保存暂未完成，稍后将继续同步。',nextPollAt:Date.now()+10000}).catch(()=>{});return;}
-    if(submissionStarted&&uncertainSubmission(error)){await writeTask(env.BUCKET,owner,{...task,state:'unknown',code:'analysis_submit_unknown',syncMessage:unknownSubmissionMessage,message:unknownSubmissionMessage,nextPollAt:0}).catch(()=>{});return;}
+    if(task.responseId){updateAttempt(task,{status:'submitted',upstreamResponseId:task.responseId});await writeTask(env.BUCKET,owner,{...task,state:'running',syncMessage:'后台任务已提交，结果保存暂未完成，稍后将继续同步。',nextPollAt:Date.now()+10000}).catch(()=>{});return;}
+    if(submissionStarted&&uncertainSubmission(error)){updateAttempt(task,{status:'unknown',error:error.code||'unknown'});const attempt=task.attempts?.at(-1);if(attempt)task.feeAuthorization={id:`fee-${attempt.id}`,status:'pending',requestId:task.id,costUsd:null,authorizedAt:Date.now(),chargeEventId:null};await writeTask(env.BUCKET,owner,{...task,state:'unknown',code:'analysis_submit_unknown',syncMessage:unknownSubmissionMessage,message:unknownSubmissionMessage,nextPollAt:0}).catch(()=>{});return;}
+    updateAttempt(task,{status:'failed',error:error.code||'internal_error'});
     await writeTask(env.BUCKET,owner,{...task,state:'failed',completed:Date.now(),code:error.code||'internal_error',message:error instanceof ApiError?error.message:'图片分析未能提交，请稍后再试。'}).catch(()=>{});
     await releaseAnalysisTask(env.BUCKET,owner,task).catch(()=>{});
   }
@@ -235,11 +255,13 @@ export async function synchronizeAnalysis(env,owner,id,{cancel=false}={}){
         data=await openai(env,'/responses/'+task.responseId+'/cancel',{},'POST');
       }
       if(['queued','in_progress'].includes(data.status)){
+        updateAttempt(task,{status:'submitted',upstreamResponseId:task.responseId,responseStatus:data.status});
         task={...task,state:data.status==='queued'?'queued':'running',responseStatus:data.status,syncMessage:task.cancelRequested?'正在停止后台任务…':'',nextPollAt:Date.now()+5000};
         await writeTask(env.BUCKET,owner,task);return task;
       }
       return await saveTerminal(env,owner,task,data);
     }catch(error){
+      updateAttempt(task,{status:task.responseId?'submitted':'unknown',error:error.code||'analysis_sync_unavailable'});
       task={...task,cancelRequested:false,syncCode:error.code||'analysis_sync_unavailable',syncMessage:cancel?'停止请求暂未确认，任务仍在后台执行，请稍后再试。':'后台任务仍在执行或等待同步，请稍后刷新；无需重新提交。',nextPollAt:Date.now()+10000};
       await writeTask(env.BUCKET,owner,task);return task;
     }
@@ -249,7 +271,7 @@ export async function synchronizeAnalysis(env,owner,id,{cancel=false}={}){
 export async function reconcileAnalysisSubmission(env,owner,id){
   const task=await readTask(env.BUCKET,owner,id);
   if(!task||task.kind!=='analysis')throw new ApiError(404,'not_found','分析结果不存在或你没有访问权限。');
-  return {id:task.id,state:task.state,responseId:task.responseId||null,submissionStartedAt:task.submittingAt||null,submissionKey:task.submissionKey||null,retryAllowed:false};
+  return {id:task.id,state:task.state,responseId:task.responseId||null,submissionStartedAt:task.submittingAt||null,submissionKey:task.submissionKey||null,attempts:(task.attempts||[]).map(({ id, status, startedAt, completedAt, upstreamResponseId, retries, retryCount }) => ({ id, status, startedAt, completedAt, upstreamResponseId: upstreamResponseId || null, retries: retries || retryCount || 0 })),retryAllowed:false};
 }
 export async function analysisTasks(env,owner){
   const listing=await listTasks(env.BUCKET,owner);

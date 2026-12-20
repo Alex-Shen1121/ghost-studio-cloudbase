@@ -56,8 +56,8 @@ const paths={
 }
 function ic(name,s=17,extra=''){return `<svg aria-hidden="true" class="icon ${extra} ${name==='spinner'?'spin':''}" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${paths[name]||''}</svg>`}
 
-export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, getConfig, normalMode, prepareImage }) {
-  const canvas = createCanvas();
+export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, getConfig, normalMode, prepareImage, uiState: stateClient }) {
+  const canvas = createCanvas({ onChange: () => scheduleUiStateSave() });
   const drafts = new Map();
   const selections = new Map();
   const refPreviews = new Map();
@@ -74,12 +74,184 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   let mobilePane = 'talk', pin = false, saving = false, syncing = false, loaded = false, issue = '';
   let showRefs = false, pickedId, preparingRefs = false, stagedRefs = [];
   let draft = { text: '', index: null }, dialogRevision, compareId, compareMode = 'split';
+  let candidateNotice = null, uiState = null, uiStateScope = 'local', uiStateRemote = false, uiStateMessage = '', uiStateSaveQueued = false;
+  let uiStateRemoteSaving = false, uiStateRemotePending = null;
+  const uiStateClient = stateClient;
   const $ = selector => root.querySelector(selector);
   const btn = (action, text, icon = '', cls = '', extra = '') =>
     `<button type="button" data-act="${action}" class="btn ${cls}" ${extra}>${icon ? ic(icon, 16) : ''}${text}</button>`;
   const ib = (action, label, icon, cls = '', size = 17, extra = '') =>
     `<button type="button" class="ib ${cls}" data-act="${action}" aria-label="${esc(label)}" title="${esc(label)}" ${extra}>${ic(icon, size)}</button>`;
-  const busy = () => saving || preparingRefs || agentBusy(project);
+  const savingState = () => project?.activity?.state === 'saving';
+  const busy = () => saving || preparingRefs || agentBusy(project) || unknownState() || savingState();
+  const activeJob = job => ['blocked', 'queued', 'running'].includes(job?.state);
+  const failedImageJob = shot => project?.run?.jobs?.findLast?.(job => job.kind === 'image' && job.index === at(shot) && job.state === 'failed') ||
+    project?.run?.jobs?.slice().reverse().find(job => job.kind === 'image' && job.index === at(shot) && job.state === 'failed');
+  const unknownState = () => project?.activity?.state && !['queued', 'running', 'done', 'failed', 'saving'].includes(project.activity.state);
+  const stageName = job => ({ chat: '对话规划', image: '图片生成', edit: '单图精修', reroll: '同词抽卡', review: 'AI 质检', recommend: '候选推荐', summary: '连线摘要' })[job?.kind] || ({ message: '对话规划', generate: '图片生成', edit: '单图精修', reroll: '同词抽卡' })[project?.run?.action] || '任务';
+  const feeHint = job => {
+    const value = project?.fees?.[job?.kind];
+    if (Number.isFinite(value) && value > 0) return `项目已记录 ${stageName(job)}费用 ${money(value)}`;
+    if (project?.fees?.unpriced) return '项目有未标价用量，费用待核对';
+    return '本项费用尚未确认，补做确认后会按新的请求计费';
+  };
+  const accountId = () => getConfig()?.user?.id || null;
+  const stateKey = id => {
+    const owner = accountId();
+    return owner && id ? `ghost-studio-agent-ui-v1:${encodeURIComponent(owner)}:${encodeURIComponent(id)}` : null;
+  };
+  const safeParse = value => { try { return JSON.parse(value); } catch { return null; } };
+  const safeId = value => typeof value === 'string' && value.length <= 400 && !/^data:image\//i.test(value) ? value : null;
+  function cleanUiState(value) {
+    if (!value || typeof value !== 'object') return null;
+    const clean = { version: 1 };
+    if (['A', 'B', 'C'].includes(value.layout)) clean.layout = value.layout;
+    for (const key of ['selected', 'inspector', 'filter', 'mosaic', 'pickedId']) {
+      if (key === 'selected' && Number.isInteger(value[key])) clean.selected = value[key];
+      else if (key === 'inspector' && ['review', 'versions', 'talk'].includes(value[key])) clean.inspector = value[key];
+      else if (key === 'filter' && ['all', 'todo', 'pass'].includes(value[key])) clean.filter = value[key];
+      else if (key === 'mosaic' && typeof value[key] === 'boolean') clean.mosaic = value[key];
+      else if (key === 'pickedId' && (safeId(value[key]) || value[key] == null)) clean.pickedId = safeId(value[key]);
+    }
+    const source = value.draft;
+    if (source && typeof source === 'object') {
+      clean.draft = {
+        text: typeof source.text === 'string' ? source.text.slice(0, 8000) : '',
+        index: Number.isInteger(source.index) ? source.index : null,
+        source: safeId(source.source),
+        reference: safeId(source.reference),
+      };
+    }
+    if (Array.isArray(value.selections)) clean.selections = value.selections.map(item => ({
+      batchId: safeId(item?.batchId) || '',
+      ids: Array.isArray(item?.ids) ? item.ids.map(safeId).filter(Boolean).slice(0, MAX_IMAGE_COUNT) : [],
+      current: safeId(item?.current),
+      summarize: item?.summarize !== false,
+    })).filter(item => item.batchId);
+    if (value.canvas && typeof value.canvas === 'object') {
+      const offsets = Array.isArray(value.canvas.offsets) ? value.canvas.offsets.map(([key, offset]) =>
+        [key, { x: offset?.x, y: offset?.y }]).filter(([key, offset]) =>
+        safeId(key) && Number.isFinite(offset.x) && Number.isFinite(offset.y)) : [];
+      clean.canvas = {
+        pan: { x: value.canvas.pan?.x, y: value.canvas.pan?.y },
+        zoom: value.canvas.zoom, fitted: value.canvas.fitted, offsets,
+      };
+    }
+    return clean;
+  }
+  function readLocalUiState(id) {
+    const key = stateKey(id);
+    if (!key) return null;
+    try { return cleanUiState(safeParse(root.ownerDocument.defaultView.localStorage.getItem(key))); }
+    catch { uiStateScope = 'memory'; uiStateMessage = '本地状态保存不可用，刷新前请自行复制草稿。'; return null; }
+  }
+  function writeLocalUiState(id, value) {
+    const key = stateKey(id);
+    if (!key) return;
+    try { root.ownerDocument.defaultView.localStorage.setItem(key, JSON.stringify(value)); }
+    catch { uiStateScope = 'memory'; uiStateMessage = '草稿和布局仅保存在当前页面，无法跨设备同步。'; }
+  }
+  const remoteLoad = async id => {
+    const unwrap = result => result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'state') &&
+      Object.prototype.hasOwnProperty.call(result, 'revision') ? result.state : result;
+    if (typeof uiStateClient?.load === 'function') return unwrap(await uiStateClient.load({ accountId: accountId(), projectId: id }));
+    if (typeof uiStateClient?.get === 'function') return unwrap(await uiStateClient.get({ accountId: accountId(), projectId: id }));
+    return null;
+  };
+  const remoteSave = async (id, value) => {
+    if (typeof uiStateClient?.save === 'function') return uiStateClient.save({ accountId: accountId(), projectId: id, state: value });
+    if (typeof uiStateClient?.set === 'function') return uiStateClient.set({ accountId: accountId(), projectId: id, state: value });
+    return null;
+  };
+  function captureUiState() {
+    const selectionsState = [...selections].map(([batchId, value]) => ({ batchId, ids: [...value.ids], current: value.current || null, summarize: value.summarize !== false }));
+    return cleanUiState({ version: 1, layout, selected, inspector, filter, mosaic, pickedId: pickedId || null,
+      draft: { text: draft.text || '', index: draft.index, source: draft.source || null, reference: draft.reference || null },
+      selections: selectionsState, canvas: canvas.snapshot() });
+  }
+  async function restoreUiState(id, serverProject = null) {
+    uiState = null;
+    uiStateScope = 'local';
+    uiStateRemote = false;
+    uiStateMessage = '';
+    if (!id || !accountId()) return;
+    try {
+      const remote = cleanUiState(await remoteLoad(id));
+      if (remote) { uiState = remote; uiStateScope = 'account-project'; }
+    } catch {
+      uiStateMessage = '云端界面状态暂不可用，已使用本浏览器保存的状态。';
+    }
+    if (!uiState) {
+      const fromProject = cleanUiState(serverProject?.uiState || serverProject?.ui?.state || serverProject?.ui);
+      if (fromProject) { uiState = fromProject; uiStateScope = 'account-project'; uiStateRemote = Boolean(serverProject?.ui || serverProject?.uiState); }
+    }
+    if (!uiState) uiState = readLocalUiState(id);
+    if (!uiState && !uiStateClient) uiStateMessage ||= '草稿、选图和布局仅保存在本浏览器，无法跨设备同步。';
+  }
+  function applyUiState() {
+    const saved = uiState;
+    if (!saved) {
+      draft = drafts.get(project.id) || { text: '', index: null };
+      drafts.set(project.id, draft);
+      return;
+    }
+    if (saved.layout) layout = saved.layout;
+    if (saved.inspector) inspector = saved.inspector;
+    if (saved.filter) filter = saved.filter;
+    if (typeof saved.mosaic === 'boolean') mosaic = saved.mosaic;
+    draft = { text: '', index: null, ...(saved.draft || {}) };
+    drafts.set(project.id, draft);
+    selected = Number.isInteger(saved.selected) ? saved.selected : 0;
+    pickedId = saved.pickedId || draft.source;
+    selections.clear();
+    for (const item of saved.selections || []) selections.set(item.batchId, { ids: new Set(item.ids), current: item.current, summarize: item.summarize !== false });
+    if (saved.canvas) canvas.restore(saved.canvas);
+  }
+  function saveUiState() {
+    if (!loaded || !project?.id || !accountId() || !root) return;
+    const value = captureUiState();
+    if (!value) return;
+    uiState = value;
+    if (uiStateScope !== 'account-project') return writeLocalUiState(project.id, value);
+    if (uiStateClient) {
+      remoteSave(project.id, value).catch(() => { uiStateMessage = '云端界面状态保存失败，已保留本浏览器副本。'; writeLocalUiState(project.id, value); });
+      return;
+    }
+    if (!uiStateRemote) return writeLocalUiState(project.id, value);
+    uiStateRemotePending = value;
+    if (uiStateRemoteSaving) return;
+    const saveRemote = async () => {
+      const next = uiStateRemotePending;
+      uiStateRemotePending = null;
+      if (!next || !project?.id || !project.revision) return;
+      uiStateRemoteSaving = true;
+      const projectId = project.id;
+      try {
+        const saved = await request('agent/' + projectId, { method: 'POST', body: JSON.stringify({ action: 'state', revision: project.revision, value: next }) });
+        if (project?.id === projectId) {
+          if (saved?.project) {
+            project = saved.project;
+            if (dialog?.open) dialogRevision = project.revision;
+          }
+          if (saved?.state) uiState = cleanUiState(saved.state) || next;
+        }
+      } catch {
+        uiStateRemote = false;
+        uiStateMessage = '云端界面状态保存失败，已保留本浏览器副本。';
+        writeLocalUiState(projectId, next);
+        if (root) paint();
+      } finally {
+        uiStateRemoteSaving = false;
+        if (uiStateRemotePending) saveRemote();
+      }
+    };
+    saveRemote();
+  }
+  function scheduleUiStateSave() {
+    if (uiStateSaveQueued) return;
+    uiStateSaveQueued = true;
+    queueMicrotask(() => { uiStateSaveQueued = false; saveUiState(); });
+  }
   const editPanel = () => dialog?.open && dialog.dataset.kind === 'edit' ? $('#editRefs') : null;
   const model = () => getConfig().models.find(row => row.id === project.settings.imageModel);
   const quality = code => getConfig().qualityNames?.[code] || code;
@@ -107,6 +279,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   const at = shot => project.shots.indexOf(shot);
   const progressText = () => {
     const run = project.run;
+    if (unknownState()) return '任务状态未知，未自动重试，请刷新项目核对阶段和费用';
     if (agentBusy(project)) {
       if (run.stopped) return '已停止后续任务，等待在途结果';
       if (run.action === 'message') return '正在整理创作方案…';
@@ -126,25 +299,43 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const partial = project.shots.find(shot => shot.candidates && shot.candidates.items.length < shot.candidates.requested)?.candidates;
     if (partial) return `已保存 ${partial.items.length} / ${partial.requested} 张候选图`;
     if (awaiting() >= 0) return project.shots.filter(shot => shot.candidates).length + ' 组候选待选择';
-    if (run?.stopped) return '已停止后续任务';
-    if (project.activity?.state === 'failed') return '部分任务未完成';
+    if (run?.stopped) return '已停止后续任务，已完成结果保留，未自动重试';
+    if (project.activity?.state === 'failed') {
+      const failed = run?.jobs?.find(job => job.state === 'failed');
+      return `${stageName(failed)}失败 · ${feeHint(failed)} · 未自动重试`;
+    }
+    if (project.activity?.state === 'saving') return '正在保存结果，暂不重复提交';
     if (!project.shots.length) return project.messages.length ? '继续补充创作需求' : '说说想做的图片和用途';
     if (!completed().length) return '创作计划待确认';
     if (missing().length) return `已完成 ${completed().length} / ${project.shots.length}`;
     const versions = project.shots.reduce((sum, item) => sum + item.versions.length, 0);
     return `已完成 ${completed().length} 张` + (versions > project.shots.length ? ` · ${versions} 个版本` : '');
   };
+  function candidateBanner() {
+    if (!candidateNotice) return '';
+    const shot = project.shots[candidateNotice.index];
+    if (!shot?.candidates || shot.candidates.id !== candidateNotice.batchId) return '';
+    return `<div class="notice candidate-notice" role="status">${ic('grid', 16)}<span><strong>${esc(shot.name)}</strong> 的 ${shot.candidates.items.length} 张候选图已到达，暂不打断当前操作。${btn('openCandidates', '打开选图', 'grid', 'primary small', attr(candidateNotice.index))}</span>${ib('dismissCandidate', '稍后处理', 'close')}</div>`;
+  }
+  function canAutoOpenCandidates(index, wasDragging = canvas.isDragging?.()) {
+    if (!project?.shots[index]?.candidates || dialog?.open || draft.text.trim() || preparingRefs || saving || wasDragging) return false;
+    if (layout !== 'A' || selected !== index) return false;
+    const active = root?.activeElement;
+    if (active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)) return false;
+    return !project.run?.jobs?.some(job => job.kind === 'image' && job.index === index && activeJob(job));
+  }
 
   function resetView() {
     showRefs = false;
+    layout = 'A'; selected = 0; pickedId = null;
     filter = 'all'; inspector = 'review'; mosaic = full = drawer = pin = false;
     mobilePane = project.shots.length ? 'canvas' : 'talk';
     canvas.detach();
     canvas.fit();
-    draft = drafts.get(project.id) || { text: '', index: null };
-    drafts.set(project.id, draft);
-    selected = project.shots[draft.index] ? draft.index : 0;
-    pickedId = draft.source;
+    applyUiState();
+    selected = project.shots[selected] ? selected : 0;
+    if (draft.index != null && project.shots[draft.index]) selected = draft.index;
+    pickedId = draft.source || pickedId;
   }
   function remember() {
     const { location, history } = root.ownerDocument.defaultView;
@@ -168,6 +359,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (token !== epoch) return;
     if (next) project = next;
     else { layout = 'A'; freshProject(); }
+    await restoreUiState(project.id, project);
+    if (token !== epoch) return;
     loaded = true;
     issue = '';
     resetView();
@@ -194,6 +387,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const task = tasks.find(row => row.kind === 'agent' && row.projectId === project.id);
     if (!task || task.local || task.revision === project.revision) return;
     const token = epoch, old = project;
+    const wasDragging = canvas.isDragging?.();
     syncing = true;
     request('agent/' + old.id).then(next => {
       if (token !== epoch || project !== old || saving) return;
@@ -220,15 +414,19 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         selected = next.proposal.index;
         pickedId = next.proposal.source;
       }
+      const arrived = next.shots.findIndex((shot, i) => shot.candidates && shot.candidates.id !== old.shots[i]?.candidates?.id);
+      if (arrived >= 0) candidateNotice = { index: arrived, batchId: next.shots[arrived].candidates.id };
       paint();
       if (dialog.open && dialog.dataset.kind === 'candidates') {
         const i = Number(dialog.dataset.index);
         if (next.shots[i]?.candidates) showCandidates(i);
         else dialog.close();
-      } else if (!dialog.open && !draft.text) {
-        const arrived = next.shots.findIndex((shot, i) => shot.candidates && shot.candidates.id !== old.shots[i]?.candidates?.id);
-        if (arrived >= 0) showCandidates(arrived);
-        else if (!agentBusy(project) && candidate >= 0 && layout !== 'A') compare(candidate, next.shots[candidate].pending);
+      } else if (arrived >= 0 && canAutoOpenCandidates(arrived, wasDragging)) {
+        candidateNotice = null;
+        showCandidates(arrived);
+        paint();
+      } else if (!agentBusy(project) && candidate >= 0 && layout !== 'A') {
+        compare(candidate, next.shots[candidate].pending);
       }
     }).catch(error => { if (token === epoch) { issue = error.message; paint(); } })
       .finally(() => { if (token === epoch) syncing = false; });
@@ -295,7 +493,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
   }
 
   async function command(action, args = {}) {
-    if (saving || !loaded || (agentBusy(project) && action !== 'stop')) return false;
+    if (unknownState()) { toast('任务状态未知，未自动重试，请先刷新项目核对阶段和费用。'); return false; }
+    if (saving || !loaded || ((agentBusy(project) || savingState()) && action !== 'stop')) return false;
     const token = epoch;
     if (dialog.open && dialogRevision !== project.revision) {
       dialog.close();
@@ -317,6 +516,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         project = result;
         drafts.delete(null);
         drafts.set(project.id, draft);
+        uiStateScope = 'local';
+        uiStateRemote = false;
+        uiState = null;
         remember();
       }
       // 精修确认前只在本地预览。按顺序上传，重试时沿用未完成图片的请求标识。
@@ -369,8 +571,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     } catch (error) {
       if (token !== epoch) return false;
       const uploading = action === 'attach' || (action === 'edit' && stagedRefs.length > 0);
-      issue = error.message;
+      issue = `${stageName({ kind: action })}阶段失败：${error.message}`;
       if (uploading) issue = (error.status ? '参考图上传失败。' : '暂未确认参考图是否已保存。') + issue;
+      if (!uploading && ['generate', 'edit', 'reroll', 'review', 'recommend', 'summary'].includes(action)) issue += ' 未自动重试，请先核对作品和项目用量。';
       if (!uploading && project.id && (error.status === 409 || !error.status)) {
         const latest = await request('agent/' + project.id).catch(() => null);
         if (token !== epoch) return false;
@@ -494,6 +697,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const pending = project.shots.findIndex(item => item.pending);
     const problem = project.shots.findIndex(item => shotStatus(item) === '待处理');
     const unchecked = project.shots.filter(needsReview);
+    if (unknownState()) return `<div class="quality" role="alert"><div class="qtitle">${ic('warn')}<strong>任务状态未知</strong></div>
+      <p>暂时无法确认当前阶段和费用，未自动重试。刷新项目后再决定是否补做。</p><div class="actions">${btn('sync', '刷新项目', 'reload', 'primary')}</div></div>`;
+    if (project.activity?.state === 'saving') return `<div class="activity" role="status">${ic('spinner')}正在保存结果，暂不重复提交${btn('sync', '刷新项目', 'reload', 'link')}</div>`;
     if (agentBusy(project)) {
       return `<div class="activity">${ic('spinner')}${progressText()}${!project.run.stopped && project.run.jobs.some(job => ['queued', 'blocked'].includes(job.state)) ? btn('stop', '停止后续', '', 'link') : btn('tasks', '任务中心', '', 'link')}</div>`;
     }
@@ -527,8 +733,9 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <p>说说画面、用途和张数。我会先拟一份创作计划，等你确认后再生成。</p>
       <div class="suggest">${examplePrompts.map(([label], i) => btn('example', label, 'sparkle', '', attr(i))).join('')}</div>
       <p class="tiny">每个项目可规划 1–4 张图片。对话和质检按模型用量计费。</p></div>`;
-    const feedback = project.activity?.state === 'failed' ? `<div class="failed-step" role="alert">${esc(project.activity.message)}
-      ${project.run.action === 'message' ? btn('retryText', '重新编辑需求', '', 'link') : ''}</div>` : '';
+    const failedJob = project.run?.jobs?.find(job => job.state === 'failed');
+    const feedback = project.activity?.state === 'failed' ? `<div class="failed-step" role="alert"><strong>${esc(stageName(failedJob))}阶段失败</strong> · ${esc(failedJob?.error || project.activity.message || '暂未完成')}<br><span>${esc(feeHint(failedJob))}，未自动重试。请核对作品和项目用量后，在确认框中手动补做。</span>
+      ${project.run?.action === 'message' ? btn('retryText', '重新编辑需求', '', 'link') : ''}</div>` : project.run?.stopped ? `<div class="failed-step" role="status"><strong>后续任务已停止</strong> · 已完成结果保留，未自动重试。${esc(feeHint())}</div>` : unknownState() ? `<div class="failed-step" role="alert"><strong>任务状态未知</strong> · 未自动重试，请刷新项目核对阶段和费用。</div>` : '';
     let done = '';
     if (project.run?.action === 'edit' && project.run.jobs[0].state === 'done' && !(project.run.jobs[0].count > 1)) {
       const shot = project.shots[project.run.jobs[0].index], latest = shot.versions.at(-1);
@@ -711,7 +918,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const nodes = layout === 'A' && !preview ? canvasNodes(project.shots, project.run?.jobs) : [];
     canvas.detach();
     app.className = 'mobile-' + mobilePane + (full ? ' maximized' : '');
-    app.innerHTML = header() + (issue ? `<div class="notice" role="alert">${esc(issue)}${btn('sync', '刷新项目', '', 'link')}${ib('dismiss', '关闭提示', 'close')}</div>` : '') +
+    app.innerHTML = header() + (uiStateMessage ? `<div class="notice state-notice" role="status">${esc(uiStateMessage)}</div>` : '') +
+      candidateBanner() + (issue ? `<div class="notice" role="alert">${esc(issue)}${btn('sync', '刷新项目', '', 'link')}${ib('dismiss', '关闭提示', 'close')}</div>` : '') +
       (layout === 'A' ? canvasLayout(preview, nodes) : layout === 'B' ? boardLayout(preview) : detailLayout(preview));
     if ($('.space')) canvas.attach($('.space'), nodes);
     const thread = $('#thread');
@@ -720,6 +928,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       $('#words').focus({ preventScroll: true });
       $('#words').setSelectionRange(...range);
     }
+    scheduleUiStateSave();
   }
   function show(kind, title, content, footer = '', cls = '') {
     dialogRevision = project.revision;
@@ -773,12 +982,16 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
 
   let confirmation;
   const outputFooter = '<div class="output-price"><small>图片输出预估 · <span id="outputTotal"></span></small><strong id="outputCost" aria-live="polite"></strong></div>';
-  function setupParameters(items, version) {
+  function setupParameters(items, version, retryJob = null) {
     const kind = dialog.dataset.kind;
-    const entries = items.map(shot => ({
-      index: at(shot), name: shot.name, defaults: outputDefaults(shot, project.settings, version),
-      count: kind === 'reroll' ? 3 : kind === 'edit' ? 1 : shot.plannedCount ?? 1,
-    }));
+    const entries = items.map(shot => {
+      const failure = retryJob || (kind === 'confirm' ? failedImageJob(shot) : null);
+      return {
+        index: at(shot), name: shot.name, fallback: Boolean(failure?.output),
+        defaults: outputDefaults(shot, project.settings, version, failure),
+        count: (kind === 'reroll' ? failure?.count ?? 3 : kind === 'edit' ? failure?.count ?? 1 : failure?.count ?? shot.plannedCount ?? 1),
+      };
+    });
     const context = { models: getConfig().models, modelName, qualityName: quality, money, esc };
     mountParameters($('#imageParameters'), entries, context, rows => {
       const current = rows.filter(row => !row.deferred);
@@ -817,11 +1030,13 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const items = project.shots.filter((item, i) => !item.current && !item.candidates && (scope === 'all' || (scope === 'main' ? i === 0 : i === index)));
     if (!items.length) return toast('所选图片已完成。');
     if (scope === 'one' && index > 0 && !project.shots[0].current) return toast('请先完成主视觉。');
+    const failed = items.map(failedImageJob).filter(Boolean);
+    const snapshots = failed.filter(job => job.output).length;
     show('confirm', scope === 'main' ? '先生成主视觉' : completed().length ? '确认补充生成' : '确认生成', `<div class="form">
       <p>${scope === 'main' ? '本次只生成主图。确认画面后，再决定是否制作其他图片。' : completed().length ? '只提交以下未完成项，成功图片会保留。' : items.length > 1 ? '先生成主视觉，再使用主图作为参考制作衍生图。' : '将根据已确认的提示词制作这张图。'}</p>
       <div id="imageParameters"></div>
       <p class="tiny" id="countHint"></p>${recommendOption}
-      ${items.some(item => item.error) ? '<p class="bad">上次请求可能已经计费，请先核对我的作品与项目用量。补做会作为新请求计费。</p>' : ''}
+      ${failed.length ? `<p class="bad">${snapshots ? '已沿用上次失败批次确认的模型、画质、尺寸、比例、数量和复杂度，可在上方调整。' : '未找到上次失败批次的完整参数快照，请核对当前参数后再补做。'} 上次请求可能已经计费，补做会作为新请求计费，不会自动重发。</p>` : items.some(item => item.error) ? '<p class="bad">上次请求可能已经计费，请先核对我的作品与项目用量。补做会作为新请求计费。</p>' : ''}
       ${project.settings.autoReview && scope !== 'main' ? '<p class="tiny">自动质检已开启，每个节点只检查采用的图片，选留后开始检查。</p>' : ''}
       ${items.some(item => at(item) > 0) ? summaryOption() : ''}
       <p class="tiny">估算不含输入、对话和质检费用，按模型实际用量计费。</p></div>`,
@@ -846,7 +1061,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     if (tab === 'versions') show('versions', shot.name + ' · 版本记录', versions(shot));
     else show('review', 'AI 质检 · ' + shot.name, `<div class="report-flex"><div class="review-canvas dots"><div class="review-image" style="--ratio:${aspect(shot)}">${picture(shot)}${marker(shot)}</div></div><div class="review-text">${report(shot)}</div></div>`, '', 'review-modal');
   }
-  function reroll(i, source) {
+  function reroll(i, source, retryJob = null) {
     const shot = project.shots[i], version = findVersion(shot, source);
     if (shot.candidates) return showCandidates(i);
     const base = version.inputs ? version.inputs.source : version.parentId;
@@ -862,10 +1077,10 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <div id="imageParameters"></div>${recommendOption}
       <p class="tiny">所有生成结果均计入用量，输入费用另计。保留前不会切换当前版本。</p></div>`,
     outputFooter + close() + btn('runReroll', '确认抽卡', '', 'primary', `${attr(i)} data-v="${source}" ${disabled()}`), 'generation-modal');
-    setupParameters([shot], version);
+    setupParameters([shot], version, retryJob);
   }
 
-  function edit(i, instruction = '', source) {
+  function edit(i, instruction = '', source, retryJob = null) {
     const shot = project.shots[i];
     if (shot.candidates) return showCandidates(i);
     if (!shot.current) return promptEditor(i);
@@ -884,11 +1099,12 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       <p class="tiny">基于 V${versionNumber(shot, version.id)} 生成，采用前仍使用 V${versionNumber(shot, shot.current)}。所有旧版都会保留，输入费用另计。</p></div>`,
     outputFooter + close() + btn('runEdit', '确认生成', '', 'primary', `${attr(i)} data-v="${version.id}" ${disabled()}`), 'generation-modal');
     renderEditRefs();
-    setupParameters([shot], version);
+    setupParameters([shot], version, retryJob);
   }
 
   function showCandidates(i) {
     const shot = project.shots[i], batch = shot.candidates;
+    if (candidateNotice?.index === i && candidateNotice.batchId === batch?.id) candidateNotice = null;
     const { items, recommendations = [] } = batch, limit = recommendationLimit(items.length);
     if (!selections.has(batch.id)) selections.set(batch.id, { ids: new Set(), current: shot.current, summarize: true });
     const job = project.run?.jobs.find(job => job.kind === 'recommend' && job.index === i);
@@ -916,6 +1132,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       btn('discardPicks', '都不保留', '', 'link', `${attr(i)} ${disabled()}`) + '<div class="grow"></div>' + btn('close', '稍后再选') +
         btn('keep', '保留所选', '', 'primary', attr(i)), 'pick-modal');
     updateSelection(i);
+    scheduleUiStateSave();
   }
   function updateSelection(i) {
     const shot = project.shots[i], batch = shot.candidates, choice = selections.get(batch.id);
@@ -933,6 +1150,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     const keep = dialog.querySelector('[data-act=keep]');
     keep.disabled = busy() || !ids.size;
     keep.textContent = '保留 ' + ids.size + ' 张';
+    scheduleUiStateSave();
   }
 
   function showEdge(i, id) {
@@ -1094,6 +1312,8 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       case 'home': full = drawer = false; break;
       case 'tasks': openTasks(); return;
       case 'dismiss': issue = ''; break;
+      case 'dismissCandidate': candidateNotice = null; scheduleUiStateSave(); break;
+      case 'openCandidates': candidateNotice = null; showCandidates(i); paint(); return;
       case 'sync': return openProject(project.id);
       case 'history': return historyList();
       case 'open':
@@ -1226,9 +1446,14 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
         await navigator.clipboard.writeText($('#shotPrompt').value);
         button.textContent = '已复制';
         return;
-      case 'generate': return confirmImages(v, i);
+      case 'generate': {
+        const failure = shot?.error ? failedImageJob(shot) : null;
+        if (failure && project.run?.action === 'edit') return edit(i, failure.instruction || '', failure.source || shot.current, failure);
+        if (failure && project.run?.action === 'reroll') return reroll(i, failure.source || shot.current, failure);
+        return confirmImages(v, i);
+      }
       case 'run': return command('generate', { scope: v, index: i, ...confirmation, autoRecommend: $('#autoRecommend').checked, summarize: summarize(), confirm: true });
-      case 'candidates': return showCandidates(i);
+      case 'candidates': showCandidates(i); paint(); return;
       case 'inspectPick': {
         const item = shot.candidates.items.find(item => item.id === v);
         return show('inspectPick', '候选图 ' + (shot.candidates.items.indexOf(item) + 1),
@@ -1340,7 +1565,7 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
       }
     });
     root.addEventListener('input', ({ target }) => {
-      if (target.id === 'words') draft.text = target.value;
+      if (target.id === 'words') { draft.text = target.value; scheduleUiStateSave(); }
       if (target.matches('.scrubrange')) target.closest('.scrubinner').style.setProperty('--split', target.value + '%');
     });
     root.addEventListener('keydown', event => {
@@ -1408,6 +1633,10 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     dialog?.close();
     loaded = saving = syncing = preparingRefs = false;
     stagedRefs = [];
+    candidateNotice = null;
+    uiStateSaveQueued = false;
+    uiStateRemoteSaving = false;
+    uiStateRemotePending = null;
     root = app = dialog = null;
   }
   function reset() {
@@ -1418,6 +1647,10 @@ export function createAgentStudio({ request, toast, esc, taskCenter, openTasks, 
     projects = [];
     draft = { text: '', index: null };
     layout = 'A';
+    uiState = null;
+    uiStateRemote = false;
+    uiStateRemotePending = null;
+    uiStateMessage = '';
   }
   return { mount, unmount, reset, observe };
 }

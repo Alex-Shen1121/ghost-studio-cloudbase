@@ -1095,3 +1095,45 @@ button[disabled]{pointer-events:none}
   .generation-modal .modal-foot{padding:9px 10px}
   .output-size label:first-child{flex:2.6}
 }
+
+/* 键盘用户与触摸设备共享同一条操作路径。 */
+:is(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 3px solid var(--pink);
+  outline-offset: 3px;
+}
+:is(.node, .gallery-item, .pick-image, .filmbtn, .edge-note, .story, .plan-row, .proofphoto):focus-visible {
+  outline: 3px solid var(--pink);
+  outline-offset: 4px;
+  scroll-margin: 12px;
+}
+:is(.node, .gallery-item, .pick-image, .filmbtn, .edge-note, .story, .plan-row):focus:not(:focus-visible) {
+  outline: none;
+}
+:is(.pick-image, .pick-zoom, .output-tabs button, .output-ratios button, .output-count, .checkline, .filmbtn, .story):focus-visible {
+  z-index: 4;
+}
+
+@media (pointer: coarse) {
+  :is(.node, .gallery-item, .pick-image, .filmbtn, .edge-note) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  :is(.pick-check, .pick-zoom, .remove-ref, .addref) {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  :is(.canvas-foot .btn, .canvas-foot .ib, .singletools .btn, .singletools .ib, .selection-tools .btn, .selection-tools .ib) {
+    min-height: 40px;
+  }
+}
+
+@media (max-width: 760px) {
+  :host { min-width: 0; }
+  .workspace, .talk, .canvas, .board, .bigwork, .inspect, .precision { min-width: 0; }
+  .thread, .planstage, .grid-scroll, .space, .proofing, .inspectbody { overscroll-behavior: contain; }
+  :is(.canvas-foot .btn, .canvas-foot .ib, .singletools .btn, .singletools .ib, .selection-tools .btn, .selection-tools .ib) {
+    min-height: 40px;
+  }
+  .pick-image, .pick-zoom { min-height: 44px; }
+  .output-tabs button, .output-ratios button, .checkline { min-height: 44px; }
+}

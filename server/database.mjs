@@ -213,7 +213,7 @@ export function createDatabaseStorage(sql) {
       const values = [...r.values, data, etag], condition = options.onlyIf || {};
       let suffix = `ON CONFLICT (${r.columns.join(',')}) DO UPDATE SET ${r.payload}=excluded.${r.payload},etag=excluded.etag,updated_at=now()`;
       if (condition.etagDoesNotMatch === '*') suffix = 'ON CONFLICT DO NOTHING';
-      const guard = r.table === 'tasks' ? " AND NOT (tasks.state IN ('done','failed') AND coalesce(($" + (n + 1) + "::jsonb)->>'state','queued') IN ('queued','running','saving'))" : '';
+      const guard = r.table === 'tasks' ? " AND NOT (tasks.state IN ('done','failed','unknown','skipped') AND coalesce(($" + (n + 1) + "::jsonb)->>'state','queued') IN ('queued','running','saving','submitting','unknown'))" : '';
       let rows;
       if (condition.etagMatches) {
         values.push(condition.etagMatches);

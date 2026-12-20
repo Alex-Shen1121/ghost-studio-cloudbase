@@ -121,9 +121,32 @@ function wire(source, dest, lane, note) {
     <path d="M ${tx - 5*x + 4*y} ${ty - 5*y + 4*x} L ${tx} ${ty} L ${tx - 5*x - 4*y} ${ty - 5*y - 4*x}"/></g>`;
 }
 
-export function createCanvas() {
+export function createCanvas({ onChange } = {}) {
   let space, world, observer, drag, nodes, positions, pan = { x: 0, y: 0 }, zoom = 1, fitted = 1;
   const offsets = new Map();
+  const changed = () => onChange?.(snapshot());
+  function snapshot() {
+    return {
+      pan: { x: Number.isFinite(pan.x) ? pan.x : 0, y: Number.isFinite(pan.y) ? pan.y : 0 },
+      zoom: Number.isFinite(zoom) ? Math.max(.25, Math.min(8, zoom)) : 1,
+      fitted: Number.isFinite(fitted) ? Math.max(.25, Math.min(8, fitted)) : 1,
+      offsets: [...offsets].filter(([key, value]) => typeof key === 'string' && Number.isFinite(value?.x) && Number.isFinite(value?.y))
+        .map(([key, value]) => [key, { x: value.x, y: value.y }]),
+    };
+  }
+  function restore(value) {
+    offsets.clear();
+    if (!value || typeof value !== 'object') return;
+    if (Number.isFinite(value.pan?.x) && Number.isFinite(value.pan?.y)) pan = { x: value.pan.x, y: value.pan.y };
+    if (Number.isFinite(value.zoom)) zoom = Math.max(.25, Math.min(8, value.zoom));
+    if (Number.isFinite(value.fitted)) fitted = Math.max(.25, Math.min(8, value.fitted));
+    if (Array.isArray(value.offsets)) {
+      for (const [key, offset] of value.offsets) {
+        if (typeof key === 'string' && Number.isFinite(offset?.x) && Number.isFinite(offset?.y)) offsets.set(key, { x: offset.x, y: offset.y });
+      }
+    }
+    if (world) draw();
+  }
   function draw() {
     if (!world) return;
     const items = positions.map((item, index) => {
@@ -164,12 +187,14 @@ export function createCanvas() {
     pan = { x: x - (x - pan.x) * next / zoom, y: y - (y - pan.y) * next / zoom };
     zoom = next;
     transform();
+    changed();
   }
   function fit() {
     offsets.clear();
     pan = { x: 0, y: 0 };
     zoom = fitted;
     draw();
+    changed();
   }
   function detach() {
     observer?.disconnect();
@@ -250,6 +275,7 @@ export function createCanvas() {
     });
     space.addEventListener('lostpointercapture', event => {
       touches.delete(event.pointerId);
+      if (drag?.key || moved) changed();
       drag = null;
       element.classList.remove('drag');
     });
@@ -261,5 +287,6 @@ export function createCanvas() {
       scale(zoom * (Math.exp(-Math.max(-120, Math.min(120, event.deltaY)) * .002) - 1), event.clientX, event.clientY);
     }, { passive: false });
   }
-  return { attach, detach, scale, fit, percent };
+  const isDragging = () => Boolean(drag || (space && space.classList.contains('drag')));
+  return { attach, detach, scale, fit, percent, snapshot, restore, isDragging };
 }
