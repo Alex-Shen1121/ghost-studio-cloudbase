@@ -87,7 +87,7 @@ function importStatements(rows) {
 export async function importLegacyRecords(sql, rows, { freezeLegacy = false } = {}) {
   const {commands,checks}=importStatements(rows);
   const sourceDigest=digestRecords(rows);
-  await installSchema(sql);
+  if (!sql.cloudbase) await installSchema(sql);
   const guard=[['SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM accounts) AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN (2,3)) THEN 1 ELSE 0 END AS empty']];
   if(freezeLegacy) guard.unshift(['LOCK TABLE ghost_records IN ACCESS EXCLUSIVE MODE'],[
     `SELECT 1 / CASE WHEN NOT EXISTS(SELECT 1 FROM ghost_records g FULL JOIN jsonb_to_recordset($1::jsonb) e(path text,etag text) ON g.path=e.path WHERE g.path IS NULL OR e.path IS NULL OR g.etag<>e.etag) THEN 1 ELSE 0 END AS unchanged`,[JSON.stringify(rows.map(({path,etag})=>({path,etag})))]]);

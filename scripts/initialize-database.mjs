@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { neon } from '@neondatabase/serverless';
 import { createInitialAdministrator } from '../server/accounts.mjs';
 import { importLegacyRecords } from './migrate-business-tables.mjs';
+import { createCloudBaseSql } from '../server/cloudbase-storage.mjs';
 
 export async function initializeFreshDatabase(sql, administrator) {
   assert.equal(administrator.role, 'admin');
@@ -20,10 +21,15 @@ export async function initializeFreshDatabase(sql, administrator) {
 export async function initializeDatabase(args = process.argv.slice(2)) {
   assert.ok(args.length === 2 && args[0] === '--credentials', '用法：node scripts/initialize-database.mjs --credentials 受限凭据文件路径');
   assert.equal(process.env.CONFIRM_FRESH_START, '1', '仅在用户明确同意重建账户后设置 CONFIRM_FRESH_START=1');
-  assert.ok(process.env.DATABASE_URL, '缺少数据库连接');
-  const sql = neon(process.env.DATABASE_URL);
-  const tables = await sql.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('accounts','ghost_records')");
-  assert.equal(tables.length, 0, '数据库已有账户结构，禁止覆盖');
+  assert.ok(process.env.CLOUDBASE_NATIVE === '1' || process.env.DATABASE_URL, '缺少数据库连接');
+  const sql = process.env.CLOUDBASE_NATIVE === '1' ? createCloudBaseSql() : neon(process.env.DATABASE_URL);
+  if (process.env.CLOUDBASE_NATIVE === '1') {
+    const [row] = await sql.query('SELECT count(*)::integer AS accounts FROM accounts');
+    assert.equal(Number(row?.accounts || 0), 0, 'CloudBase 数据库已有账户，禁止覆盖');
+  } else {
+    const tables = await sql.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('accounts','ghost_records')");
+    assert.equal(tables.length, 0, '数据库已有账户结构，禁止覆盖');
+  }
   const name = process.env.ADMIN_USERNAME || 'admin', password = randomBytes(24).toString('base64url');
   const admin = await createInitialAdministrator(name, password), location = resolve(args[1]);
   await mkdir(dirname(location), { recursive: true, mode: 0o700 });

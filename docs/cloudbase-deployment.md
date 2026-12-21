@@ -4,14 +4,14 @@
 
 ## 当前适配范围
 
-- 数据库继续使用 `DATABASE_URL` 指向的 PostgreSQL。
-- 图片继续使用现有 OSS 配置，避免把旧数据和存储协议混在第一次部署里。
+- 数据库通过 `@cloudbase/node-sdk` 的 PostgreSQL RPC 访问 CloudBase PG。
+- 图片通过 CloudBase PG Storage 私有桶 `ghost-studio` 读写。
 - Agent 队列在 `CLOUDBASE_INLINE_QUEUE=1` 时使用进程内异步执行，适合个人低流量试运行。
 - 生产环境需要把进程内队列替换成持久队列或 CloudBase 事件函数，避免实例重启时丢失尚未开始的任务。
 
 ## 必需环境变量
 
-`OPENAI_API_KEY`、`SESSION_SECRET`、`DATABASE_URL`、`OSS_REGION`、`OSS_BUCKET`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` 和项目原有的 OSS 配置仍按原说明注入。不要把密钥写入仓库。
+`OPENAI_API_KEY`、`SESSION_SECRET`、`CLOUDBASE_ENV_ID` 和 `CLOUDBASE_APIKEY` 必须注入服务端。`CLOUDBASE_APIKEY` 使用 CloudBase 服务端 API Key，不要使用浏览器发布密钥，也不要把密钥写入仓库。
 
 ## 本地验证
 

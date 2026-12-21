@@ -1,0 +1,20 @@
+CREATE OR REPLACE FUNCTION public.gs_query(statement text, args jsonb DEFAULT '[]'::jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+DECLARE
+  p text[] := ARRAY[args->>0,args->>1,args->>2,args->>3,args->>4,args->>5,args->>6,args->>7];
+  result jsonb; affected integer;
+BEGIN
+  IF statement ~* '^\s*(INSERT|UPDATE|DELETE)(\s|$)' THEN
+    IF statement ~* '\sRETURNING\s' THEN RAISE EXCEPTION 'CloudBase SQL bridge requires callers to omit RETURNING'; END IF;
+    EXECUTE statement USING p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8];
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    RETURN jsonb_build_array(jsonb_build_object('_affectedRows',affected));
+  END IF;
+  EXECUTE format('SELECT coalesce(jsonb_agg(to_jsonb(row)), ''[]''::jsonb) FROM (%s) row', statement)
+    INTO result USING p[1],p[2],p[3],p[4],p[5],p[6],p[7],p[8];
+  RETURN coalesce(result,'[]'::jsonb);
+END;
+$$;
+REVOKE ALL ON FUNCTION public.gs_query(text,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.gs_query(text,jsonb) TO service_role;

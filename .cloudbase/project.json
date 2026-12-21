@@ -1,5 +1,5 @@
 {
   "site": "domestic",
   "region": "ap-shanghai",
-  "envId": "${CLOUDBASE_ENV_ID}"
+  "envId": "shenchenyu-shanghai-d1bm5fe5e5e4"
 }

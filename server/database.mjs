@@ -36,6 +36,7 @@ function file(row) {
 }
 
 export function createDatabaseStorage(sql) {
+  const changed = rows => sql.cloudbase ? Number(rows[0]?._affectedRows || 0) : rows.length;
   let agentReady = false;
   const query = async (text, values = []) => {
     try { return await sql.query(text, values, { fetchOptions: { signal: AbortSignal.timeout(15000) } }); }
@@ -58,7 +59,7 @@ export function createDatabaseStorage(sql) {
   };
   return {
     async ready() {
-      const [row] = await query('SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN (2,$1)) AND EXISTS(SELECT 1 FROM accounts) AS ready, EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1) AS agent', [SCHEMA_VERSION]);
+      const [row] = await query('SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version IN (2,$1::integer)) AND EXISTS(SELECT 1 FROM accounts) AS ready, EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1::integer) AS agent', [SCHEMA_VERSION]);
       if (!row?.ready) throw new Error('业务表迁移未完成');
       agentReady = row.agent;
     },
@@ -75,32 +76,32 @@ export function createDatabaseStorage(sql) {
       async byUsername(name) { return (await query('SELECT gs_account(id) AS data FROM accounts WHERE username=$1', [name]))[0]?.data || null; },
       async session(tokenHash, now) {
         return (await query(`SELECT gs_account(a.id) AS data FROM sessions s JOIN accounts a ON a.id=s.account_id
-          WHERE s.token_hash=$1 AND s.expires>$2 AND s.auth_version=a.auth_version AND NOT a.disabled`, [tokenHash, now]))[0]?.data || null;
+          WHERE s.token_hash=$1 AND s.expires>$2::bigint AND s.auth_version=a.auth_version AND NOT a.disabled`, [tokenHash, now]))[0]?.data || null;
       },
       async createSession(tokenHash, user, expires) {
-        await query('INSERT INTO sessions(token_hash,account_id,auth_version,expires,etag) VALUES($1,$2,$3,$4,$5)', [tokenHash, user.id, user.version, expires, crypto.randomUUID()]);
+        await query('INSERT INTO sessions(token_hash,account_id,auth_version,expires,etag) VALUES($1,$2,$3,$4::bigint,$5)', [tokenHash, user.id, user.version, expires, crypto.randomUUID()]);
       },
       async register(user, code, legacyId) { return (await query('SELECT gs_register($1::jsonb,$2,$3) AS data', [JSON.stringify(user), code, legacyId || null]))[0].data; },
       async login(id, version, legacyId) { return (await query('SELECT gs_login($1,$2,$3) AS data', [id, version, legacyId || null]))[0].data; },
       async update(id, version, user) {
-        const rows = await query(`UPDATE accounts SET username=$3,display_name=$4,password_salt=$5,password_hash=$6,auth_version=$7,must_change_password=$8
-          WHERE id=$1 AND auth_version=$2 AND NOT disabled RETURNING id`, [id, version, user.username, user.displayName, user.password.salt, user.password.hash, user.version, Boolean(user.mustChangePassword)]);
-        if (!rows.length) throw new ApiError(409, 'account_conflict', '账号已更新，请重新登录。');
+        const rows = await query(`UPDATE accounts SET username=$3,display_name=$4,password_salt=$5,password_hash=$6,auth_version=$7,must_change_password=$8::boolean
+          WHERE id=$1 AND auth_version=$2 AND NOT disabled${sql.cloudbase ? '' : ' RETURNING id'}`, [id, version, user.username, user.displayName, user.password.salt, user.password.hash, user.version, Boolean(user.mustChangePassword)]);
+        if (!changed(rows)) throw new ApiError(409, 'account_conflict', '账号已更新，请重新登录。');
         return user;
       },
-      async setEnabled(actor, id, input) { return (await query('SELECT gs_account_status($1,$2,$3,$4,$5,$6) AS data', [actor.id, actor.user.version, id, input.enabled, input.expectedStatusRevision, crypto.randomUUID()]))[0].data; },
+      async setEnabled(actor, id, input) { return (await query('SELECT gs_account_status($1,$2,$3,$4::boolean,$5,$6) AS data', [actor.id, actor.user.version, id, input.enabled, input.expectedStatusRevision, crypto.randomUUID()]))[0].data; },
       async limit(key, maximum, windowMs, now) {
         const rows = await query(`INSERT INTO rate_limits(key,count,expires,etag) VALUES($1,1,$2::bigint+$3::bigint,$4)
-          ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limits.expires>$2 THEN rate_limits.count+1 ELSE 1 END,
-          expires=CASE WHEN rate_limits.expires>$2 THEN rate_limits.expires ELSE $2::bigint+$3::bigint END,etag=$4,updated_at=now()
-          WHERE rate_limits.expires<=$2 OR rate_limits.count<$5 RETURNING key`, [key, now, windowMs, crypto.randomUUID(), maximum]);
-        if (!rows.length) throw new ApiError(429, 'too_many_attempts', '尝试次数较多，请稍后再试。');
+          ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limits.expires>$2::bigint THEN rate_limits.count+1 ELSE 1 END,
+          expires=CASE WHEN rate_limits.expires>$2::bigint THEN rate_limits.expires ELSE $2::bigint+$3::bigint END,etag=$4,updated_at=now()
+          WHERE rate_limits.expires<=$2::bigint OR rate_limits.count<$5::integer${sql.cloudbase ? '' : ' RETURNING key'}`, [key, now, windowMs, crypto.randomUUID(), maximum]);
+        if (!changed(rows)) throw new ApiError(429, 'too_many_attempts', '尝试次数较多，请稍后再试。');
       },
     },
     invites: {
       snapshot: invites,
       async change(input, id, remove, patch, additions) {
-        await query('SELECT gs_change_invites($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7)', [input.revision, id || null, remove, JSON.stringify(patch), JSON.stringify(additions), crypto.randomUUID(), Date.now()]);
+        await query('SELECT gs_change_invites($1,$2,$3::boolean,$4::jsonb,$5::jsonb,$6,$7::bigint)', [input.revision, id || null, remove, JSON.stringify(patch), JSON.stringify(additions), crypto.randomUUID(), Date.now()]);
         return { ...(await invites()).data, createdIds: additions.map(row => row.id) };
       },
     },
@@ -114,7 +115,7 @@ export function createDatabaseStorage(sql) {
       },
       async reserve(owner, requestId, kind, lifetime) {
         const token = crypto.randomUUID(), now = Date.now();
-        await query('SELECT gs_reserve_task($1,$2,$3,$4,$5,$6)', [owner, kind, requestId, token, now, now + lifetime]);
+        await query('SELECT gs_reserve_task($1,$2,$3,$4,$5::bigint,$6::bigint)', [owner, kind, requestId, token, now, now + lifetime]);
         return token;
       },
       async release(owner, kind, token, requestId = null) { await query('DELETE FROM task_slots WHERE account_id=$1 AND kind=$2 AND token=$3 AND ($4::text IS NULL OR request_id=$4)', [owner, kind, token, requestId]); },
@@ -128,9 +129,9 @@ export function createDatabaseStorage(sql) {
             FROM works WHERE space_id=ANY($1::text[])
           )
           SELECT space,id,data,etag,created_at AS timestamp,batch_index AS "batchIndex" FROM recent
-          WHERE $2::bigint IS NULL OR created_at<$2
-            OR (created_at=$2 AND (batch_index>$3 OR (batch_index=$3 AND (id>$4 OR (id=$4 AND space>$5)))))
-          ORDER BY created_at DESC,batch_index ASC,id ASC,space ASC LIMIT $6`,
+          WHERE $2::bigint IS NULL OR created_at<$2::bigint
+            OR (created_at=$2::bigint AND (batch_index>$3::integer OR (batch_index=$3::integer AND (id>$4 OR (id=$4 AND space>$5)))))
+          ORDER BY created_at DESC,batch_index ASC,id ASC,space ASC LIMIT $6::integer`,
           [spaces, cursor?.time ?? null, cursor?.batchIndex ?? 0, cursor?.id ?? '', cursor?.space ?? '', limit + 1]);
       },
     },
@@ -167,8 +168,8 @@ export function createDatabaseStorage(sql) {
             SELECT rows.*,count(*) OVER() AS total,count(*) FILTER(WHERE deleted) OVER() AS deleted_count FROM rows
           )
           SELECT space_id AS space,id,data,deleted,timestamp,sort_key,total,deleted_count FROM counted
-          WHERE $2::bigint IS NULL OR timestamp<$2 OR (timestamp=$2 AND sort_key>$3)
-          ORDER BY timestamp DESC,sort_key ASC LIMIT $4`,
+          WHERE $2::bigint IS NULL OR timestamp<$2::bigint OR (timestamp=$2::bigint AND sort_key>$3)
+          ORDER BY timestamp DESC,sort_key ASC LIMIT $4::integer`,
           [spaces, cursor?.time ?? null, cursor?.sortKey ?? '', limit + 1]);
         return {
           rows: rows.map(row => ({ space: row.space, id: row.id, data: row.data, deleted: row.deleted, timestamp: Number(row.timestamp), sortKey: row.sort_key })),
@@ -188,14 +189,14 @@ export function createDatabaseStorage(sql) {
         return (await query('SELECT data FROM shared_posts WHERE id=$1', [post.id]))[0].data;
       },
       async remove(id, owner, admin) {
-        const rows = await query('DELETE FROM shared_posts WHERE id=$1 AND (account_id=$2 OR $3::boolean) RETURNING id', [id, owner, admin]);
-        if (!rows.length && (await query('SELECT id FROM shared_posts WHERE id=$1', [id])).length) throw new ApiError(403, 'not_owner', '只能撤回自己分享的图片。');
+        const rows = await query(`DELETE FROM shared_posts WHERE id=$1 AND (account_id=$2 OR $3::boolean)${sql.cloudbase ? '' : ' RETURNING id'}`, [id, owner, admin]);
+        if (!changed(rows) && (await query('SELECT id FROM shared_posts WHERE id=$1', [id])).length) throw new ApiError(403, 'not_owner', '只能撤回自己分享的图片。');
       },
     },
     statistics: {
       async budget(asOf) {
-        const [row] = await query(`SELECT coalesce(sum(cost_usd) FILTER(WHERE $1::bigint IS NULL OR started_at>=$1),0) AS spent,
-          count(*) FILTER(WHERE cost_usd IS NULL AND ($1::bigint IS NULL OR started_at>=$1))::integer AS unpriced,
+        const [row] = await query(`SELECT coalesce(sum(cost_usd) FILTER(WHERE $1::bigint IS NULL OR started_at>=$1::bigint),0) AS spent,
+          count(*) FILTER(WHERE cost_usd IS NULL AND ($1::bigint IS NULL OR started_at>=$1::bigint))::integer AS unpriced,
           coalesce(sum(image_count),0) AS images FROM usage_events`, [asOf]);
         return { spentUsd: Number(row.spent), unpriced: row.unpriced, imageCount: Number(row.images) };
       },
@@ -217,12 +218,12 @@ export function createDatabaseStorage(sql) {
       let rows;
       if (condition.etagMatches) {
         values.push(condition.etagMatches);
-        rows = await query(`UPDATE ${r.table} SET ${r.payload}=$${n + 1}::jsonb,etag=$${n + 2},updated_at=now() WHERE ${where(r.columns)} AND etag=$${n + 3}${guard} RETURNING etag`, values);
+        rows = await query(`UPDATE ${r.table} SET ${r.payload}=$${n + 1}::jsonb,etag=$${n + 2},updated_at=now() WHERE ${where(r.columns)} AND etag=$${n + 3}${guard}${sql.cloudbase ? '' : ' RETURNING etag'}`, values);
       } else {
         if (r.table === 'tasks' && condition.etagDoesNotMatch !== '*') suffix += ` WHERE true${guard}`;
-        rows = await query(`INSERT INTO ${r.table} (${[...r.columns, r.payload, 'etag'].join(',')}) VALUES (${r.values.map((_, i) => '$' + (i + 1)).join(',')},$${n + 1}::jsonb,$${n + 2}) ${suffix} RETURNING etag`, values);
+        rows = await query(`INSERT INTO ${r.table} (${[...r.columns, r.payload, 'etag'].join(',')}) VALUES (${r.values.map((_, i) => '$' + (i + 1)).join(',')},$${n + 1}::jsonb,$${n + 2}) ${suffix}${sql.cloudbase ? '' : ' RETURNING etag'}`, values);
       }
-      return rows[0] || null;
+      return sql.cloudbase ? (changed(rows) ? { etag } : null) : rows[0] || null;
     },
     async delete(keys) {
       const paths = Array.isArray(keys) ? keys : [keys];
@@ -239,7 +240,7 @@ export function createDatabaseStorage(sql) {
         catch { throw new ApiError(400, 'invalid_cursor', '列表位置已失效，请重新加载。'); }
       }
       const expression = "('" + kind + "/' || space_id || '/' || id || '.json') COLLATE \"C\"";
-      const rows = await query(`SELECT ${expression} AS key FROM ${table} WHERE ($4::text IS NULL OR space_id=$4) AND starts_with(${expression},$1) AND ($2::text IS NULL OR ${expression}>$2 COLLATE "C") ORDER BY ${expression} LIMIT $3`, [prefix, after, limit + 1, prefix.endsWith('/') && space ? space : null]);
+      const rows = await query(`SELECT ${expression} AS key FROM ${table} WHERE ($4::text IS NULL OR space_id=$4) AND starts_with(${expression},$1) AND ($2::text IS NULL OR ${expression}>$2 COLLATE "C") ORDER BY ${expression} LIMIT $3::integer`, [prefix, after, limit + 1, prefix.endsWith('/') && space ? space : null]);
       const objects = rows.slice(0, limit), truncated = rows.length > limit;
       return { objects, truncated, cursor: truncated ? Buffer.from(JSON.stringify({ prefix, after: objects.at(-1).key })).toString('base64url') : undefined };
     },
