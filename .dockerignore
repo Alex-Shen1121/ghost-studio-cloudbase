@@ -1,0 +1,10 @@
+.git
+.github
+.agents
+.cloudbase
+node_modules
+tests
+scripts
+docs
+*.md
+*.log

@@ -1,12 +1,11 @@
 import { enqueue } from '../server/agent-queue.mjs';
-import { waitUntil } from '@vercel/functions';
+import { waitUntil as vercelWaitUntil } from '@vercel/functions';
 import { handleApi } from '../server/api.mjs';
 import { createApplicationStorage } from '../server/storage.mjs';
 
 const bucket = createApplicationStorage();
 
-export default {
-  async fetch(request) {
+export async function handleRequest(request, { waitUntil = vercelWaitUntil } = {}) {
     if (process.env.STORAGE_MAINTENANCE === '1') return Response.json({ error: { code: 'storage_maintenance', message: '正在升级存储，请稍后再试。' } }, { status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '60' } });
     try { await bucket.ready(); }
     catch (error) { return Response.json({ error: { code: error.code || 'storage_unavailable', message: error.message } }, { status: 503, headers: { 'Cache-Control': 'no-store' } }); }
@@ -16,5 +15,8 @@ export default {
       BUCKET: bucket,
       waitUntil, enqueue,
     });
-  },
+}
+
+export default {
+  async fetch(request) { return handleRequest(request); },
 };
