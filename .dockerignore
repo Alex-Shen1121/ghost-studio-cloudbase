@@ -4,7 +4,6 @@
 .cloudbase
 node_modules
 tests
-scripts
 docs
 *.md
 *.log

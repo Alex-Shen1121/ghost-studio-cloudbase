@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY . .
+RUN npm run build
 ENV NODE_ENV=production
 ENV CLOUDBASE_INLINE_QUEUE=1
 EXPOSE 8080
