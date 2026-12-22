@@ -15,6 +15,7 @@ export default async function handler(request, response) {
   try {
     const body = ['GET', 'HEAD'].includes(method) ? undefined : await readBody(request);
     const upstream = await fetch(`https://api.openai.com${suffix}`, { method, headers, body, redirect: 'error', signal: AbortSignal.timeout(240_000) });
+    console.log(JSON.stringify({ event: 'openai_proxy', path: suffix.split('?')[0], status: upstream.status }));
     response.statusCode = upstream.status;
     const contentType = upstream.headers.get('content-type');
     if (contentType) response.setHeader('content-type', contentType);
@@ -22,6 +23,7 @@ export default async function handler(request, response) {
     if (requestId) response.setHeader('x-request-id', requestId);
     response.end(Buffer.from(await upstream.arrayBuffer()));
   } catch (error) {
+    console.error(JSON.stringify({ event: 'openai_proxy_error', path: suffix.split('?')[0], name: error.name }));
     response.statusCode = error.name === 'TimeoutError' ? 504 : 502;
     response.json({ error: { message: 'OpenAI 上游连接失败' } });
   }
