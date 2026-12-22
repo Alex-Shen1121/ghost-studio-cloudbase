@@ -14,6 +14,8 @@
 
 `OPENAI_API_KEY`、`SESSION_SECRET`、`CLOUDBASE_ENV_ID` 和 `CLOUDBASE_APIKEY` 必须注入服务端。`CLOUDBASE_APIKEY` 使用 CloudBase 服务端 API Key，不要使用浏览器发布密钥，也不要把密钥写入仓库。
 
+如果国内云函数无法直连 OpenAI，可配置 `OPENAI_API_BASE_URL` 指向 Vercel 代理的 `/api/openai-proxy/v1`，并在两端配置相同的 `OPENAI_PROXY_SECRET`。代理只转发 OpenAI 请求，不保存密钥。
+
 ## 本地验证
 
 ```bash

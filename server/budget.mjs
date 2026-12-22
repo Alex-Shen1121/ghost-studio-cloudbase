@@ -1,6 +1,7 @@
 import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
 import { usageCost, PRICING_DATE, PRICING_SOURCE } from '../public/pricing.mjs';
+import { openaiHeaders, openaiUrl } from './openai-client.mjs';
 
 const KEY = 'settings/budget.json';
 async function read(env, key) { const file = await env.BUCKET.get(key); return file ? { data: await file.json(), etag: file.etag } : { data: null, etag: null }; }
@@ -29,7 +30,7 @@ export async function probeBilling(env) {
   if (!key) throw new ApiError(503, 'not_configured', '请先配置图像服务密钥。');
   let result;
   try {
-    const response = await fetch('https://api.openai.com/v1/organization/costs?start_time=' + Math.floor((Date.now() - 86400000) / 1000) + '&limit=1', { headers: { Authorization: 'Bearer ' + key }, signal: AbortSignal.timeout(20000), redirect: 'error' });
+    const response = await fetch(openaiUrl('/organization/costs?start_time=' + Math.floor((Date.now() - 86400000) / 1000) + '&limit=1', env), { headers: openaiHeaders(key, env), signal: AbortSignal.timeout(20000), redirect: 'error' });
     await response.body?.cancel();
     result = { checkedAt: Date.now(), status: response.status, costsAccess: response.ok, balanceAvailable: false, message: response.ok ? '可读取历史费用，但费用接口不提供剩余余额。请从 OpenAI 账单页校准余额。' : '当前图像密钥无法读取组织账单。请从 OpenAI 账单页校准余额。' };
   } catch { result = { checkedAt: Date.now(), status: null, costsAccess: false, balanceAvailable: false, message: '账单查询连接失败，可以稍后重试或手动校准余额。' }; }

@@ -17,9 +17,9 @@ import { imageOutput } from './image-output.mjs';
 import { agentRequest } from './agent.mjs';
 import { gifInfo } from './gif.mjs';
 import { reserveTask, readTask, writeTask, publicTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
+import { openaiHeaders, openaiUrl } from './openai-client.mjs';
 export { ApiError } from './errors.mjs';
 
-const API_ORIGIN = 'https://api.openai.com/v1';
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_IMAGE = 3 * 1024 * 1024;
 const MAX_WORKS_PAGE = 100;
@@ -88,9 +88,9 @@ async function upstream(env, path, body, timeout = 240_000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const response = await fetch(API_ORIGIN + path, {
+    const response = await fetch(openaiUrl(path, env), {
       method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: controller.signal,
-      headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      headers: openaiHeaders(env.OPENAI_API_KEY, env, body === undefined ? {} : { 'Content-Type': 'application/json' }),
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await response.json().catch(() => ({}));

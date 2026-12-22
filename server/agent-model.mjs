@@ -5,6 +5,7 @@ import { AGENT_DEFAULTS, MAX_SHOTS, currentVersion, findVersion, imageRatio, rec
 import { modelCapabilities } from '../public/image-options.mjs';
 import { MAX_REFERENCE_PAYLOAD } from '../public/media-options.mjs';
 import { MAX_PROMPT_LENGTH } from '../public/prompt-format.mjs';
+import { openaiHeaders, openaiUrl } from './openai-client.mjs';
 
 const SETTINGS = 'settings/agent.json';
 // Responses API 目前只接受 data URL 或公开 URL。项目图片是私有 OSS，不能把对象地址交给上游。
@@ -13,14 +14,14 @@ export const AGENT_IMAGE_BYTE_BUDGET = 16 * 1024 * 1024;
 export const AGENT_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
 const conflict = () => new ApiError(409, 'agent_config_conflict', 'Agent 配置已更新，请刷新后再保存。');
 const unavailable = () => new ApiError(503, 'agent_model_unavailable', '当前密钥无法使用配置的 Agent 模型，请联系管理员检查模型和思考强度。');
-async function openai(key, payload) {
+async function openai(env, key, payload) {
   if (!key) throw new ApiError(503, 'not_configured', '请先由超级管理员在 API 设置中配置密钥。');
   const signal = AbortSignal.timeout(payload ? 225000 : 20000);
   let response, data;
   try {
-    response = await fetch('https://api.openai.com/v1/' + (payload ? 'responses' : 'models'), {
+    response = await fetch(openaiUrl(payload ? '/responses' : '/models', env), {
       method: payload ? 'POST' : 'GET', redirect: 'error', signal,
-      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      headers: openaiHeaders(key, env, { 'Content-Type': 'application/json' }),
       body: payload ? JSON.stringify(payload) : undefined,
     });
     data = await response.json();
@@ -46,7 +47,7 @@ export async function agentAdmin(env, input) {
   const file = await env.BUCKET.get(SETTINGS);
   const value = file ? await file.json() : { ...AGENT_DEFAULTS, revision: null };
   if (input && input.revision !== value.revision) throw conflict();
-  const data = await openai(await activeApiKey(env));
+  const data = await openai(env, await activeApiKey(env));
   if (!Array.isArray(data?.data)) throw new ApiError(502, 'agent_catalog_invalid', '无法读取可用模型目录。');
   const models = data.data.map(row => row.id).filter(id => analysisEfforts(id).length).sort();
   if (!input) return { ...value, models };
@@ -242,7 +243,7 @@ export async function askAgent(env, owner, project, job, options = {}) {
   const content = [{ type: 'input_text', text: JSON.stringify(context) }];
   const urls = await loadAgentImages(env.BUCKET, owner, photos);
   photos.forEach(([label], index) => content.push({ type: 'input_text', text: label }, { type: 'input_image', image_url: urls[index], detail: 'auto' }));
-  const data = await openai(env.OPENAI_API_KEY, {
+  const data = await openai(env, env.OPENAI_API_KEY, {
     model, reasoning: { effort }, store: false, safety_identifier: owner, truncation: 'disabled',
     instructions, input: [{ role: 'user', content }],
     text: { format: { type: 'json_schema', name, strict: true, schema } },

@@ -4,6 +4,7 @@ import { ApiError } from './errors.mjs';
 import { activeApiKey } from './provider.mjs';
 import { FACTORY_DEFAULTS, analysisEfforts, analysisCost, ANALYSIS_PRICING_DATE, ANALYSIS_SECTIONS } from '../public/factory-options.mjs';
 import { readTask, writeTask, publicTask, reserveTask, releaseAnalysisTask, isActiveTask, listTasks, TASK_LIFETIME } from './tasks.mjs';
+import { openaiHeaders, openaiUrl } from './openai-client.mjs';
 
 const SETTINGS='settings/prompt-factory.json',ID=/^[a-zA-Z0-9_-]{12,80}$/;
 export const ANALYSIS_LIFETIME = 60 * 60 * 1000;
@@ -71,7 +72,7 @@ async function openai(env,path,body,method=body?'POST':'GET',options={}){
   const key=await activeApiKey(env);if(!key)throw new ApiError(503,'not_configured','请先由管理员配置 OpenAI API Key。');
   let response;
   const submitting=path==='/responses'&&method==='POST',timeout=submitting?60000:method==='DELETE'?8000:12000;
-  try{response=await fetch('https://api.openai.com/v1'+path,{method,headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{}),...(options.idempotencyKey?{'Idempotency-Key':options.idempotencyKey}:{})},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(timeout)});}catch(error){throw new ApiError(504,error.name==='TimeoutError'?'analysis_request_timeout':'analysis_connection',submitting?'反推提交未能确认，尚未取得后台任务编号，请稍后检查任务记录。':'后台状态暂时无法同步，任务会继续执行，请稍后刷新。');}
+  try{response=await fetch(openaiUrl(path, env),{method,headers:openaiHeaders(key, env,{...(body?{'Content-Type':'application/json'}:{}),...(options.idempotencyKey?{'Idempotency-Key':options.idempotencyKey}:{})}),body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(timeout)});}catch(error){throw new ApiError(504,error.name==='TimeoutError'?'analysis_request_timeout':'analysis_connection',submitting?'反推提交未能确认，尚未取得后台任务编号，请稍后检查任务记录。':'后台状态暂时无法同步，任务会继续执行，请稍后刷新。');}
   if(method==='DELETE'&&response.status===404)return {deleted:true};
   let data;try{data=await response.json();}catch{throw new ApiError(502,'analysis_response_unreadable','后台状态暂时无法读取，请稍后刷新。');}
   if(!response.ok){const code=data.error?.code;if(code==='insufficient_quota'||response.status===402)throw new ApiError(402,'insufficient_quota','OpenAI 账户额度不足，请联系管理员。');if(response.status===401)throw new ApiError(502,'invalid_api_key','OpenAI 密钥验证失败，请联系管理员更新。');if(response.status===429)throw new ApiError(429,'rate_limited','分析模型请求较多，请稍后再试。');if(response.status===403||response.status===404)throw new ApiError(400,'analysis_model_unavailable','当前密钥无法使用配置的反推模型，请管理员检查模型权限。');throw new ApiError(502,'analysis_rejected','分析模型未接受本次请求，请检查图片或由管理员调整反推配置。');}
