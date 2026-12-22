@@ -13,7 +13,8 @@
         "GHOST_CLOUDBASE_FUNCTION": "1",
         "GHOST_CLOUDBASE_NATIVE": "1",
         "GHOST_CLOUDBASE_STORAGE_BUCKET": "ghost-studio",
-        "GHOST_DURABLE_QUEUE": "1"
+        "GHOST_DURABLE_QUEUE": "1",
+        "OPENAI_API_BASE_URL": "https://ghost-studio-openai-proxy-git.vercel.app/api/openai-proxy"
       }
     }
   ]
