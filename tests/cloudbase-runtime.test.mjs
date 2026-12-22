@@ -8,6 +8,8 @@ test('CloudBase 适配入口保留健康检查、同源 API 和静态资源服�
   assert.match(source, /startsWith\('\/api\/'\)/);
   assert.match(source, /staticResponse/);
   assert.match(source, /process\.env\.PORT/);
+  assert.match(source, /x-forwarded-proto/);
+  assert.match(source, /x-forwarded-host/);
 });
 
 test('CloudBase 队列模式显式受环境变量控制', async () => {

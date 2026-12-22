@@ -21,7 +21,9 @@ function headersOf(request) {
 }
 
 function webRequest(request) {
-  const url = `http://${request.headers.host || 'localhost'}${request.url || '/'}`;
+  const proto = request.headers['x-forwarded-proto'] || request.headers['x-forwarded-scheme'] || 'http';
+  const host = request.headers['x-forwarded-host'] || request.headers.host || 'localhost';
+  const url = `${proto}://${host}${request.url || '/'}`;
   const method = request.method || 'GET';
   const body = ['GET', 'HEAD'].includes(method) ? undefined : Readable.toWeb(request);
   return new Request(url, { method, headers: headersOf(request), body, duplex: body ? 'half' : undefined });
