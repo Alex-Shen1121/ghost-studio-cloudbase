@@ -3,7 +3,8 @@ export default async function handler(request, response) {
     response.status(403).json({ error: { message: 'Forbidden' } });
     return;
   }
-  const suffix = new URL(request.url || '/', 'https://proxy.invalid').searchParams.get('path') || '/';
+  let suffix = new URL(request.url || '/', 'https://proxy.invalid').searchParams.get('path') || '/';
+  if (!suffix.startsWith('/v1/')) suffix = '/v1' + (suffix.startsWith('/') ? suffix : `/${suffix}`);
   if (!suffix.startsWith('/v1/')) {
     response.status(404).json({ error: { message: 'Not found' } });
     return;
