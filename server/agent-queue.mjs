@@ -14,7 +14,7 @@ async function runCloudBaseJob(message) {
   await bucket.ready();
   await processAgentJob({
     BUCKET: bucket,
-    SESSION_SECRET: process.env.SESSION_SECRET,
+    SESSION_SECRET: process.env.GHOST_SESSION_SECRET || process.env.SESSION_SECRET,
     OPENAI_API_KEY: process.env.OPENAI_API_KEY,
     enqueue,
   }, message, generateAgentImage);

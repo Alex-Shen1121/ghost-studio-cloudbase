@@ -11,7 +11,7 @@ export async function handleRequest(request, { waitUntil = vercelWaitUntil } = {
     catch (error) { return Response.json({ error: { code: error.code || 'storage_unavailable', message: error.message } }, { status: 503, headers: { 'Cache-Control': 'no-store' } }); }
     return handleApi(request, {
       OPENAI_API_KEY: process.env.OPENAI_API_KEY,
-      SESSION_SECRET: process.env.SESSION_SECRET,
+      SESSION_SECRET: process.env.GHOST_SESSION_SECRET || process.env.SESSION_SECRET,
       BUCKET: bucket,
       waitUntil, enqueue,
     });

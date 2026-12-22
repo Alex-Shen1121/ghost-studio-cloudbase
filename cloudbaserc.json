@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.cloudbase.net/cli/cloudbaserc.schema.json",
+  "envId": "shenchenyu-shanghai-d1bm5fe5e5e4",
+  "functionRoot": ".",
+  "functions": [
+    {
+      "name": "ghost-studio-http",
+      "timeout": 300,
+      "memorySize": 1024,
+      "runtime": "Nodejs24.11",
+      "handler": "cloudbase/server.mjs",
+      "envVariables": {
+        "GHOST_CLOUDBASE_FUNCTION": "1",
+        "GHOST_CLOUDBASE_NATIVE": "1",
+        "GHOST_CLOUDBASE_STORAGE_BUCKET": "ghost-studio"
+      }
+    }
+  ]
+}

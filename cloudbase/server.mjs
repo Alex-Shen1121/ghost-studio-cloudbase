@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { handleRequest } from '../api/index.js';
 
 const publicRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
-const port = Number(process.env.PORT || 8080);
+const port = Number(process.env.PORT || ((process.env.GHOST_CLOUDBASE_FUNCTION || process.env.CLOUDBASE_FUNCTION) === '1' ? 9000 : 8080));
 const mime = {
   '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',

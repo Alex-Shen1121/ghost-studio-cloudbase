@@ -10,8 +10,10 @@ const objectKey = key => {
 };
 
 function cloudBaseApp(env = process.env) {
-  if (!env.CLOUDBASE_ENV_ID || !env.CLOUDBASE_APIKEY) throw new ApiError(503, 'cloudbase_not_configured', 'CloudBase 环境或服务密钥尚未配置完成。');
-  return cloudbase.init({ env: env.CLOUDBASE_ENV_ID, accessKey: env.CLOUDBASE_APIKEY });
+  const envId = env.GHOST_CLOUDBASE_ENV_ID || env.CLOUDBASE_ENV_ID;
+  const apiKey = env.GHOST_CLOUDBASE_APIKEY || env.CLOUDBASE_APIKEY;
+  if (!envId || !apiKey) throw new ApiError(503, 'cloudbase_not_configured', 'CloudBase 环境或服务密钥尚未配置完成。');
+  return cloudbase.init({ env: envId, accessKey: apiKey });
 }
 
 function cloudBaseError(error, fallback = 'CloudBase 存储请求失败。') {
@@ -39,7 +41,7 @@ export function createCloudBaseSql({ app = cloudBaseApp() } = {}) {
   };
 }
 
-export function createCloudBaseImages({ app = cloudBaseApp(), bucketId = process.env.CLOUDBASE_STORAGE_BUCKET || 'ghost-studio' } = {}) {
+export function createCloudBaseImages({ app = cloudBaseApp(), bucketId = process.env.GHOST_CLOUDBASE_STORAGE_BUCKET || process.env.CLOUDBASE_STORAGE_BUCKET || 'ghost-studio' } = {}) {
   const bucket = app.storage.from(bucketId);
   let checked = false;
   async function ready() {
@@ -91,9 +93,9 @@ export function createCloudBaseImages({ app = cloudBaseApp(), bucketId = process
 
 export function createCloudBaseStorage({ env = process.env } = {}) {
   const app = cloudBaseApp(env);
-  return { database: createDatabaseStorage(createCloudBaseSql({ app })), images: createCloudBaseImages({ app, bucketId: env.CLOUDBASE_STORAGE_BUCKET || 'ghost-studio' }) };
+  return { database: createDatabaseStorage(createCloudBaseSql({ app })), images: createCloudBaseImages({ app, bucketId: env.GHOST_CLOUDBASE_STORAGE_BUCKET || env.CLOUDBASE_STORAGE_BUCKET || 'ghost-studio' }) };
 }
 
 export function isCloudBaseNativeConfigured(env = process.env) {
-  return env.CLOUDBASE_NATIVE === '1' && Boolean(env.CLOUDBASE_ENV_ID && env.CLOUDBASE_APIKEY);
+  return (env.GHOST_CLOUDBASE_NATIVE || env.CLOUDBASE_NATIVE) === '1' && Boolean((env.GHOST_CLOUDBASE_ENV_ID || env.CLOUDBASE_ENV_ID) && (env.GHOST_CLOUDBASE_APIKEY || env.CLOUDBASE_APIKEY));
 }

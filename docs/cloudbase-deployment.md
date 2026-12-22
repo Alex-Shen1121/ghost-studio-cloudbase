@@ -25,3 +25,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 ## CloudBase Run
 
 首次部署前在 CloudBase 控制台开通云托管，然后使用当前仓库构建镜像并部署。部署时只注入服务端密钥，公开访问前先完成健康检查、登录流程和图片读写验证。
+
+## 免费环境部署方式
+
+当前免费环境未开通 CloudRun，因此使用 HTTP 云函数。函数必须监听 `9000`，启动文件为 `scf_bootstrap`。部署后需要通过函数配置注入 `GHOST_CLOUDBASE_ENV_ID`、`GHOST_CLOUDBASE_APIKEY` 和 `GHOST_SESSION_SECRET`，这些变量不能提交到仓库。

@@ -14,7 +14,7 @@ export default {
     if (process.env.STORAGE_MAINTENANCE === '1') throw new Error('正在维护存储服务');
     await bucket.ready();
     await processAgentJob({
-      BUCKET: bucket, SESSION_SECRET: process.env.SESSION_SECRET,
+      BUCKET: bucket, SESSION_SECRET: process.env.GHOST_SESSION_SECRET || process.env.SESSION_SECRET,
       OPENAI_API_KEY: process.env.OPENAI_API_KEY, enqueue,
     }, message, generateAgentImage);
   }, {
