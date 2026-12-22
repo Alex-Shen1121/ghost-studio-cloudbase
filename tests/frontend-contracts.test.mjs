@@ -29,7 +29,7 @@ test('api/index.js 保留 Vercel 适配入口和服务端环境契约', async ()
   assert.match(source, /export default \{\s*async fetch\(request\)/s);
   assert.match(source, /if \(process\.env\.STORAGE_MAINTENANCE === '1'\)/);
   assert.match(source, /await bucket\.ready\(\)/);
-  assert.match(source, /return handleApi\(request, \{[\s\S]*OPENAI_API_KEY: process\.env\.OPENAI_API_KEY,[\s\S]*SESSION_SECRET: process\.env\.SESSION_SECRET,[\s\S]*BUCKET: bucket,[\s\S]*waitUntil, enqueue,/);
+  assert.match(source, /return handleApi\(request, \{[\s\S]*OPENAI_API_KEY: process\.env\.OPENAI_API_KEY,[\s\S]*SESSION_SECRET: process\.env\.(?:SESSION_SECRET|GHOST_SESSION_SECRET)[\s\S]*BUCKET: bucket,[\s\S]*waitUntil, enqueue,/);
 });
 
 test('Agent 队列适配器只向处理器传递约定的消息对象', async () => {

@@ -1,7 +1,9 @@
 import { send } from '@vercel/queue';
+import { enqueueDurable } from './cloudbase-queue.mjs';
 
 // 队列只传三个定位标识，不传凭据、用户描述或图片。
 export function enqueue(message) {
+  if (process.env.GHOST_DURABLE_QUEUE === '1') return enqueueDurable(message);
   if (process.env.CLOUDBASE_INLINE_QUEUE === '1') return enqueueCloudBaseJob(message);
   return send('ghost-agent', message, { idempotencyKey: message.jobId });
 }

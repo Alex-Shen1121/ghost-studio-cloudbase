@@ -4,6 +4,7 @@ import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { handleRequest } from '../api/index.js';
+import { runDurableWorker } from '../server/cloudbase-queue.mjs';
 
 const publicRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../public');
 const port = Number(process.env.PORT || ((process.env.GHOST_CLOUDBASE_FUNCTION || process.env.CLOUDBASE_FUNCTION) === '1' ? 9000 : 8080));
@@ -47,6 +48,13 @@ async function staticResponse(pathname) {
 async function responseFor(request) {
   const url = new URL(request.url);
   if (url.pathname === '/healthz') return Response.json({ ok: true, service: 'ghost-studio-cloudbase' });
+  if (url.pathname === '/__cloudbase/agent-worker' && request.method === 'POST') {
+    if (request.headers.get('x-ghost-queue-secret') !== (process.env.GHOST_QUEUE_SECRET || '')) return new Response('Forbidden', { status: 403 });
+    const body = await request.json().catch(() => ({}));
+    if (!/^[A-Za-z0-9_-]{12,100}$/.test(body.id || '')) return new Response('Bad Request', { status: 400 });
+    await runDurableWorker(body.id);
+    return Response.json({ accepted: true });
+  }
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
     const pending = new Set();
     const response = await handleRequest(request, { waitUntil(task) { const promise = Promise.resolve(task); pending.add(promise); promise.finally(() => pending.delete(promise)); } });
