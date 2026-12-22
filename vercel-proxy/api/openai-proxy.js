@@ -1,11 +1,9 @@
-const PREFIX = '/api/openai-proxy';
-
 export default async function handler(request, response) {
   if (request.headers['x-ghost-proxy-secret'] !== process.env.GHOST_PROXY_SECRET) {
     response.status(403).json({ error: { message: 'Forbidden' } });
     return;
   }
-  const suffix = request.url?.slice(PREFIX.length) || '/';
+  const suffix = new URL(request.url || '/', 'https://proxy.invalid').searchParams.get('path') || '/';
   if (!suffix.startsWith('/v1/')) {
     response.status(404).json({ error: { message: 'Not found' } });
     return;
